@@ -1280,6 +1280,46 @@ std::deque<PrewarmedFgSlot> g_prewarmPool;
 std::atomic<bool> g_prewarmStarted {false};
 std::atomic<bool> g_prewarmHomeReady {false};
 std::atomic<uint64_t> g_prewarmDelayUntilMs {0};
+std::atomic<bool> g_prewarmRefillThrottledLogged {false};
+
+// Kirin 9010 / 16 GB devices can reach Home Screen with Unity and other host
+// apps already using most of RAM. Keep the initial boot burst, but after Home
+// Screen is ready stop refilling the foreground slot pool while the host has
+// less than 3.5 GiB available. Already-prewarmed slots remain usable; the pool
+// simply drains instead of continuously competing with the foreground app.
+constexpr uint64_t kPrewarmRefillMinAvailKb = 3584ULL * 1024ULL;
+
+uint64_t HostAvailableMemoryKbForPrewarm() {
+#if defined(__linux__) || defined(__OHOS__)
+    std::ifstream meminfo("/proc/meminfo");
+    std::string line;
+    while (std::getline(meminfo, line)) {
+        if (line.rfind("MemAvailable:", 0) == 0) {
+            return std::strtoull(line.c_str() + 13, nullptr, 10);
+        }
+    }
+#endif
+    // No usable signal: stay conservative and let the boot burst be one-shot.
+    return 0;
+}
+
+bool PrewarmRefillAllowed() {
+    if (!g_prewarmHomeReady.load(std::memory_order_acquire)) {
+        return true;
+    }
+    const uint64_t availKb = HostAvailableMemoryKbForPrewarm();
+    if (availKb < kPrewarmRefillMinAvailKb) {
+        if (!g_prewarmRefillThrottledLogged.exchange(true, std::memory_order_acq_rel)) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                "PrewarmRefillThrottled memAvailableKb=%{public}llu thresholdKb=%{public}llu",
+                static_cast<unsigned long long>(availKb),
+                static_cast<unsigned long long>(kPrewarmRefillMinAvailKb));
+        }
+        return false;
+    }
+    g_prewarmRefillThrottledLogged.store(false, std::memory_order_release);
+    return true;
+}
 
 uint64_t PrewarmNowMs() {
     struct timespec ts {};
@@ -1351,6 +1391,13 @@ void PrewarmSlotPoolLoop(std::string iosRoot, std::string hotClustersPath) {
         if (g_prewarmHomeReady.load(std::memory_order_acquire) &&
             HmDataPager::IsInInteractionQuietWindow()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            continue;
+        }
+        // Read /proc/meminfo outside g_prewarmMutex so a throttled refill never
+        // delays TryPopPrewarmedFgSlot on the foreground launch path. Polling
+        // also lets refills resume when a device recovers memory on its own.
+        if (!PrewarmRefillAllowed()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
             continue;
         }
         if (HmDataPager::RecordedHotClusterCount() < 64) {
