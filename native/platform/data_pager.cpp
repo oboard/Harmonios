@@ -1186,12 +1186,22 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
 
     const uint64_t memAvailMb = ParseProcKb("/proc/meminfo", "MemAvailable:") / 1024;
     static std::atomic<uint64_t> s_cachedPssMb {0};
-    static std::atomic<uint32_t> s_tickCount {0};
-    const uint32_t tick = s_tickCount.fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<uint64_t> s_pssSampleSec {0};
     uint64_t pssMb = s_cachedPssMb.load(std::memory_order_relaxed);
-    if (pssMb == 0 || (tick % 3) == 0) {
+    // smaps_rollup walks the process's page tables. With tens of thousands
+    // of guest VMAs it can take hundreds of milliseconds, so polling it every
+    // few reclaim ticks burns more CPU than the advice itself. RSS, fault
+    // rate and MemAvailable still refresh every tick; only the PSS input is
+    // sampled at a bounded age.
+    constexpr uint64_t kPssRefreshIntervalSec = 15;
+    const uint64_t pssSampleSec = s_pssSampleSec.load(std::memory_order_relaxed);
+    if (pssMb == 0 || nowSec < pssSampleSec ||
+        nowSec - pssSampleSec >= kPssRefreshIntervalSec) {
         pssMb = ParseProcKb("/proc/self/smaps_rollup", "Pss:") / 1024;
-        if (pssMb > 0) s_cachedPssMb.store(pssMb, std::memory_order_relaxed);
+        if (pssMb > 0) {
+            s_cachedPssMb.store(pssMb, std::memory_order_relaxed);
+            s_pssSampleSec.store(nowSec, std::memory_order_relaxed);
+        }
     }
     const uint64_t effectivePssMb = pssMb > 0 ? pssMb : vmRssMb;
 
@@ -1302,7 +1312,7 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
         gBgReclaimedBytes.fetch_add(reclaimedBytes, std::memory_order_relaxed);
         const uint64_t rounds = gBgReclaimRounds.fetch_add(1, std::memory_order_relaxed) + 1;
         gBgReclaimLastMs.store(dtMs, std::memory_order_relaxed);
-        if (rounds <= 5 || (rounds % 5) == 0) {
+        if (rounds <= 5 || (rounds % 100) == 0) {
             const uint64_t endPss = ParseProcKb("/proc/self/smaps_rollup", "Pss:") / 1024;
             const uint64_t endAvail = ParseProcKb("/proc/meminfo", "MemAvailable:") / 1024;
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
