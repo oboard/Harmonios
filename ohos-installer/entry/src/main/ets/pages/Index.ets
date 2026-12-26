@@ -802,7 +802,7 @@ struct Index {
       }
     }
 
-    if (!snap.job.running && this.activeIpswFile) {
+    if (!snap.job.running && !this.rootfsTreeSheetVisible && this.activeIpswFile) {
       this.closeActiveIpswFd();
     }
 
@@ -1174,18 +1174,14 @@ struct Index {
     if (!this.dlSnap.localPath) return;
     try {
       this.closeActiveIpswFd();
-      const opened = fs.openSync(this.dlSnap.localPath, fs.OpenMode.READ_ONLY);
-      this.activeIpswFile = opened;
-      const fdPath = `/proc/self/fd/${opened.fd}`;
       this.jobCancelling = false;
       this.taskDockDismissed = false;
       const vm = this.activeVm();
       const targetRootDir = vm.isPrimary ? '' : (vm.rootDir || `vms/${vm.id}/ios-root`);
       const targetLabel = vm.osType === 'watch' ? 'watchOS' : (vm.osType === 'ipados' ? 'iPadOS' : 'iOS');
-      startImportIpsw(fdPath, targetRootDir, targetLabel);
+      startImportIpsw(this.dlSnap.localPath, targetRootDir, targetLabel);
       await this.refreshSnapshotNow();
     } catch (err) {
-      this.closeActiveIpswFd();
       this.showToast(this.tr($r('app.string.toast_import_ipsw_failed'), String(err)));
     }
   }
@@ -1261,6 +1257,14 @@ struct Index {
       return;
     }
     try {
+      if (this.dlSnap.phase === 'completed' && this.dlSnap.localPath) {
+        this.closeActiveIpswFd();
+        this.jobCancelling = false;
+        this.taskDockDismissed = false;
+        startUpdateComponent(comp, this.dlSnap.localPath);
+        await this.refreshSnapshotNow();
+        return;
+      }
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const options = new picker.DocumentSelectOptions();
       options.fileSuffixFilters = ['iOS Firmware|.ipsw'];
@@ -1491,21 +1495,31 @@ struct Index {
       return;
     }
     try {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      const options = new picker.DocumentSelectOptions();
-      options.fileSuffixFilters = ['iOS Firmware|.ipsw'];
-      options.maxSelectNumber = 1;
-      const uris = await new picker.DocumentViewPicker(context).select(options);
-      if (uris.length === 0) {
-        return;
+      let targetPath = '';
+      let displayName = '';
+      if (this.dlSnap.phase === 'completed' && this.dlSnap.localPath) {
+        closeRootfsBrowser();
+        this.closeActiveIpswFd();
+        targetPath = this.dlSnap.localPath;
+        displayName = this.dlSnap.fileName || this.extractDisplayName(this.dlSnap.localPath);
+      } else {
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        const options = new picker.DocumentSelectOptions();
+        options.fileSuffixFilters = ['iOS Firmware|.ipsw'];
+        options.maxSelectNumber = 1;
+        const uris = await new picker.DocumentViewPicker(context).select(options);
+        if (uris.length === 0) {
+          return;
+        }
+        closeRootfsBrowser();
+        this.closeActiveIpswFd();
+        const opened = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
+        this.activeIpswFile = opened;
+        targetPath = `/proc/self/fd/${opened.fd}`;
+        displayName = this.extractDisplayName(uris[0]);
       }
-      closeRootfsBrowser();
-      this.closeActiveIpswFd();
-      const opened = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
-      this.activeIpswFile = opened;
-      const fdPath = `/proc/self/fd/${opened.fd}`;
-      this.rootfsTreeIpswFdPath = fdPath;
-      this.rootfsTreeIpswName = this.extractDisplayName(uris[0]);
+      this.rootfsTreeIpswFdPath = targetPath;
+      this.rootfsTreeIpswName = displayName;
       this.rootfsChildrenCache.clear();
       this.rootfsExpandedSet.clear();
       this.rootfsLoadingSet.clear();
@@ -1515,7 +1529,7 @@ struct Index {
       this.rootfsTreeLoading = true;
       this.rootfsTreeSheetVisible = true;
 
-      const entries = await listRootfsDirs(fdPath, '');
+      const entries = await listRootfsDirs(targetPath, '');
       this.rootfsChildrenCache.set('', entries);
       this.rebuildRootfsVisibleNodes();
       this.rootfsTreeLoading = false;
@@ -2260,11 +2274,12 @@ struct Index {
       .layoutWeight(1)
       .width('100%')
       .scrollBar(BarState.Off)
+      .contentEndOffset(Math.max(24, this.safeBottom + 16))
         }
         .layoutWeight(1)
         .width('100%')
         .constraintSize({ maxWidth: 960 })
-        .padding({ left: 16, right: 16, top: 8, bottom: Math.max(24, this.safeBottom + 16) })
+        .padding({ left: 16, right: 16, top: 8, bottom: 0 })
       }
       .width('100%')
       .height('100%')
