@@ -564,6 +564,10 @@ void *EnsureHMGeoTicketClass(LocationState &st)
               reinterpret_cast<void *>(TicketSubmit3), "v@:@q@");
     addMethod(cls, st.calls.selector("submitWithHandler:queue:networkActivity:"),
               reinterpret_cast<void *>(TicketSubmitQueue3), "v@:@@@");
+    // Compass on iOS 27 also sends the reversed option order. Both variants
+    // pass the handler first and share the existing synchronous delivery.
+    addMethod(cls, st.calls.selector("submitWithHandler:networkActivity:queue:"),
+              reinterpret_cast<void *>(TicketSubmitQueue3), "v@:@@@");
     addMethod(cls, st.calls.selector("cancel"),
               reinterpret_cast<void *>(HookNoopVoid), "v@:");
     regPair(cls);
