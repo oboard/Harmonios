@@ -53,7 +53,7 @@ void SyncCurrentGuestX18() noexcept
 {
     uint64_t tsd = (guestTsdCache.valid && guestTsdCache.process == activeProcess) ? guestTsdCache.base : 0;
     if (!tsd && activeProcess) tsd = GuestTsdBase(activeProcess);
-    hm_sync_guest_x18_with_data_delta(tsd, activeGuest);
+    if (tsd) hm_set_guest_x18(tsd);
 }
 
 void FlushGuestX18Audit(GuestSessionState &session)
@@ -105,11 +105,6 @@ bool TryFastGuestTlsBreakpoint(const siginfo_t *info, void *context) noexcept
     } else {
         if (guestTsdCache.session) RecordGuestX18Mismatch(*guestTsdCache.session, pc, state.regs[30], state.regs[18], expected);
         state.regs[18] = expected;
-    }
-    if (activeGuest && activeGuest->sharedTextMode) {
-        const uint64_t effectiveTsd = state.regs[18] ? state.regs[18] : hm_bootstrap_shared_text_tsd_page();
-        state.regs[18] = effectiveTsd;
-        hm_write_guest_x18_shared_text_slots(effectiveTsd, activeGuest);
     }
     if (reg != 31) state.regs[reg] = expected;
     state.pc = pc + 4;
@@ -270,11 +265,6 @@ bool DispatchGuestTlsBreakpoint(void *context, uint32_t instruction)
             RecordGuestX18Mismatch(tlsSession, pc, state.regs[30], state.regs[18], expectedTsd);
             state.regs[18] = expectedTsd;
         }
-    }
-    if (activeGuest && activeGuest->sharedTextMode) {
-        const uint64_t effectiveTsd = state.regs[18] ? state.regs[18] : hm_bootstrap_shared_text_tsd_page();
-        state.regs[18] = effectiveTsd;
-        hm_write_guest_x18_shared_text_slots(effectiveTsd, activeGuest);
     }
     if (reg != 31) state.regs[reg] = expectedTsd;
     if (!CurrentSession().appCodeExecuted.load(std::memory_order_relaxed))
@@ -589,69 +579,6 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
                 return true;
             }
         }
-        if (fastNum == 74 && fastGuest->sharedTextMode && state.regs[2] == 1) {
-            // Shared-TEXT mode: dyld freezes a Mach-O's __DATA_CONST / __AUTH_CONST
-            // to PROT_READ right after binding its GOT / chained-fixup pointers.
-            // Translate any dyld-bound pointers targeting dyld_shared_cache PrivateData
-            // from nominal `sharedTextBase + off` to this process's `privateDataBase + compactOff`
-            // so pointer identity (e.g. `_xpc_type_dictionary`, `_OBJC_CLASS_$_*`,
-            // `_dispatch_main_q`) matches code inside Shared-TEXT.
-            const uint64_t mAddr = state.regs[0];
-            const uint64_t mLen = state.regs[1];
-            const uint64_t cacheLo = reinterpret_cast<uintptr_t>(fastGuest->base);
-            const uint64_t cacheHi = cacheLo + fastGuest->span;
-            const uint64_t privLo = reinterpret_cast<uintptr_t>(fastGuest->privateDataBase);
-            const uint64_t privHi = privLo + fastGuest->privateDataSize;
-            const bool inCache = (mAddr >= cacheLo && mAddr < cacheHi);
-            const bool inPriv = (mAddr >= privLo && mAddr < privHi);
-            if (!inCache && !inPriv && mAddr >= 0x10000ULL && (mAddr & 7ULL) == 0 &&
-                mLen >= 8 && mLen <= (64ULL << 20)) {
-                auto rewriteRegion = [&](uint64_t rAddr, uint64_t rLen) -> size_t {
-                    size_t count = 0;
-                    auto *slots = reinterpret_cast<uint64_t *>(static_cast<uintptr_t>(rAddr));
-                    const size_t nSlots = static_cast<size_t>(rLen / 8ULL);
-                    for (size_t i = 0; i < nSlots; ++i) {
-                        const uint64_t raw = slots[i];
-                        const uint64_t rawAddr = raw & 0x0000ffffffffffffULL;
-                        if (rawAddr < cacheLo || rawAddr >= cacheHi) continue;
-                        uint64_t compactAddr = 0;
-                        if (hm_cache_translate_shared_text_private_addr(fastGuest, rawAddr, compactAddr)) {
-                            slots[i] = (raw & 0xffff000000000000ULL) | compactAddr;
-                            ++count;
-                        }
-                    }
-                    return count;
-                };
-                size_t rewritten = rewriteRegion(mAddr, mLen);
-                // Also translate writable __DATA of the main executable if this mprotect
-                // is freezing its __DATA_CONST (e.g. static structs holding cache pointers).
-                if (fastGuest->targetBase && fastGuest->target &&
-                    fastGuest->target->segments && fastGuest->target->segmentCount > 0) {
-                    const uint64_t tBase = reinterpret_cast<uintptr_t>(fastGuest->targetBase);
-                    const uint64_t tEnd = tBase + fastGuest->target->span;
-                    if (mAddr >= tBase && mAddr < tEnd) {
-                        const auto *segs = static_cast<const HmTargetSegment *>(fastGuest->target->segments);
-                        for (size_t si = 0; si < fastGuest->target->segmentCount; ++si) {
-                            const auto &tr = segs[si];
-                            const uint64_t segAddr = tBase + tr.offset;
-                            if (segAddr == mAddr) continue;
-                            if ((tr.protection & 2U) != 0 && (tr.protection & 4U) == 0 && tr.size >= 8) {
-                                rewritten += rewriteRegion(segAddr, tr.size);
-                            }
-                        }
-                    }
-                }
-                static std::atomic<uint32_t> sGotLogCount {0};
-                if (rewritten > 0 && sGotLogCount.fetch_add(1, std::memory_order_relaxed) < 16) {
-                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
-                        "SharedTextGotTranslate pid=%{public}d addr=0x%{public}llx len=0x%{public}llx rewritten=%{public}zu",
-                        curLogicalPid,
-                        static_cast<unsigned long long>(mAddr),
-                        static_cast<unsigned long long>(mLen),
-                        rewritten);
-                }
-            }
-        }
         if (fastNum == 75 && state.regs[2] <= 10) {
             // madvise(addr, len, MADV_NORMAL..MADV_PAGEOUT): advisory no-op.
             recordSyscallPerf(fastNum, true, 0, 0, 0);
@@ -751,7 +678,6 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
                 sess.activeRootFp.store(state.regs[29], std::memory_order_relaxed);
                 sess.activeRootArg0.store(fastFrame.arguments[0], std::memory_order_relaxed);
                 sess.activeRootArg1.store(fastFrame.arguments[1], std::memory_order_relaxed);
-                sess.lastRootSyscall.store(fastNum, std::memory_order_relaxed);
                 sess.activeRootSyscall.store(fastNum, std::memory_order_release);
                 if (!isHeadless) {
                     gRootGuestBegin.store(gBegin, std::memory_order_relaxed);
@@ -992,7 +918,6 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
         sess.activeRootFp.store(state.regs[29], std::memory_order_relaxed);
         sess.activeRootArg0.store(frame.arguments[0], std::memory_order_relaxed);
         sess.activeRootArg1.store(frame.arguments[1], std::memory_order_relaxed);
-        sess.lastRootSyscall.store(frame.number, std::memory_order_relaxed);
         sess.activeRootSyscall.store(frame.number, std::memory_order_release);
         if (!isHeadless) {
             gRootGuestBegin.store(gBegin, std::memory_order_relaxed);
@@ -1293,11 +1218,6 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
     state.pstate = frame.nzcv;
     if (const uint64_t updatedTsd = GuestTsdBase(proc)) {
         state.regs[18] = updatedTsd;
-    }
-    if (activeGuest && activeGuest->sharedTextMode) {
-        const uint64_t effectiveTsd = state.regs[18] ? state.regs[18] : hm_bootstrap_shared_text_tsd_page();
-        state.regs[18] = effectiveTsd;
-        hm_write_guest_x18_shared_text_slots(effectiveTsd, activeGuest);
     }
     const auto resumePc = hm_process_resume_pc(proc, state.pc + 4);
     const bool idleMachReceive = hm_is_idle_mach_receive(frame.number, frame.arguments[1],

@@ -18,7 +18,7 @@ use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 use metal2vulkan::metal::{
     BarrierScope, BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType,
-    DepthClipMode, FunctionOptions, IndexType, PixelFormat, PrimitiveType, SamplerAddressMode,
+    BindingAccess, DepthClipMode, FunctionOptions, IndexType, PixelFormat, PrimitiveType, SamplerAddressMode,
     SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter, SamplerReductionMode,
     StencilOperation, TextureSwizzle, TextureSwizzleChannels, TextureType, TextureUsage,
     TriangleFillMode, VertexFormat, VertexStepFunction, Winding,
@@ -975,8 +975,8 @@ static SHARED_PIPELINE_CACHE: Mutex<Option<SharedPipelineCacheState>> = Mutex::n
 // canonical backing for views and readback. Only base scanout follows writes.
 struct SurfaceTextures<T = Texture> {
     canonical: T,
-    // Allocate only when an XR target is observed. A late callback for a
-    // released/replaced surface can never write into its new registration.
+    // Track ordinary writes too: they may be submitted after an XR write
+    // that was encoded later. Weak callbacks cannot outlive a registration.
     scanout: Option<Arc<Mutex<Option<T>>>>,
 }
 
@@ -998,14 +998,11 @@ impl<T: Clone> SurfaceTextures<T> {
         format: PixelFormat,
         size: (u64, u64),
         extent: (u64, u64),
-    ) -> Option<impl FnOnce() + use<T>> {
+    ) -> Option<impl FnOnce() + Clone + use<T>> {
         if size != extent {
             return None;
         }
         let xr = matches!(format, PixelFormat::RGB10A82PXR10 | PixelFormat::BGR10XR);
-        if !xr && self.scanout.is_none() {
-            return None;
-        }
         let slot = Arc::downgrade(self.scanout.get_or_insert_with(Default::default));
         let next = xr.then(|| target.clone());
         Some(move || {
@@ -1250,19 +1247,19 @@ pub(crate) fn scanout_texture(id: u32) -> Option<Texture> {
     map.get(&id).map(SurfaceTextures::displayed)
 }
 
+fn pending_surface_write(sid: u32, tex: &Texture) -> Option<impl FnOnce() + Clone + use<>> {
+    let mut map = iosurface_textures().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.get_mut(&sid)?;
+    let extent = (entry.canonical.width(), entry.canonical.height());
+    entry.pending_write(tex, tex.pixel_format(), (tex.width(), tex.height()), extent)
+}
+
 fn mark_tex_iosurface_gpu_dirty(tex_handle: u64, tex: &Texture, command: &CommandBuffer) {
     let sid = crate::gpu::bridge::hm_gpu_texture_get_iosurface_id(tex_handle);
     if sid == 0 {
         return;
     }
-    let publish = {
-        let mut map = iosurface_textures().lock().unwrap_or_else(|e| e.into_inner());
-        map.get_mut(&sid).and_then(|entry| {
-            let extent = (entry.canonical.width(), entry.canonical.height());
-            entry.pending_write(tex, tex.pixel_format(), (tex.width(), tex.height()), extent)
-        })
-    };
-    if let Some(publish) = publish {
+    if let Some(publish) = pending_surface_write(sid, tex) {
         // Publish in queue order. If the command is abandoned or registration
         // fails, the previous submitted image remains visible.
         let _ = command.add_submission_handler(Box::new(move |_| publish()));
@@ -5470,6 +5467,75 @@ pub unsafe extern "C" fn hm_metal_objc_blit_generate_mipmaps(
     })
 }
 
+// Keep only IOSurface bindings. Capture the registration at bind time so a
+// recycled texture handle or surface ID cannot redirect a later dispatch.
+type ComputePublication = Box<dyn Fn(&CommandBuffer) + Send + Sync>;
+
+struct ComputeHandle {
+    encoder: ComputeCommandEncoder,
+    command: CommandBuffer,
+    bindings: HashMap<u32, ComputePublication>,
+    pipeline: Option<ComputePipelineState>,
+    outputs: Option<Vec<std::ops::Range<u32>>>,
+}
+
+fn output_range(
+    index: u32,
+    length: u32,
+    access: BindingAccess,
+    used: bool,
+) -> Option<std::ops::Range<u32>> {
+    if !used || !matches!(access, BindingAccess::WriteOnly | BindingAccess::ReadWrite) {
+        return None;
+    }
+    Some(index..index.checked_add(length)?)
+}
+
+fn writable_bindings<'a, T>(
+    bindings: &'a HashMap<u32, T>,
+    outputs: &'a [std::ops::Range<u32>],
+) -> impl Iterator<Item = &'a T> {
+    bindings.iter().filter_map(move |(index, value)| {
+        outputs.iter().any(|range| range.contains(index)).then_some(value)
+    })
+}
+
+impl ComputeHandle {
+    fn bind_surface(&mut self, index: u32, handle: u64, tex: Option<&Texture>) {
+        self.bindings.remove(&index);
+        let Some(tex) = tex else { return };
+        let sid = crate::gpu::bridge::hm_gpu_texture_get_iosurface_id(handle);
+        if sid == 0 {
+            return;
+        }
+        if let Some(write) = pending_surface_write(sid, tex) {
+            self.bindings.insert(index, Box::new(move |command| {
+                let publish = write.clone();
+                let _ = command.add_submission_handler(Box::new(move |_| publish()));
+            }));
+        }
+    }
+
+    fn publish_outputs(&mut self) {
+        if self.bindings.is_empty() {
+            return;
+        }
+        let Some(pipeline) = &self.pipeline else { return };
+        // Binding a texture alone is not a write. Query reflection lazily
+        // once per pipeline binding and skip inputs and unknown access.
+        let outputs = self.outputs.get_or_insert_with(|| {
+            let Ok(reflection) = pipeline.compiled_reflection() else { return Vec::new() };
+            reflection.bindings().iter().filter_map(|binding| {
+                let length = binding.texture()?.array_length();
+                output_range(binding.index(), length, binding.access(), binding.is_used())
+            }).collect()
+        });
+        for publish in writable_bindings(&self.bindings, outputs) {
+            publish(&self.command);
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_command_buffer_compute_encoder(
     command_buffer: u64,
@@ -5480,14 +5546,20 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_compute_encoder(
         let encoder = cb
             .compute_command_encoder_with_raw_dispatch_type(dispatch_type)
             .map_err(|e| e.to_string())?;
-        Ok(owned_handle(encoder))
+        Ok(owned_handle(ComputeHandle {
+            encoder,
+            command: cb.clone(),
+            bindings: HashMap::new(),
+            pipeline: None,
+            outputs: None,
+        }))
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_compute_release(encoder: u64) {
     protect((), || {
-        unsafe { release_handle::<ComputeCommandEncoder>(encoder) };
+        unsafe { release_handle::<ComputeHandle>(encoder) };
         Ok(())
     });
 }
@@ -5498,8 +5570,8 @@ pub unsafe extern "C" fn hm_metal_objc_compute_end(encoder: u64) -> i32 {
         if encoder == 0 || encoder > usize::MAX as u64 {
             return Err(format!("invalid compute encoder handle {encoder:#x}"));
         }
-        let encoder = unsafe { Box::from_raw(encoder as usize as *mut ComputeCommandEncoder) };
-        (*encoder).end_encoding().map_err(|e| e.to_string())?;
+        let encoder = unsafe { Box::from_raw(encoder as usize as *mut ComputeHandle) };
+        encoder.encoder.end_encoding().map_err(|e| e.to_string())?;
         Ok(0)
     })
 }
@@ -5511,9 +5583,10 @@ pub unsafe extern "C" fn hm_metal_objc_compute_set_pipeline(
 ) -> i32 {
     protect(1, || {
         let pso = unsafe { handle_ref::<ComputePipelineState>(pipeline, "compute pipeline")? };
-        unsafe { handle_mut::<ComputeCommandEncoder>(encoder, "compute encoder")? }
-            .set_compute_pipeline_state(pso)
-            .map_err(|e| e.to_string())?;
+        let enc = unsafe { handle_mut::<ComputeHandle>(encoder, "compute encoder")? };
+        enc.encoder.set_compute_pipeline_state(pso).map_err(|e| e.to_string())?;
+        enc.pipeline = pso.writes_textures().then(|| pso.clone());
+        enc.outputs = None;
         Ok(0)
     })
 }
@@ -5527,13 +5600,13 @@ pub unsafe extern "C" fn hm_metal_objc_compute_set_buffer(
 ) -> i32 {
     protect(1, || {
         let idx = u32::try_from(index).map_err(|e| e.to_string())?;
-        let enc = unsafe { handle_mut::<ComputeCommandEncoder>(encoder, "compute encoder")? };
+        let enc = unsafe { handle_mut::<ComputeHandle>(encoder, "compute encoder")? };
         let buf = if buffer == 0 {
             None
         } else {
             Some(unsafe { handle_ref::<Buffer>(buffer, "buffer")? })
         };
-        enc.set_buffer(buf, offset, idx)
+        enc.encoder.set_buffer(buf, offset, idx)
             .map_err(|e| e.to_string())?;
         Ok(0)
     })
@@ -5547,7 +5620,7 @@ pub unsafe extern "C" fn hm_metal_objc_compute_set_buffer_offset(
 ) -> i32 {
     protect(1, || {
         let idx = u32::try_from(index).map_err(|e| e.to_string())?;
-        unsafe { handle_mut::<ComputeCommandEncoder>(encoder, "compute encoder")? }
+        unsafe { handle_mut::<ComputeHandle>(encoder, "compute encoder")? }.encoder
             .set_buffer_offset(offset, idx)
             .map_err(|e| e.to_string())?;
         Ok(0)
@@ -5572,7 +5645,7 @@ pub unsafe extern "C" fn hm_metal_objc_compute_set_bytes(
             }
             unsafe { std::slice::from_raw_parts(bytes, len) }
         };
-        unsafe { handle_mut::<ComputeCommandEncoder>(encoder, "compute encoder")? }
+        unsafe { handle_mut::<ComputeHandle>(encoder, "compute encoder")? }.encoder
             .set_bytes(slice, idx)
             .map_err(|e| e.to_string())?;
         Ok(0)
@@ -5587,13 +5660,14 @@ pub unsafe extern "C" fn hm_metal_objc_compute_set_texture(
 ) -> i32 {
     protect(1, || {
         let idx = u32::try_from(index).map_err(|e| e.to_string())?;
-        let enc = unsafe { handle_mut::<ComputeCommandEncoder>(encoder, "compute encoder")? };
+        let enc = unsafe { handle_mut::<ComputeHandle>(encoder, "compute encoder")? };
         let tex = if texture == 0 {
             None
         } else {
             Some(unsafe { handle_ref::<Texture>(texture, "texture")? })
         };
-        enc.set_texture(tex, idx).map_err(|e| e.to_string())?;
+        enc.encoder.set_texture(tex, idx).map_err(|e| e.to_string())?;
+        enc.bind_surface(idx, texture, tex);
         Ok(0)
     })
 }
@@ -5606,13 +5680,13 @@ pub unsafe extern "C" fn hm_metal_objc_compute_set_sampler(
 ) -> i32 {
     protect(1, || {
         let idx = u32::try_from(index).map_err(|e| e.to_string())?;
-        let enc = unsafe { handle_mut::<ComputeCommandEncoder>(encoder, "compute encoder")? };
+        let enc = unsafe { handle_mut::<ComputeHandle>(encoder, "compute encoder")? };
         let smp = if sampler == 0 {
             None
         } else {
             Some(unsafe { handle_ref::<SamplerState>(sampler, "sampler")? })
         };
-        enc.set_sampler_state(smp, idx).map_err(|e| e.to_string())?;
+        enc.encoder.set_sampler_state(smp, idx).map_err(|e| e.to_string())?;
         Ok(0)
     })
 }
@@ -5626,7 +5700,7 @@ pub unsafe extern "C" fn hm_metal_objc_compute_set_threadgroup_memory_length(
     protect(1, || {
         let len = u32::try_from(length).map_err(|e| e.to_string())?;
         let idx = u32::try_from(index).map_err(|e| e.to_string())?;
-        unsafe { handle_mut::<ComputeCommandEncoder>(encoder, "compute encoder")? }
+        unsafe { handle_mut::<ComputeHandle>(encoder, "compute encoder")? }.encoder
             .set_threadgroup_memory_length(len, idx)
             .map_err(|e| e.to_string())?;
         Ok(0)
@@ -5644,9 +5718,12 @@ pub unsafe extern "C" fn hm_metal_objc_compute_dispatch_threadgroups(
     tz: u64,
 ) -> i32 {
     protect(1, || {
-        unsafe { handle_mut::<ComputeCommandEncoder>(encoder, "compute encoder")? }
-            .dispatch_threadgroups(Size::new(gx, gy, gz), Size::new(tx, ty, tz))
+        let enc = unsafe { handle_mut::<ComputeHandle>(encoder, "compute encoder")? };
+        enc.encoder.dispatch_threadgroups(Size::new(gx, gy, gz), Size::new(tx, ty, tz))
             .map_err(|e| e.to_string())?;
+        if gx != 0 && gy != 0 && gz != 0 {
+            enc.publish_outputs();
+        }
         Ok(0)
     })
 }
@@ -5662,9 +5739,12 @@ pub unsafe extern "C" fn hm_metal_objc_compute_dispatch_threads(
     tz: u64,
 ) -> i32 {
     protect(1, || {
-        unsafe { handle_mut::<ComputeCommandEncoder>(encoder, "compute encoder")? }
-            .dispatch_threads(Size::new(wx, wy, wz), Size::new(tx, ty, tz))
+        let enc = unsafe { handle_mut::<ComputeHandle>(encoder, "compute encoder")? };
+        enc.encoder.dispatch_threads(Size::new(wx, wy, wz), Size::new(tx, ty, tz))
             .map_err(|e| e.to_string())?;
+        if wx != 0 && wy != 0 && wz != 0 {
+            enc.publish_outputs();
+        }
         Ok(0)
     })
 }
@@ -5677,7 +5757,7 @@ pub unsafe extern "C" fn hm_metal_objc_compute_memory_barrier_scope(
     protect(1, || {
         let raw = u32::try_from(scope).unwrap_or(0);
         let parsed = BarrierScope::try_from(raw).unwrap_or(BarrierScope::BUFFERS | BarrierScope::TEXTURES);
-        unsafe { handle_mut::<ComputeCommandEncoder>(encoder, "compute encoder")? }
+        unsafe { handle_mut::<ComputeHandle>(encoder, "compute encoder")? }.encoder
             .memory_barrier_with_scope(parsed);
         Ok(0)
     })
@@ -5694,9 +5774,10 @@ pub unsafe extern "C" fn hm_metal_objc_compute_dispatch_threadgroups_indirect(
 ) -> i32 {
     protect(1, || {
         let buf = unsafe { handle_ref::<Buffer>(buffer, "indirect buffer")? };
-        unsafe { handle_mut::<ComputeCommandEncoder>(encoder, "compute encoder")? }
-            .dispatch_threadgroups_indirect(buf, offset, Size::new(tx, ty, tz))
+        let enc = unsafe { handle_mut::<ComputeHandle>(encoder, "compute encoder")? };
+        enc.encoder.dispatch_threadgroups_indirect(buf, offset, Size::new(tx, ty, tz))
             .map_err(|e| e.to_string())?;
+        enc.publish_outputs();
         Ok(0)
     })
 }
@@ -5949,12 +6030,40 @@ mod volume_texture_tests {
     fn xr_scanout_ignores_smaller_planes_and_restores_canonical_on_ordinary_writes() {
         let panel = (1398, 2034);
         let mut surface = SurfaceTextures::new(0);
-        assert!(surface.pending_write(&0, PixelFormat::BGRA8Unorm, panel, panel).is_none());
+        let ordinary = surface.pending_write(&0, PixelFormat::BGRA8Unorm, panel, panel).unwrap();
         surface.pending_write(&1, PixelFormat::BGR10XR, panel, panel).unwrap()();
         assert!(surface.pending_write(&2, PixelFormat::BGR10XR, (699, 1017), panel).is_none());
         assert_eq!(surface.displayed(), 1);
-        surface.pending_write(&0, PixelFormat::BGRA8Unorm, panel, panel).unwrap()();
+        ordinary();
         assert_eq!(surface.displayed(), 0);
+    }
+
+    #[test]
+    fn compute_scanout_tracks_only_bound_writable_slots() {
+        let panel = (1398, 2034);
+        let mut surface = SurfaceTextures::new(0);
+        let canonical = surface.pending_write(&0, PixelFormat::BGRA8Unorm, panel, panel).unwrap();
+        let xr = surface.pending_write(&1, PixelFormat::BGR10XR, panel, panel).unwrap();
+        let mut bindings = HashMap::from([(3, canonical)]);
+        let outputs = [output_range(2, 2, BindingAccess::WriteOnly, true).unwrap()];
+        let mut submitted = writable_bindings(&bindings, &outputs).cloned().collect::<Vec<_>>();
+        bindings.clear();
+        assert_eq!(writable_bindings(&bindings, &outputs).count(), 0);
+        xr();
+        assert_eq!(surface.displayed(), 1);
+        submitted.pop().unwrap()();
+        assert_eq!(surface.displayed(), 0);
+    }
+
+    #[test]
+    fn compute_scanout_skips_inputs_unused_slots_and_overflow() {
+        assert!(output_range(1, 1, BindingAccess::ReadOnly, true).is_none());
+        assert!(output_range(1, 1, BindingAccess::ReadWrite, false).is_none());
+        assert!(output_range(u32::MAX, 2, BindingAccess::WriteOnly, true).is_none());
+        let bindings = HashMap::from([(0, 7), (1, 8), (2, 9)]);
+        let outputs = [output_range(1, 1, BindingAccess::ReadWrite, true).unwrap()];
+        assert_eq!(writable_bindings(&bindings, &outputs).copied().collect::<Vec<_>>(), [8]);
+        assert_eq!(writable_bindings(&bindings, &[]).count(), 0);
     }
 
     #[test]

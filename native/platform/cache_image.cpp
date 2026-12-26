@@ -1,5 +1,4 @@
 #include "cache_image.h"
-#include "shared_text_guards.h"
 #include "rootfs_pack.h"
 #include "guest_files.h"
 #include "harmonios.h"
@@ -214,7 +213,6 @@ void hm_set_shared_cache_overlay_library(const char *path)
 
 struct HmCacheMemory {
     bool legacy = false;
-    std::shared_ptr<const HmSharedTextLayout> sharedTextLayout;
     std::vector<Range> ranges, bootstrapRanges, targetRanges;
     std::unique_ptr<HmDataPager> dataPager = std::make_unique<HmDataPager>();
     struct LazyExecEntry {
@@ -476,9 +474,7 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
     [[maybe_unused]] uint8_t *bootstrap, [[maybe_unused]] const HmTargetDescriptor *target,
     [[maybe_unused]] const HmObjcAotMapping *objc, [[maybe_unused]] bool legacy,
     [[maybe_unused]] const HmLazyExecSegment *lazyExec = nullptr,
-    [[maybe_unused]] size_t lazyExecCount = 0,
-    [[maybe_unused]] const HmSharedTextDataSlot *sharedTextSlot = nullptr,
-    [[maybe_unused]] const HmSharedTextLayout *sharedTextLayout = nullptr)
+    [[maybe_unused]] size_t lazyExecCount = 0)
 {
     HmCacheImage image;
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
@@ -492,40 +488,6 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
     if (!base) { image.error = "cache-base-missing"; return image; }
     image.memory = std::make_shared<HmCacheMemory>();
     image.memory->legacy = legacy;
-    const bool useSharedText = !legacy && sharedTextSlot && sharedTextSlot->base &&
-        sharedTextSlot->size > 0 && sharedTextLayout && sharedTextLayout->enabled;
-    if (useSharedText) {
-        image.sharedTextMode = true;
-        image.privateDataBase = static_cast<uint8_t *>(sharedTextSlot->base);
-        image.privateDataSize = sharedTextSlot->size;
-        image.nominalDataOffset = (sharedTextLayout->nominalDataBase >= sharedTextLayout->globalTextBase)
-            ? (sharedTextLayout->nominalDataBase - sharedTextLayout->globalTextBase)
-            : sharedTextLayout->nominalDataBase;
-        image.dataDelta = sharedTextSlot->dataDelta;
-        image.tlsDeltaX18Offset = sharedTextLayout->tlsDeltaX18Offset
-            ? sharedTextLayout->tlsDeltaX18Offset : kSharedTextDataDeltaOffset;
-        image.memory->sharedTextLayout = std::make_shared<HmSharedTextLayout>(*sharedTextLayout);
-        hm_compute_shared_text_private_nominal_window(
-            base, *sharedTextLayout,
-            image.sharedTextPrivateNominalStart,
-            image.sharedTextPrivateNominalSpan);
-    }
-    auto resolveSharedTextPrivateOffset = [&](uint64_t cacheOff, uint64_t &compactOff) -> bool {
-        if (!useSharedText) return false;
-        for (const auto &pr : sharedTextLayout->privateDataRanges) {
-            if (cacheOff >= pr.start && cacheOff < pr.end) {
-                if (pr.hasCompactOffset) {
-                    compactOff = pr.compactOffset + (cacheOff - pr.start);
-                } else if (cacheOff >= image.nominalDataOffset) {
-                    compactOff = cacheOff - image.nominalDataOffset;
-                } else {
-                    compactOff = cacheOff - pr.start;
-                }
-                return compactOff < image.privateDataSize;
-            }
-        }
-        return false;
-    };
     auto &ranges = image.memory->ranges;
     auto &targetRanges = image.memory->targetRanges;
     if (target) {
@@ -607,17 +569,6 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
     }
     for (auto &r : ranges) {
         if (r.original) {
-            uint64_t privCompactOff = 0;
-            if (useSharedText && resolveSharedTextPrivateOffset(r.start, privCompactOff) &&
-                r.size <= image.privateDataSize - privCompactOff) {
-                uint8_t *dst = image.privateDataBase + privCompactOff;
-                std::memcpy(dst, r.original, r.size);
-                if (mprotect(dst, r.size, r.protection)) {
-                    image.error = "cache-data-final-protection-failed"; return image;
-                }
-                std::fill(r.pageProtection.begin(), r.pageProtection.end(), r.protection);
-                continue;
-            }
             if (mmap(base + r.start, r.size, PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
                 image.error = "cache-data-reset-protection-failed"; return image;
@@ -710,26 +661,6 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
 
     auto applyOverlayLibrary = [&](const char *libPath, bool allowOverwriteExec) {
         if (!libPath || !libPath[0]) return;
-        // In Shared-TEXT mode, `base` is the process-global immutable __TEXT view
-        // containing AOT `<shared-text-adrp-stub>` chunks in VA gaps. Never allow
-        // per-target or shared overlays (which are built without Shared-TEXT stub
-        // awareness) to overwrite or partially overlap any existing executable
-        // range or lazyExec segment.
-        if (useSharedText) {
-            allowOverwriteExec = false;
-        }
-        auto overlapsAnyExec = [&](uint64_t ovStart, uint64_t ovEnd) -> bool {
-            for (const auto &r : ranges) {
-                if ((r.protection & 4) == 0) continue;
-                const uint64_t rEnd = r.start + r.size;
-                if (r.start < ovEnd && rEnd > ovStart) return true;
-            }
-            for (const auto &ex : image.memory->lazyExec) {
-                const uint64_t exEnd = ex.start + ex.size;
-                if (ex.start < ovEnd && exEnd > ovStart) return true;
-            }
-            return false;
-        };
         std::shared_ptr<const CachedOverlayTable> table;
         {
             std::lock_guard<std::mutex> lock(sOverlayCacheMutex);
@@ -779,8 +710,7 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
                     (e.fileOffset & 0xfffU) || e.cacheOffset >= span || e.size > span - e.cacheOffset) {
                     continue;
                 }
-                if (!allowOverwriteExec && (Contains(ranges, e.cacheOffset, e.size, 5) ||
-                    (useSharedText && overlapsAnyExec(e.cacheOffset, e.cacheOffset + e.size)))) continue;
+                if (!allowOverwriteExec && Contains(ranges, e.cacheOffset, e.size, 5)) continue;
                 accepted.push_back(e);
             }
             if (accepted.empty()) return;
@@ -882,8 +812,7 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
                 (e.fileOffset & 0xfffU) || e.cacheOffset >= span || e.size > span - e.cacheOffset) {
                 continue;
             }
-            if (!allowOverwriteExec && (Contains(ranges, e.cacheOffset, e.size, 5) ||
-                    (useSharedText && overlapsAnyExec(e.cacheOffset, e.cacheOffset + e.size)))) continue;
+            if (!allowOverwriteExec && Contains(ranges, e.cacheOffset, e.size, 5)) continue;
             if (mmap(base + e.cacheOffset, e.size, PROT_READ | PROT_EXEC,
                     MAP_PRIVATE | MAP_FIXED, ovFd, static_cast<off_t>(e.fileOffset)) != MAP_FAILED) {
                 const uint64_t ovStart = e.cacheOffset;
@@ -965,14 +894,8 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
         }
     }
     for (const auto &relocation : cacheTemplate->relocations) {
-        uint64_t storageCompact = 0;
-        const auto storage = (useSharedText && resolveSharedTextPrivateOffset(relocation.storage, storageCompact))
-            ? (reinterpret_cast<uintptr_t>(image.privateDataBase) + storageCompact)
-            : (reinterpret_cast<uintptr_t>(base) + relocation.storage);
-        uint64_t targetCompact = 0;
-        uint64_t value = (useSharedText && resolveSharedTextPrivateOffset(relocation.target, targetCompact))
-            ? (reinterpret_cast<uintptr_t>(image.privateDataBase) + targetCompact)
-            : (reinterpret_cast<uintptr_t>(base) + relocation.target);
+        const auto storage = reinterpret_cast<uintptr_t>(base) + relocation.storage;
+        uint64_t value = reinterpret_cast<uintptr_t>(base) + relocation.target;
         if (relocation.flags & 1) {
             const uint64_t modifier = (relocation.flags & 2) ?
                 ((storage & 0x0000ffffffffffffULL) | (uint64_t(relocation.diversity) << 48)) :
@@ -1064,37 +987,6 @@ HmCacheImage hm_prepare_cache_view(uint8_t *cacheBase, uint8_t *bootstrapBase, c
     const HmObjcAotMapping *objc, const HmLazyExecSegment *lazyExec, size_t lazyExecCount)
 {
     return PrepareCacheView(cacheBase, bootstrapBase, target, objc, false, lazyExec, lazyExecCount);
-}
-
-bool hm_try_load_shared_text_layout(const char *sysroot, HmSharedTextLayout &out)
-{
-    out = {};
-    if (const char *envPath = std::getenv("HM_SHARED_TEXT_PACKAGE_JSON"); envPath && envPath[0]) {
-        if (hm_load_shared_text_layout_json(envPath, out)) return true;
-    }
-    if (sysroot && sysroot[0]) {
-        const std::string direct = std::string(sysroot) + "/package.json";
-        if (hm_load_shared_text_layout_json(direct, out)) return true;
-    }
-    const char *envCacheMod = std::getenv("HM_IOSCACHE_MODULE");
-    if (envCacheMod && envCacheMod[0] && std::string(envCacheMod) != "ioscache") {
-        const std::string modPkg = std::string("/data/storage/el2/base/files/sysroot-") + envCacheMod + "/package.json";
-        if (hm_load_shared_text_layout_json(modPkg, out)) return true;
-    }
-    return hm_load_shared_text_layout_json("/data/storage/el2/base/files/sysroot/package.json", out);
-}
-
-HmCacheImage hm_prepare_shared_text_cache_view(uint8_t *sharedTextBase,
-    const HmSharedTextDataSlot &privateDataSlot,
-    const HmSharedTextLayout &layout,
-    uint8_t *bootstrapBase,
-    const HmTargetDescriptor *target,
-    const HmObjcAotMapping *objc,
-    const HmLazyExecSegment *lazyExec,
-    size_t lazyExecCount)
-{
-    return PrepareCacheView(sharedTextBase, bootstrapBase, target, objc, false,
-        lazyExec, lazyExecCount, &privateDataSlot, &layout);
 }
 
 void hm_cache_set_data_cluster_pages(HmCacheImage &image, uint64_t pages)
@@ -1255,19 +1147,6 @@ std::string hm_prepare_cache_data(HmCacheImage &image)
         if (error[0]) return error;
         return !image.dataPackRequired && std::strcmp(detail, "cache-data-not-staged") == 0 ? "" : detail;
     }
-    if (image.sharedTextMode && image.privateDataBase && image.privateDataSize > 0 &&
-        image.memory->sharedTextLayout && image.memory->sharedTextLayout->enabled) {
-        HmSharedTextDomainConfig cfg {};
-        cfg.sharedTextBase = image.base;
-        cfg.privateDataBase = image.privateDataBase;
-        cfg.privateDataSize = image.privateDataSize;
-        cfg.nominalDataOffset = image.nominalDataOffset;
-        cfg.privateDataRanges = image.memory->sharedTextLayout->privateDataRanges;
-        cfg.shareableDataConstRanges = image.memory->sharedTextLayout->shareableDataConstRanges;
-        if (!dataPager.ConfigureSharedText(cfg)) {
-            return "cache-data-shared-text-config-failed";
-        }
-    }
     for (const auto &range : ranges)
         dataPager.MarkLoaded(range.start, range.size, range.protection);
     for (const auto &le : image.memory->lazyExec) {
@@ -1293,42 +1172,6 @@ bool hm_cache_exec_fault(const HmCacheImage *image, uint64_t address)
 #endif
 }
 
-bool hm_cache_is_exec_addr(const HmCacheImage *image, uint64_t address)
-{
-    if (!image || !image->memory || !image->base) return false;
-    const uint64_t baseAddr = reinterpret_cast<uintptr_t>(image->base);
-    if (address < baseAddr || address + 4 > baseAddr + image->span) return false;
-    if (image->memory->ContainsLazyExec(image->base, image->span, address, 4)) return true;
-    const uint64_t off = address - baseAddr;
-    for (const auto &r : image->memory->ranges) {
-        if ((r.protection & 4u) != 0 && off >= r.start && off + 4 <= r.start + r.size) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool hm_cache_try_redirect_shared_text_shifted_pc(const HmCacheImage *image, uint64_t faultAddr, uint64_t &outTargetPc, const uint64_t *hintPtrs, size_t hintCount)
-{
-    if (!image || !image->base || !image->privateDataBase ||
-        !image->memory || !image->memory->sharedTextLayout) {
-        return false;
-    }
-    return hm_try_redirect_shared_text_shifted_pc(
-        faultAddr,
-        reinterpret_cast<uintptr_t>(image->base),
-        image->span,
-        reinterpret_cast<uintptr_t>(image->privateDataBase),
-        image->nominalDataOffset,
-        *image->memory->sharedTextLayout,
-        [image](uint64_t cand) {
-            return hm_cache_is_exec_addr(image, cand);
-        },
-        outTargetPc,
-        hintPtrs,
-        hintCount);
-}
-
 bool hm_cache_data_fault(const HmCacheImage *image, uint64_t address)
 {
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
@@ -1343,83 +1186,6 @@ bool hm_cache_data_fault(const HmCacheImage *image, uint64_t address)
     return false;
 #else
     return false;
-#endif
-}
-
-bool hm_cache_translate_shared_text_private_addr(const HmCacheImage *image, uint64_t nominalAddr, uint64_t &compactAddr)
-{
-    compactAddr = 0;
-#if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
-    if (!image || !image->sharedTextMode || !image->base || !image->privateDataBase ||
-        image->privateDataSize == 0 || !image->memory || !image->memory->sharedTextLayout) {
-        return false;
-    }
-    const uintptr_t base = reinterpret_cast<uintptr_t>(image->base);
-    if (nominalAddr < base || nominalAddr - base >= image->span) {
-        return false;
-    }
-    const uint64_t cacheOff = nominalAddr - base;
-    const auto &ranges = image->memory->sharedTextLayout->privateDataRanges;
-    if (ranges.empty()) return false;
-    auto it = std::upper_bound(ranges.begin(), ranges.end(), cacheOff,
-        [](uint64_t value, const HmSharedTextRange &r) { return value < r.start; });
-    if (it == ranges.begin()) return false;
-    --it;
-    if (cacheOff < it->start || cacheOff >= it->end) return false;
-    uint64_t compactOff = 0;
-    if (it->hasCompactOffset) {
-        compactOff = it->compactOffset + (cacheOff - it->start);
-    } else if (cacheOff >= image->nominalDataOffset) {
-        compactOff = cacheOff - image->nominalDataOffset;
-    } else {
-        compactOff = cacheOff - it->start;
-    }
-    if (compactOff >= image->privateDataSize) return false;
-    compactAddr = reinterpret_cast<uintptr_t>(image->privateDataBase) + compactOff;
-    return true;
-#else
-    (void)image;
-    (void)nominalAddr;
-    return false;
-#endif
-}
-
-extern "C" uint64_t hm_shared_text_translate_ptr(uint64_t nominalAddr, const HmCacheImage *cache) noexcept
-{
-    uint64_t compactAddr = nominalAddr;
-    if (cache && hm_cache_translate_shared_text_private_addr(cache, nominalAddr, compactAddr)) {
-        return compactAddr;
-    }
-    return nominalAddr;
-}
-
-extern "C" uint64_t hm_shared_text_compact_to_nominal_ptr(uint64_t compactAddr, const HmCacheImage *cache) noexcept
-{
-#if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
-    if (!cache || !cache->sharedTextMode || !cache->base || !cache->privateDataBase ||
-        !cache->privateDataSize || !cache->memory || !cache->memory->sharedTextLayout) {
-        return compactAddr;
-    }
-    const uint64_t privBase = reinterpret_cast<uintptr_t>(cache->privateDataBase);
-    if (compactAddr < privBase || compactAddr - privBase >= cache->privateDataSize) {
-        return compactAddr;
-    }
-    const uint64_t compactOff = compactAddr - privBase;
-    const auto &ranges = cache->memory->sharedTextLayout->privateDataRanges;
-    for (const auto &pr : ranges) {
-        const uint64_t span = pr.end > pr.start ? (pr.end - pr.start) : 0;
-        if (!span) continue;
-        const uint64_t prCompact = pr.hasCompactOffset
-            ? pr.compactOffset
-            : (pr.start >= cache->nominalDataOffset ? (pr.start - cache->nominalDataOffset) : 0);
-        if (compactOff >= prCompact && compactOff - prCompact < span) {
-            return reinterpret_cast<uintptr_t>(cache->base) + pr.start + (compactOff - prCompact);
-        }
-    }
-    return compactAddr;
-#else
-    (void)cache;
-    return compactAddr;
 #endif
 }
 

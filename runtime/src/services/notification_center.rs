@@ -83,6 +83,7 @@ struct TokenRegistration {
 struct NotifydState {
     next_name_id: u64,
     name_to_id: HashMap<String, u64>,
+    id_to_name: HashMap<u64, String>,
     entries_by_id: HashMap<u64, NameEntry>,
     tokens: HashMap<(u32, i32), TokenRegistration>,
     /// Inverted index from `name_id` to subscribed `(pid, token)` keys for O(1) dispatch.
@@ -96,6 +97,7 @@ impl Default for NotifydState {
         Self {
             next_name_id: 1,
             name_to_id: HashMap::new(),
+            id_to_name: HashMap::new(),
             entries_by_id: HashMap::new(),
             tokens: HashMap::new(),
             subscribers_by_name: HashMap::new(),
@@ -113,6 +115,7 @@ impl NotifydState {
         let id = self.next_name_id;
         self.next_name_id = self.next_name_id.wrapping_add(1).max(1);
         self.name_to_id.insert(name.to_string(), id);
+        self.id_to_name.insert(id, name.to_string());
         self.entries_by_id.insert(id, NameEntry::default());
         id
     }
@@ -190,6 +193,9 @@ impl NotifydState {
     }
 
     fn post_by_id(&mut self, name_id: u64) -> Vec<NotifyDelivery> {
+        if let Some(name) = self.id_to_name.get(&name_id) {
+            crate::services::locationd::observe_native_notify_post(name);
+        }
         if let Some(entry) = self.entries_by_id.get_mut(&name_id) {
             entry.generation = entry.generation.wrapping_add(1);
         }

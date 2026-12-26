@@ -4315,6 +4315,9 @@ pub fn extract_selected_rootfs_from_ipsw_streaming<'a>(
         is_full,
         on_shard,
     )?;
+    if is_full {
+        sw.enable_rootfs_pack()?;
+    }
 
     super::emit_progress(3, "正在读取 IPSW 清单...");
     let summary = ipsw_fs::inspect_ipsw(ipsw_path)?;

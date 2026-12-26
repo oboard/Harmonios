@@ -22,6 +22,7 @@
 #include "target_image.h"
 #include "vpm_hardware_bridge.h"
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -48,7 +49,6 @@
 #endif
 #include <sys/syscall.h>
 #include <thread>
-#include <type_traits>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -96,7 +96,6 @@ void hm_vpm_mark_process_exited(uint32_t pid, int32_t status);
 bool hm_vpm_is_service_promoted(const char *arg1, const char *exe);
 void hm_vpm_set_c_full_spawner(HmCFullSpawnCallback cb);
 void hm_vpm_set_c_kill_handler(HmCKillCallback cb);
-void hm_vpm_set_va_slot_capacity(bool shared_text_active, uint32_t used_slots, uint32_t max_slots);
 void OnVpmKillProcess(uint32_t pid, int32_t sig);
 bool hm_vpm_attach_app_window(
     uint32_t pid,
@@ -1290,33 +1289,6 @@ std::atomic<bool> g_prewarmRefillThrottledLogged {false};
 // less than 3.5 GiB available. Already-prewarmed slots remain usable; the pool
 // simply drains instead of continuously competing with the foreground app.
 constexpr uint64_t kPrewarmRefillMinAvailKb = 3584ULL * 1024ULL;
-constexpr uint64_t kHostMemLowMb = 1024ULL;
-constexpr uint64_t kHostMemCriticalMb = 640ULL;
-
-template <typename T, typename = void>
-struct HasMaxSlotsMember : std::false_type {};
-
-template <typename T>
-struct HasMaxSlotsMember<T, std::void_t<decltype(std::declval<const T &>().maxSlots)>> : std::true_type {};
-
-template <typename T>
-inline size_t EffectiveVaMaxSlots(const T &cap) noexcept {
-    if constexpr (HasMaxSlotsMember<T>::value) {
-        if (cap.maxSlots > 0) return cap.maxSlots;
-    }
-    return cap.sharedTextActive ? 512u : (cap.legacyArenaSlots > 0 ? cap.legacyArenaSlots : 55u);
-}
-
-inline size_t EffectiveVaUsedSlots(const HmVaSlotCapacity &cap) noexcept {
-    return cap.sharedTextActive ? cap.sharedTextDataSlotsAllocated : cap.legacyArenaUsed;
-}
-
-inline void SyncVaSlotCapacityToRust(const HmVaSlotCapacity &cap) noexcept {
-    hm_vpm_set_va_slot_capacity(
-        cap.sharedTextActive,
-        static_cast<uint32_t>(EffectiveVaUsedSlots(cap)),
-        static_cast<uint32_t>(EffectiveVaMaxSlots(cap)));
-}
 
 uint64_t HostAvailableMemoryKbForPrewarm() {
 #if defined(__linux__) || defined(__OHOS__)
@@ -1435,15 +1407,6 @@ void PrewarmSlotPoolLoop(std::string iosRoot, std::string hotClustersPath) {
         }
         if (HmDataPager::CachedSelfVmaCount() >= 50000) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-            continue;
-        }
-        // In Shared-TEXT mode each process uses a compact pooled private __DATA
-        // slot instead of an 8 GiB CacheVaArena alias; skip legacy 8 GiB prewarm
-        // allocations so we don't waste 39-bit VA space.
-        HmSharedTextLayout stProbe {};
-        if (hm_query_va_slot_capacity().sharedTextActive ||
-            hm_try_load_shared_text_layout(iosRoot.c_str(), stProbe)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5000));
             continue;
         }
         PrewarmedFgSlot slot;
@@ -2154,19 +2117,13 @@ void RunVirtualProcessThread(SpawnJob job)
             }
             return;
         }
-        const auto vaCapBeforePrep = hm_query_va_slot_capacity();
-        SyncVaSlotCapacityToRust(vaCapBeforePrep);
-        const int maxPrepInFlight = vaCapBeforePrep.sharedTextActive ? 24 : 8;
         if (!bypassPrepGate) {
             std::unique_lock<std::mutex> pLock(s_prepGateMutex);
-            s_prepGateCv.wait(pLock, [maxPrepInFlight]() { return s_prepInFlight < maxPrepInFlight; });
+            s_prepGateCv.wait(pLock, []() { return s_prepInFlight < 8; });
             ++s_prepInFlight;
         }
         auto owner = std::make_unique<HmGuestSessionOwner>();
-        // When Shared-TEXT mode is active, lift legacy fgReserve blocking so
-        // 100-250+ concurrent guest processes never fail with
-        // `private-cache-reserve-alias-fg-reserved`.
-        owner->foregroundPriority = isForegroundPriority || vaCapBeforePrep.sharedTextActive;
+        owner->foregroundPriority = isForegroundPriority;
         const bool isAssistiveTouch =
             job.guestExecutable.find("assistivetouchd") != std::string::npos ||
             job.guestExecutable.find("AssistiveTouch.app/") != std::string::npos ||
@@ -2222,9 +2179,7 @@ void RunVirtualProcessThread(SpawnJob job)
             job.guestExecutable.find("com.apple.WebKit.") != std::string::npos;
         if (isForegroundPriority || isWebKitHelper) {
             uint64_t rssMb = HmDataPager::CurrentVmRssMb();
-            const uint64_t availKb = HostAvailableMemoryKbForPrewarm();
-            const bool hostMemLow = (availKb > 0 && (availKb / 1024ULL) < kHostMemLowMb);
-            if (rssMb > 3800 || hostMemLow) {
+            if (rssMb > 3800) {
                 uint64_t jetsamNowNs = 0;
                 hm_guest_clock(nullptr, 0, &jetsamNowNs);
                 constexpr uint64_t kBootProtectNs = 25ULL * 1000000000ULL;
@@ -2290,25 +2245,13 @@ void RunVirtualProcessThread(SpawnJob job)
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                     rssMb = HmDataPager::CurrentVmRssMb();
                 }
-                if (rssMb > 3300 || hostMemLow) {
+                if (rssMb > 3300) {
                     (void)HmDataPager::ReclaimRssEmergency(2900);
                 }
             }
         }
         std::string prepErr = owner->Prepare(desc, expectedBytes->data(), expectedBytes->size());
-        auto vaCapAfterPrep = hm_query_va_slot_capacity();
-        if (vaCapAfterPrep.sharedTextActive &&
-            prepErr == "private-cache-reserve-alias-fg-reserved") {
-            owner->foregroundPriority = true;
-            prepErr = owner->Prepare(desc, expectedBytes->data(), expectedBytes->size());
-            vaCapAfterPrep = hm_query_va_slot_capacity();
-        }
-        SyncVaSlotCapacityToRust(vaCapAfterPrep);
-        // Legacy 62-slot CacheVaArena Jetsam eviction only applies when Shared-TEXT
-        // mode is inactive; in Shared-TEXT mode 100-250+ processes share global __TEXT
-        // and eviction is driven strictly by host MemAvailable / RSS pressure.
-        if (!vaCapAfterPrep.sharedTextActive &&
-            prepErr == "private-cache-reserve-alias" && isForegroundPriority) {
+        if (prepErr == "private-cache-reserve-alias" && isForegroundPriority) {
             PrewarmedFgSlot reclaimed;
             while (prepErr == "private-cache-reserve-alias" && TryPopPrewarmedFgSlot(reclaimed)) {
                 reclaimed.pager.reset();
@@ -2435,7 +2378,6 @@ void RunVirtualProcessThread(SpawnJob job)
                     job.pid, job.guestExecutable.c_str(), prepErr.c_str());
             }
             owner.reset();
-            SyncVaSlotCapacityToRust(hm_query_va_slot_capacity());
             hm_vpm_mark_process_exited(job.pid, 126 << 8);
             std::lock_guard<std::mutex> lock(sim.mutex);
             sim.liveProcs.erase(job.pid);
@@ -2792,7 +2734,6 @@ void RunVirtualProcessThread(SpawnJob job)
             reusedCacheView = std::move(owner->cacheView);
         }
         owner.reset();
-        SyncVaSlotCapacityToRust(hm_query_va_slot_capacity());
 
         if (execReplaced) {
             SpawnJob nextJob;
@@ -2902,6 +2843,8 @@ bool IsHostFilesystemNoopBootTool(const std::string &exe)
            exe == "/usr/libexec/mobile_obliterator";
 }
 
+extern "C" void hm_sim_set_display_render_scale(float scale_factor);
+
 bool ParseJsonBoolField(const std::string &raw, const char *key, bool defaultVal)
 {
     const std::string needle = std::string("\"") + key + "\"";
@@ -2917,6 +2860,27 @@ bool ParseJsonBoolField(const std::string &raw, const char *key, bool defaultVal
     if (raw.compare(valPos, 4, "true") == 0) return true;
     if (raw.compare(valPos, 5, "false") == 0) return false;
     return defaultVal;
+}
+
+float ParseJsonFloatField(const std::string &raw, const char *key, float defaultVal)
+{
+    const std::string needle = std::string("\"") + key + "\"";
+    const size_t pos = raw.find(needle);
+    if (pos == std::string::npos) return defaultVal;
+    const size_t colon = raw.find(':', pos + needle.size());
+    if (colon == std::string::npos) return defaultVal;
+    size_t valPos = colon + 1;
+    while (valPos < raw.size() &&
+           (raw[valPos] == ' ' || raw[valPos] == '\t' || raw[valPos] == '\n' || raw[valPos] == '\r')) {
+        ++valPos;
+    }
+    if (valPos >= raw.size()) return defaultVal;
+    char *endPtr = nullptr;
+    const float parsed = std::strtof(raw.c_str() + valPos, &endPtr);
+    if (endPtr == raw.c_str() + valPos || !std::isfinite(parsed) || parsed <= 0.0f) {
+        return defaultVal;
+    }
+    return parsed;
 }
 
 const char *DisabledFeatureNameForSpawn(
@@ -2984,24 +2948,15 @@ extern "C" int32_t OnVpmFullSpawn(
     job.envp = ParseJsonStringArray(envpJson);
     {
         bool hasHeartbeat = false;
-        bool hasObjcDisablePreopt = false;
         for (const auto &e : job.envp) {
-            if (e.rfind("CA_HEARTBEAT_RATE=", 0) == 0) hasHeartbeat = true;
-            if (e.rfind("OBJC_DISABLE_PREOPTIMIZATION=", 0) == 0) hasObjcDisablePreopt = true;
+            if (e.rfind("CA_HEARTBEAT_RATE=", 0) == 0) {
+                hasHeartbeat = true;
+                break;
+            }
         }
         if (!hasHeartbeat) {
             const uint32_t hz = sim.config.refreshHz ? sim.config.refreshHz : 120u;
             job.envp.push_back("CA_HEARTBEAT_RATE=" + std::to_string(hz));
-        }
-        if (!hasObjcDisablePreopt) {
-            HmSharedTextLayout stLayout {};
-            if (!sim.config.iosRoot.empty() && hm_try_load_shared_text_layout(sim.config.iosRoot.c_str(), stLayout) && stLayout.enabled) {
-                job.envp.push_back("OBJC_DISABLE_PREOPTIMIZATION=1");
-                job.envp.push_back("OBJC_DISABLE_PREATTACHED_CATEGORIES=1");
-                job.envp.push_back("OBJC_DEBUG_DUPLICATE_CLASSES=NO");
-                job.envp.push_back("SWIFT_DEBUG_ENABLE_SHARED_CACHE_PROTOCOL_CONFORMANCES=0");
-                job.envp.push_back("SWIFT_DEBUG_ENABLE_LIB_PRESPECIALIZED_METADATA=0");
-            }
         }
     }
 
@@ -3292,21 +3247,9 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
         const uint32_t panelW = cfg.width ? cfg.width : 1284;
         const uint32_t panelH = cfg.height ? cfg.height : 2778;
         const uint32_t panelPpi = cfg.ppi ? cfg.ppi : 458;
-        uint32_t panelHz = cfg.refreshHz ? cfg.refreshHz : 120;
-        // HarmonyOS LTPO panels often report 60Hz while idle at launch (e.g.
-        // via `aa start` or after Installer finishes). Match execution_probe.cpp:
-        // promote 60Hz -> 120Hz when libnative_display_soloist.so is present so
-        // CA_HEARTBEAT_RATE and IOMobileFramebuffer SyncRate never lock at 60Hz.
-        if (panelHz == 60) {
-            if (void *soloist = dlopen("libnative_display_soloist.so", RTLD_LAZY | RTLD_LOCAL)) {
-                panelHz = 120;
-                dlclose(soloist);
-            }
-        }
-        sim.config.refreshHz = panelHz;
+        const uint32_t panelHz = cfg.refreshHz ? cfg.refreshHz : 120;
 
         hm_vpm_reset_for_boot();
-        SyncVaSlotCapacityToRust(hm_query_va_slot_capacity());
         hm_iokit_set_root_and_panel(
             cfg.iosRoot.c_str(),
             cfg.iosRoot.size(),
@@ -3336,19 +3279,29 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
         }
         bool wallpaperEnabled = false;
         bool widgetsEnabled = false;
+        float renderScale = 0.5f;
         {
             std::ifstream featCfg(cfg.iosRoot + "/System/Library/Caches/harmonios/features.json");
             if (featCfg.is_open()) {
                 std::string raw((std::istreambuf_iterator<char>(featCfg)), std::istreambuf_iterator<char>());
                 wallpaperEnabled = ParseJsonBoolField(raw, "wallpaperEnabled", false);
                 widgetsEnabled = ParseJsonBoolField(raw, "widgetsEnabled", false);
+                renderScale = ParseJsonFloatField(raw, "renderScale", 0.5f);
             }
         }
+        // Apple Watch panels (352x430 .. 410x502) are already tiny (<0.21 MP);
+        // downscaling to 0.5x clamps both axes to 320x320 (square!), breaking
+        // aspect ratio and shifting the boot Apple logo to the top-left corner.
+        if (panelW <= 512 && panelH <= 512) {
+            renderScale = 1.0f;
+        }
+        renderScale = std::max(0.40f, std::min(1.0f, renderScale));
+        hm_sim_set_display_render_scale(renderScale);
         sim.wallpaperEnabled = wallpaperEnabled;
         sim.widgetsEnabled = widgetsEnabled;
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-            "SimFeatures: wallpaper=%{public}d widgets=%{public}d",
-            wallpaperEnabled ? 1 : 0, widgetsEnabled ? 1 : 0);
+            "SimFeatures: wallpaper=%{public}d widgets=%{public}d renderScale=%{public}.2f",
+            wallpaperEnabled ? 1 : 0, widgetsEnabled ? 1 : 0, renderScale);
         launchdJob.envp = {
             sileoBootEnabled
                 ? "PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/sbin:/sbin:/usr/bin:/bin"
@@ -3358,16 +3311,6 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
             "LOGNAME=root",
             "CA_HEARTBEAT_RATE=" + std::to_string(heartbeatHz),
         };
-        {
-            HmSharedTextLayout stLayout {};
-            if (!sim.config.iosRoot.empty() && hm_try_load_shared_text_layout(sim.config.iosRoot.c_str(), stLayout) && stLayout.enabled) {
-                launchdJob.envp.push_back("OBJC_DISABLE_PREOPTIMIZATION=1");
-                launchdJob.envp.push_back("OBJC_DISABLE_PREATTACHED_CATEGORIES=1");
-                launchdJob.envp.push_back("OBJC_DEBUG_DUPLICATE_CLASSES=NO");
-                launchdJob.envp.push_back("SWIFT_DEBUG_ENABLE_SHARED_CACHE_PROTOCOL_CONFORMANCES=0");
-                launchdJob.envp.push_back("SWIFT_DEBUG_ENABLE_LIB_PRESPECIALIZED_METADATA=0");
-            }
-        }
         if (sileoBootEnabled) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
                 "Jailbreak rootless PATH enabled for /sbin/launchd (/var/jb)");
@@ -3409,14 +3352,8 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                 // 2) Reclaim WebKit extensions belonging to backgrounded/exited apps
                 // 3) Under RSS/VMA/slot pressure, proactively reclaim idle extensions / bg apps
                 {
-                    const auto vaCap = hm_query_va_slot_capacity();
-                    SyncVaSlotCapacityToRust(vaCap);
                     const uint64_t rssMb = HmDataPager::CurrentVmRssMb();
-                    const uint64_t availKb = HostAvailableMemoryKbForPrewarm();
-                    const uint64_t availMb = availKb / 1024ULL;
-                    const bool hostMemLow = (availKb > 0 && availMb < kHostMemLowMb);
-                    const bool hostMemCritical = (availKb > 0 && availMb < kHostMemCriticalMb);
-                    const size_t vmas = HmDataPager::CachedSelfVmaCount(rssMb < 3400 && !hostMemLow);
+                    const size_t vmas = HmDataPager::CachedSelfVmaCount(rssMb < 3400);
                     uint64_t nowNs = 0;
                     hm_guest_clock(nullptr, 0, &nowNs);
                     constexpr uint64_t kGraceNs = 15ULL * 1000000000ULL;
@@ -3460,10 +3397,9 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                 }
                             }
                         }
-                        const size_t maxWebContents = vaCap.sharedTextActive ? 6u : 2u;
-                        if (webContents.size() > maxWebContents) {
+                        if (webContents.size() > 2) {
                             std::sort(webContents.begin(), webContents.end());
-                            for (size_t i = 0; i + maxWebContents < webContents.size() && victims.size() < 4; ++i) {
+                            for (size_t i = 0; i + 2 < webContents.size() && victims.size() < 4; ++i) {
                                 const uint64_t age = nowNs > webContents[i].first ? (nowNs - webContents[i].first) : 0;
                                 if (age >= kGraceNs && !alreadyPicked(webContents[i].second)) {
                                     auto it = s.liveProcs.find(webContents[i].second);
@@ -3491,13 +3427,12 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                             }
                         }
 
-                        // Pass C: Proactive pressure reclaim (RSS >= 3400MB, host MemAvailable < 1024MB,
-                        // VMAs >= 46000, or legacy VA slots >= 52).
-                        // When Shared-TEXT AOT private data slots are active, the 55/62-slot 39-bit VA
-                        // ceiling no longer applies and eviction is driven strictly by host MemAvail/RSS/VMA.
+                        // Pass C: Proactive pressure reclaim (RSS >= 3400MB, VMAs >= 46000, or legacy VA slots >= 52).
+                        // When Shared-TEXT AOT private data slots are active, the 60-slot 39-bit VA
+                        // ceiling no longer applies and eviction is driven strictly by RSS/VMA pressure.
+                        const auto vaCap = hm_query_va_slot_capacity();
                         const bool legacySlotPressure = !vaCap.sharedTextActive && s.liveProcs.size() >= 52;
-                        const bool underPressure =
-                            (rssMb >= 3400 || vmas >= 46000 || hostMemLow || legacySlotPressure);
+                        const bool underPressure = (rssMb >= 3400 || vmas >= 46000 || legacySlotPressure);
                         if (underPressure && victims.size() < 2) {
                             std::vector<std::tuple<int, uint64_t, uint32_t, const char *, std::string>> cands;
                             for (const auto &[pid, rec] : s.liveProcs) {
@@ -3511,10 +3446,10 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                     rec.executable.find("com.apple.WebKit.") == std::string::npos) {
                                     cands.emplace_back(0, rec.startedNs, pid, "pressure-appex", rec.executable);
                                 } else if (rec.backgroundedNs != 0 &&
-                                           (rssMb >= 3600 || vmas >= 48000 || hostMemLow) &&
+                                           (rssMb >= 3600 || vmas >= 48000) &&
                                            rec.executable.find("com.apple.WebKit.") == std::string::npos) {
                                     cands.emplace_back(1, rec.backgroundedNs, pid, "pressure-bg-app", rec.executable);
-                                } else if ((rssMb >= 3700 || vmas >= 50000 || hostMemCritical) &&
+                                } else if ((rssMb >= 3700 || vmas >= 50000) &&
                                            (rec.executable.find("PosterBoard") != std::string::npos ||
                                             rec.executable.find("WidgetRenderer_Default") != std::string::npos ||
                                             rec.executable.find("Spotlight") != std::string::npos ||
@@ -3532,15 +3467,10 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
 
                     for (const auto &v : victims) {
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-                            "VPM Lifecycle[r=%{public}d]: evicting pid=%{public}u reason=%{public}s exe=%{public}s (rss=%{public}lluMB avail=%{public}lluMB vmas=%{public}zu procs=%{public}zu sharedText=%{public}d)",
+                            "VPM Lifecycle[r=%{public}d]: evicting pid=%{public}u reason=%{public}s exe=%{public}s (rss=%{public}lluMB vmas=%{public}zu procs=%{public}zu)",
                             round, v.pid, v.reason, v.exe.c_str(),
-                            static_cast<unsigned long long>(rssMb),
-                            static_cast<unsigned long long>(availMb),
-                            vmas, liveCount, vaCap.sharedTextActive ? 1 : 0);
+                            static_cast<unsigned long long>(rssMb), vmas, liveCount);
                         OnVpmKillProcess(v.pid, 9);
-                    }
-                    if (hostMemCritical) {
-                        (void)HmDataPager::ReclaimRssEmergency(2900);
                     }
                 }
                 if (round > 20 && (round % 4) != 0) continue;
@@ -3581,13 +3511,11 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                     auto &sess = oit->second->session;
                     const uint64_t base = sess.g_guestBegin;
                     const int64_t sys = sess.activeRootSyscall.load(std::memory_order_acquire);
-                    const int64_t lastSys = sess.lastRootSyscall.load(std::memory_order_relaxed);
                     const uint64_t pc = sess.activeRootPc.load(std::memory_order_relaxed);
                     const uint64_t lr = sess.activeRootLr.load(std::memory_order_relaxed);
                     const uint64_t fp0 = sess.activeRootFp.load(std::memory_order_relaxed);
                     const uint64_t a0 = sess.activeRootArg0.load(std::memory_order_relaxed);
                     const uint64_t a1 = sess.activeRootArg1.load(std::memory_order_relaxed);
-                    const uint64_t dfReq = sess.dataFaultRequests.load(std::memory_order_relaxed);
                     auto fmtOff = [base](uint64_t addr) -> std::string {
                         char buf[40];
                         if (base && addr >= base && addr - base < (1ULL << 34)) {
@@ -3616,9 +3544,8 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                     const std::string bt = walkBt(fp0);
                     const uint64_t gateTid = sess.guestGateOwnerTid.load(std::memory_order_acquire);
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-                        "SimRootState#%{public}d pid=%{public}u exe=%{public}s sys=%{public}lld lastSys=%{public}lld dfReq=%{public}llu pc=%{public}s lr=%{public}s a0=0x%{public}llx a1=0x%{public}llx gateTid=%{public}llu bt=[%{public}s]",
-                        round, pid, rec.executable.c_str(), (long long)sys, (long long)lastSys,
-                        (unsigned long long)dfReq,
+                        "SimRootState#%{public}d pid=%{public}u exe=%{public}s sys=%{public}lld pc=%{public}s lr=%{public}s a0=0x%{public}llx a1=0x%{public}llx gateTid=%{public}llu bt=[%{public}s]",
+                        round, pid, rec.executable.c_str(), (long long)sys,
                         fmtOff(pc).c_str(), fmtOff(lr).c_str(),
                         (unsigned long long)a0, (unsigned long long)a1,
                         (unsigned long long)gateTid, bt.c_str());
@@ -3928,14 +3855,10 @@ std::string hm_ios_simulator_status_json()
     uint64_t brSeq = 0;
     const float br = hm_vpm_hw_get_brightness(&brSeq);
     const uint32_t sbBootFlags = hm_springboard_boot_flags();
-    const auto vaCap = hm_query_va_slot_capacity();
     std::lock_guard<std::mutex> lock(sim.mutex);
     out << "{"
         << "\"running\":" << (sim.running ? "true" : "false")
         << ",\"booting\":" << (sim.booting ? "true" : "false")
-        << ",\"sharedTextActive\":" << (vaCap.sharedTextActive ? "true" : "false")
-        << ",\"vaSlotsUsed\":" << EffectiveVaUsedSlots(vaCap)
-        << ",\"vaSlotsMax\":" << EffectiveVaMaxSlots(vaCap)
         << ",\"displayBrightness\":" << br
         << ",\"displayBrightnessSeq\":" << brSeq
         << ",\"unpackingRoot\":" << (sim.unpackingRoot.load(std::memory_order_acquire) ? "true" : "false")
@@ -3988,18 +3911,6 @@ std::string hm_ios_simulator_status_json()
 extern "C" uint64_t hm_vpm_presented_frame_count()
 {
     return Sim().presentedFrames.load(std::memory_order_acquire);
-}
-
-extern "C" bool hm_vpm_query_va_slot_capacity_c(
-    bool *outSharedTextActive,
-    uint32_t *outUsedSlots,
-    uint32_t *outMaxSlots)
-{
-    const auto vaCap = hm_query_va_slot_capacity();
-    if (outSharedTextActive) *outSharedTextActive = vaCap.sharedTextActive;
-    if (outUsedSlots) *outUsedSlots = static_cast<uint32_t>(EffectiveVaUsedSlots(vaCap));
-    if (outMaxSlots) *outMaxSlots = static_cast<uint32_t>(EffectiveVaMaxSlots(vaCap));
-    return vaCap.sharedTextActive;
 }
 
 bool hm_ios_simulator_is_landscape()
