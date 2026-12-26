@@ -1,0 +1,355 @@
+import { curves } from '@kit.ArkUI';
+
+@Component
+export struct AssistiveTouchOverlay {
+  @Prop isWatchMode: boolean = false;
+  @Prop hostViewportW: number = 400;
+  @Prop hostViewportH: number = 840;
+
+  onDispatchSwipe: (x0: number, y0: number, x1: number, y1: number, durationMs: number, holdEndMs?: number) => void =
+    () => {};
+  onDispatchButtonTap: (usagePage: number, usage: number, holdMs?: number) => void = () => {};
+  onDispatchButtonState: (usagePage: number, usage: number, down: boolean) => void = () => {};
+  onOpenInstaller: () => void = () => {};
+  onHaptic: (strong: boolean) => void = () => {};
+
+  @State private menuOpen: boolean = false;
+  @State private ballIdle: boolean = true;
+  @State private ballPressed: boolean = false;
+  @State private ballX: number = -1;
+  @State private ballY: number = 420;
+  @State private muted: boolean = false;
+
+  private dragStartX: number = 0;
+  private dragStartY: number = 0;
+  private dragOrigX: number = 0;
+  private dragOrigY: number = 0;
+  private dragged: boolean = false;
+  private idleTimer: number = -1;
+  private homeTapTimer: number = -1;
+  private menuOpenedAtMs: number = 0;
+
+  aboutToDisappear(): void {
+    this.clearTimers();
+  }
+
+  private clearTimers(): void {
+    if (this.idleTimer !== -1) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = -1;
+    }
+    if (this.homeTapTimer !== -1) {
+      clearTimeout(this.homeTapTimer);
+      this.homeTapTimer = -1;
+    }
+  }
+
+  private dispatchWatchCrownDoubleClick(): void {
+    this.onDispatchButtonTap(0x0C, 0x40, 40);
+    setTimeout(() => {
+      this.onDispatchButtonTap(0x0C, 0x40, 40);
+    }, 105);
+  }
+
+  private onHomeTap(): void {
+    if (this.homeTapTimer !== -1) {
+      clearTimeout(this.homeTapTimer);
+      this.homeTapTimer = -1;
+      this.closeMenu();
+      if (this.isWatchMode) {
+        this.dispatchWatchCrownDoubleClick();
+      } else {
+        this.onDispatchSwipe(0.50, 0.99, 0.50, 0.66, 220, 260);
+      }
+      return;
+    }
+    this.homeTapTimer = setTimeout(() => {
+      this.homeTapTimer = -1;
+      this.closeMenu();
+      // Dual dispatch: real Home/Crown button (0x0C/0x40) + Home bar swipe on iOS
+      // so fullscreen apps/games always exit reliably.
+      this.onDispatchButtonTap(0x0C, 0x40, 50);
+      if (!this.isWatchMode) {
+        setTimeout(() => {
+          this.onDispatchSwipe(0.50, 0.99, 0.50, 0.64, 150);
+        }, 80);
+      }
+    }, 240);
+  }
+
+  private scheduleIdle(): void {
+    this.clearTimers();
+    if (this.menuOpen) {
+      this.ballIdle = false;
+      return;
+    }
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = -1;
+      if (!this.menuOpen) {
+        animateTo({ duration: 280, curve: Curve.EaseOut }, () => {
+          this.ballIdle = true;
+        });
+      }
+    }, 3000);
+  }
+
+  private resolvedX(): number {
+    const ballSize = 54;
+    const edgeMargin = 8;
+    const maxX = Math.max(edgeMargin, this.hostViewportW - ballSize - edgeMargin);
+    if (this.ballX < 0) {
+      return maxX;
+    }
+    return Math.max(edgeMargin, Math.min(maxX, this.ballX));
+  }
+
+  private resolvedY(): number {
+    const ballSize = 54;
+    const minY = 72;
+    const maxY = Math.max(minY, this.hostViewportH - ballSize - 72);
+    return Math.max(minY, Math.min(maxY, this.ballY));
+  }
+
+  private handleBallTouch(event: TouchEvent): void {
+    if (!event.touches || event.touches.length === 0) {
+      return;
+    }
+    const tx = event.touches[0].windowX;
+    const ty = event.touches[0].windowY;
+    if (event.type === TouchType.Down) {
+      this.clearTimers();
+      this.ballIdle = false;
+      animateTo({ curve: curves.springMotion(0.28, 0.68) }, () => {
+        this.ballPressed = true;
+      });
+      this.dragStartX = tx;
+      this.dragStartY = ty;
+      this.dragOrigX = this.resolvedX();
+      this.dragOrigY = this.resolvedY();
+      this.dragged = false;
+    } else if (event.type === TouchType.Move) {
+      const dx = tx - this.dragStartX;
+      const dy = ty - this.dragStartY;
+      if (!this.dragged && (Math.abs(dx) > 6 || Math.abs(dy) > 6)) {
+        this.dragged = true;
+      }
+      if (this.dragged) {
+        const ballSize = 54;
+        const maxX = Math.max(8, this.hostViewportW - ballSize - 8);
+        const maxY = Math.max(72, this.hostViewportH - ballSize - 72);
+        this.ballX = Math.max(8, Math.min(maxX, this.dragOrigX + dx));
+        this.ballY = Math.max(72, Math.min(maxY, this.dragOrigY + dy));
+      }
+    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      animateTo({ curve: curves.springMotion(0.30, 0.72) }, () => {
+        this.ballPressed = false;
+      });
+      if (this.dragged) {
+        const ballSize = 54;
+        const edgeMargin = 8;
+        const maxX = Math.max(edgeMargin, this.hostViewportW - ballSize - edgeMargin);
+        const snapRight = (this.resolvedX() + ballSize / 2) >= (this.hostViewportW / 2);
+        animateTo({ curve: curves.springMotion(0.36, 0.78) }, () => {
+          this.ballX = snapRight ? maxX : edgeMargin;
+        });
+        this.scheduleIdle();
+      } else if (event.type === TouchType.Up) {
+        this.onHaptic(false);
+        this.menuOpenedAtMs = Date.now();
+        animateTo({ curve: curves.springMotion(0.38, 0.84) }, () => {
+          this.menuOpen = true;
+          this.ballIdle = false;
+        });
+      }
+      this.dragged = false;
+    }
+  }
+
+  private closeMenu(): void {
+    animateTo({ curve: curves.springMotion(0.36, 0.86) }, () => {
+      this.menuOpen = false;
+    });
+    this.scheduleIdle();
+  }
+
+  @Builder
+  private menuCell(symbolRes: Resource, label: string, onTap: () => void, autoClose: boolean = true) {
+    Column({ space: 7 }) {
+      SymbolGlyph(symbolRes)
+        .fontSize(31)
+        .fontColor(['#F2F2F7'])
+        .fontWeight(FontWeight.Regular)
+      Text(label)
+        .fontSize(12.5)
+        .lineHeight(16)
+        .fontColor('#EBEBF0')
+        .textAlign(TextAlign.Center)
+        .maxLines(2)
+    }
+    .layoutWeight(1)
+    .height(78)
+    .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
+    .borderRadius(16)
+    .onClick(() => {
+      // Prevent the tap that expanded the floating ball from clicking through
+      // onto whichever menu cell lands under the finger.
+      if (Date.now() - this.menuOpenedAtMs < 260) {
+        return;
+      }
+      this.onHaptic(false);
+      if (autoClose) {
+        this.closeMenu();
+      }
+      onTap();
+    })
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      // Transparent full-screen dismiss layer when expanded (keeps wallpaper vivid)
+      if (this.menuOpen) {
+        Column()
+          .width('100%')
+          .height('100%')
+          .backgroundColor('#01000000')
+          .zIndex(899)
+          .onClick(() => {
+            this.closeMenu();
+          })
+          .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
+            [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
+      }
+
+      // Single persistent morphing container: smoothly springs from the circular edge ball
+      // into the centered 7-item frosted glass squircle panel (and back).
+      Stack({ alignContent: Alignment.Center }) {
+        // Collapsed circular floating ball visual
+        Stack({ alignContent: Alignment.Center }) {
+          Circle()
+            .width(42)
+            .height(42)
+            .fill('#2BFFFFFF')
+          Circle()
+            .width(33)
+            .height(33)
+            .fill('#52FFFFFF')
+          Circle()
+            .width(24)
+            .height(24)
+            .fill('#EBFFFFFF')
+        }
+        .width(54)
+        .height(54)
+        .opacity(this.menuOpen ? 0 : 1)
+        .hitTestBehavior(this.menuOpen ? HitTestMode.None : HitTestMode.Default)
+
+        // Expanded 7-item symmetric perimeter menu (empty center, no Lock Screen)
+        Column({ space: 10 }) {
+          // Top row: 通知中心 · (empty) · 控制中心
+          Row() {
+            this.menuCell($r('sys.symbol.bell_fill'), '通知\n中心', () => {
+              this.onDispatchSwipe(0.28, 0.02, 0.28, 0.68, 200);
+            })
+            Column()
+              .layoutWeight(1)
+              .height(78)
+            this.menuCell($r('sys.symbol.slider_horizontal_2'), '控制\n中心', () => {
+              if (this.isWatchMode) {
+                this.onDispatchButtonTap(0x0C, 0x30, 60);
+              } else {
+                this.onDispatchSwipe(0.88, 0.02, 0.88, 0.44, 180);
+              }
+            })
+          }
+          .width('100%')
+
+          // Middle row: 聚焦搜索 · (empty center) · App 切换器
+          Row() {
+            this.menuCell($r('sys.symbol.magnifyingglass'), '聚焦搜索', () => {
+              this.onDispatchSwipe(0.50, 0.35, 0.50, 0.68, 180);
+            })
+            Column()
+              .layoutWeight(1)
+              .height(78)
+            this.menuCell($r('sys.symbol.rectangle_on_rectangle'), 'App 切换器', () => {
+              if (this.isWatchMode) {
+                this.dispatchWatchCrownDoubleClick();
+              } else {
+                this.onDispatchSwipe(0.50, 0.99, 0.50, 0.66, 220, 260);
+              }
+            })
+          }
+          .width('100%')
+
+          // Bottom row: 静音 · 主屏幕 · 果易通
+          Row() {
+            this.menuCell(
+              this.muted ? $r('sys.symbol.speaker_slash') : $r('sys.symbol.speaker_wave_2'),
+              this.muted ? '取消静音' : '静音',
+              () => {
+                this.muted = !this.muted;
+                this.onDispatchButtonState(0x0B, 0x2E, this.muted);
+              }
+            )
+            this.menuCell($r('sys.symbol.circle_inset_filled'), '主屏幕', () => {
+              this.onHomeTap();
+            }, false)
+            this.menuCell($r('sys.symbol.gearshape'), '果易通', () => {
+              this.onOpenInstaller();
+            })
+          }
+          .width('100%')
+        }
+        .width(286)
+        .padding({ left: 16, right: 16, top: 20, bottom: 20 })
+        .opacity(this.menuOpen ? 1 : 0)
+        .scale({
+          x: this.menuOpen ? 1.0 : 0.55,
+          y: this.menuOpen ? 1.0 : 0.55,
+        })
+        .hitTestBehavior(this.menuOpen ? HitTestMode.Default : HitTestMode.None)
+      }
+      .width(this.menuOpen ? 286 : 54)
+      .height(this.menuOpen ? 288 : 54)
+      .clip(true)
+      .borderRadius(this.menuOpen ? 42 : 27)
+      .backgroundColor(this.menuOpen ? '#381A1C24' : '#451C1C1E')
+      .backgroundBlurStyle(BlurStyle.Thin, {
+        colorMode: ThemeColorMode.DARK,
+        adaptiveColor: AdaptiveColor.DEFAULT,
+        scale: 1.0,
+      })
+      .border({ width: 0.75, color: this.menuOpen ? '#2BFFFFFF' : '#38FFFFFF' })
+      .shadow({
+        radius: this.menuOpen ? 28 : 16,
+        color: this.menuOpen ? '#50000000' : '#55000000',
+        offsetX: 0,
+        offsetY: this.menuOpen ? 10 : 4,
+      })
+      .scale({
+        x: (!this.menuOpen && this.ballPressed) ? 1.15 : 1.0,
+        y: (!this.menuOpen && this.ballPressed) ? 1.15 : 1.0,
+      })
+      .opacity(this.menuOpen ? 1.0 : (this.ballIdle ? 0.42 : 0.96))
+      .position({
+        x: this.menuOpen
+          ? Math.max(8, (this.hostViewportW - 286) / 2)
+          : this.resolvedX(),
+        y: this.menuOpen
+          ? Math.max(72, (this.hostViewportH - 288) / 2)
+          : this.resolvedY(),
+      })
+      .zIndex(950)
+      .onTouch((event: TouchEvent) => {
+        if (!this.menuOpen) {
+          this.handleBallTouch(event);
+        }
+      })
+    }
+    .width('100%')
+    .height('100%')
+    .hitTestBehavior(HitTestMode.None)
+    .zIndex(950)
+  }
+}

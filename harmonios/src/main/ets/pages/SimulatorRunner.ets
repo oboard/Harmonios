@@ -1,32 +1,32 @@
 import { common, Want } from '@kit.AbilityKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { webview } from '@kit.ArkWeb';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { curves, display, window } from '@kit.ArkUI';
+import { display, window } from '@kit.ArkUI';
 import { vibrator } from '@kit.SensorServiceKit';
 import { loadRuntime, RuntimeExports } from 'libhm_load_probe.so';
 import { cacheLibraryName } from 'ioscache';
 import { HostLocationFix, simulatorHardwareBridge } from '../model/SimulatorHardwareBridge';
+import { DuoViewportRect, fitDuoWindow, fitsBootPanel } from '../model/DuoViewport';
 import {
-  DUO_INNER_DISPLAY,
   DUO_MODEL,
-  DUO_OUTER_DISPLAY,
-  DUO_POSTURE_EXPANDED,
   DUO_POSTURE_FOLDED,
-  DUO_POSTURE_HALF_FOLDED,
   DuoCreaseRectPt,
-  DuoDisplayConfig,
   DuoHostBridge,
   DuoHostClass,
-  DuoViewportRect,
   classifyHostDisplay,
-  computeDuoViewport,
   defaultAngleForPosture,
+  isFoldableDevice,
   postureFromAngle,
   queryCreaseRectsGuestPt,
   queryCurrentPosture,
   resolveDuoDisplayForPosture,
 } from '../model/DuoHostBridge';
+import { WatchShell } from '../components/WatchShell';
+import { DuoShell } from '../components/DuoShell';
+import { PhoneShell } from '../components/PhoneShell';
+import { AssistiveTouchOverlay } from '../components/AssistiveTouchOverlay';
 
 const DOMAIN = 0x484d;
 const TAG = 'HarmoniosSimulator';
@@ -43,20 +43,6 @@ interface WatchDisplayConfig {
   height: number;
   ppi: number;
   hz: number;
-}
-
-interface DuoFrameLayout {
-  stageW: number;
-  stageH: number;
-  baseW: number;
-  baseH: number;
-  spineX: number;
-  baseY: number;
-  foldDeg: number;
-  leftProjW: number;
-  outerR: number;
-  hingeR: number;
-  bezelW: number;
 }
 
 interface SimulatorLiveProcess {
@@ -164,6 +150,7 @@ function injectSimShimIntoHtml(html: string, handlers: string[], userScripts: st
 @Component
 struct SimWebViewItem {
   @ObjectLink item: SimWebViewOverlay;
+  @Prop viewportScale: number = 1;
   onPostEvent: (type: string, webViewId: number, evalId: number, arg1: string, arg2: string, arg3: string, flags: number) => void =
     () => {};
   onExecuteCommand: (item: SimWebViewOverlay, cmd: SimWebViewCommand) => void = () => {};
@@ -201,9 +188,9 @@ struct SimWebViewItem {
       .mixedMode(MixedMode.All)
       .cacheMode(CacheMode.Default)
       .backgroundColor('#FFFFFF')
-      .position({ x: this.item.x, y: this.item.y })
-      .width(Math.max(1, this.item.w))
-      .height(Math.max(1, this.item.h))
+      .position({ x: this.item.x * this.viewportScale, y: this.item.y * this.viewportScale })
+      .width(Math.max(1, this.item.w * this.viewportScale))
+      .height(Math.max(1, this.item.h * this.viewportScale))
       .visibility(this.item.visible ? Visibility.Visible : Visibility.None)
       .hitTestBehavior(this.item.visible ? HitTestMode.Default : HitTestMode.None)
       .onControllerAttached(() => {
@@ -339,41 +326,20 @@ struct SimulatorRunner {
   @State webViews: SimWebViewOverlay[] = [];
   @State isWatchMode: boolean = false;
   @State watchModelLabel: string = 'Apple Watch Series 9';
-  @State watchBandVisible: boolean = true;
-  @State watchBandColorIdx: number = 0;
-  @State watchCrownOffset: number = 0;
-  @State watchCrownPressed: boolean = false;
-  @State assistiveMenuOpen: boolean = false;
-  @State assistiveBallIdle: boolean = true;
-  @State assistiveBallPressed: boolean = false;
   @State assistiveTouchEnabled: boolean = true;
-  @State assistiveBallX: number = -1;
-  @State assistiveBallY: number = 420;
-  @State assistiveMuted: boolean = false;
-  private assistiveDragStartX: number = 0;
-  private assistiveDragStartY: number = 0;
-  private assistiveDragOrigX: number = 0;
-  private assistiveDragOrigY: number = 0;
-  private assistiveDragged: boolean = false;
-  private assistiveIdleTimer: number = -1;
-  private assistiveHomeTapTimer: number = -1;
-  private assistiveMenuOpenedAtMs: number = 0;
-  private hostViewportW: number = 400;
-  private hostViewportH: number = 840;
-  @State watchSideBtnPressed: boolean = false;
-  @State watchYaw: number = 0;
-  @State watchPitch: number = 0;
+  @State hostViewportW: number = 400;
+  @State hostViewportH: number = 840;
   @State isDuoMode: boolean = false;
   @State duoHostClass: DuoHostClass = 'adaptive-case';
   @State duoHingeAngle: number = 0;
   @State duoPosture: number = DUO_POSTURE_FOLDED;
-  @State duoControlsExpanded: boolean = false;
-  @State duoShowBezel: boolean = true;
   @State duoCreaseRectPt: DuoCreaseRectPt = { x: 0, y: 0, width: 0, height: 0 };
   @State duoContainerWidthVp: number = 428;
   @State duoContainerHeightVp: number = 926;
 
   private readonly duoBridge: DuoHostBridge = new DuoHostBridge();
+  @State fitBootPanel: boolean = false;
+  @State duoFrameLandscape: boolean = false;
   private duoDetentBucket: number = 3;
   private duoCommittedPosture: number = DUO_POSTURE_FOLDED;
   private duoAnimTimer: number = -1;
@@ -382,30 +348,6 @@ struct SimulatorRunner {
   private duoAnimStartAngle: number = 0;
   private duoAnimTargetAngle: number = 0;
   private duoAnimTargetPosture: number | undefined = undefined;
-
-  private readonly watchBandColors: string[] = [
-    '#20242E', // Midnight
-    '#19191B', // Black
-    '#21355A', // Navy
-    '#2E3B30', // Forest
-    '#4A2632', // Plum
-    '#E4DDCD', // Starlight
-    '#E2632B', // Orange
-  ];
-  private watchCrownLastY: number = 0;
-  private watchCrownDetentBucket: number = 0;
-  private watchCrownVelocity: number = 0;
-  private watchCrownCoastTimer: number = -1;
-  private watchCrownHoldTimer: number = -1;
-  private watchCrownReleaseTimer: number = -1;
-  private watchCrownLastTapUpMs: number = 0;
-  private watchCrownTurning: boolean = false;
-  private watchCrownHeld: boolean = false;
-  private watchCrownDownY: number = 0;
-  private watchCrownLastMoveMs: number = 0;
-  private watchPoseLastX: number = 0;
-  private watchPoseLastY: number = 0;
-  private watchBgLastTapMs: number = 0;
 
   private runtime: RuntimeExports | undefined = undefined;
   private surfaceId: string = '';
@@ -457,7 +399,7 @@ struct SimulatorRunner {
     this.duoContainerWidthVp = Math.max(1, this.surfaceWidthPx / Math.max(1, this.pixelRatio));
     this.duoContainerHeightVp = Math.max(1, this.surfaceHeightPx / Math.max(1, this.pixelRatio));
     this.detectWatchModeFromActiveVm();
-    if (this.isDuoMode) {
+    if (this.isDuoMode && !this.fitBootPanel) {
       this.startDuoHostBridge();
     }
     this.capturePendingOpenAppFromWant();
@@ -490,13 +432,25 @@ struct SimulatorRunner {
     if (this.isDuoMode) {
       return;
     }
+    this.fitBootPanel = fitsBootPanel(deviceInfo.productModel, isFoldableDevice());
     this.isDuoMode = true;
-    this.duoHostClass = classifyHostDisplay(this.surfaceWidthPx, this.surfaceHeightPx);
-    const posture = queryCurrentPosture();
+    this.duoHostClass = this.fitBootPanel ? 'native-wide-fold' :
+      classifyHostDisplay(this.surfaceWidthPx, this.surfaceHeightPx);
+    // Booting the landscape Duo panel on HOP-AL00 crops and inverts the
+    // home screen. Keep one portrait guest panel even on an expanded boot.
+    const posture = this.fitBootPanel ? DUO_POSTURE_FOLDED : queryCurrentPosture();
+    const panel = resolveDuoDisplayForPosture(posture);
+    this.duoFrameLandscape = panel.width > panel.height;
     this.duoPosture = posture;
     this.duoHingeAngle = defaultAngleForPosture(posture);
     this.duoDetentBucket = this.duoDetentBucketForAngle(this.duoHingeAngle);
     this.syncDuoCreaseFromHost();
+  }
+
+  private duoWindowViewport(): DuoViewportRect {
+    const panel = resolveDuoDisplayForPosture(this.duoPosture);
+    return fitDuoWindow(this.duoContainerWidthVp, this.duoContainerHeightVp,
+      panel.width, panel.height, this.duoFrameLandscape);
   }
 
   private duoDetentBucketForAngle(angleDeg: number): number {
@@ -639,7 +593,7 @@ struct SimulatorRunner {
       const nextBucket = this.duoDetentBucketForAngle(clamped);
       if (nextBucket !== this.duoDetentBucket) {
         this.duoDetentBucket = nextBucket;
-        this.triggerWatchHaptic(false);
+        this.triggerHaptic(false);
       }
     }
 
@@ -662,78 +616,6 @@ struct SimulatorRunner {
       this.duoCommittedPosture = nextPosture;
       this.pushDuoStateToNative(committedChanged);
     }
-  }
-
-  private duoPostureLabel(posture: number): string {
-    if (posture === DUO_POSTURE_FOLDED) {
-      return '外屏';
-    }
-    if (posture === DUO_POSTURE_HALF_FOLDED) {
-      return '半折叠';
-    }
-    return '展开';
-  }
-
-  private duoLayout(): DuoFrameLayout {
-    const reserveTopVp = 36;
-    const reserveBottomVp = this.duoControlsExpanded ? 148 : 88;
-    const padX = this.duoShowBezel ? 20 : 4;
-    const stageW = Math.max(120, this.duoContainerWidthVp - padX * 2);
-    const stageH = Math.max(160, this.duoContainerHeightVp - reserveTopVp - reserveBottomVp);
-    const bezelW = this.duoShowBezel ? 2.5 : 0;
-    const fitW = Math.max(100, stageW - bezelW * 2 - (this.duoShowBezel ? 8 : 0));
-    const fitH = Math.max(140, stageH - bezelW * 2 - (this.duoShowBezel ? 8 : 0));
-
-    // Both folded and unfolded states use contain box fit inside the stage.
-    const closedFit = computeDuoViewport(fitW, fitH, DUO_OUTER_DISPLAY.width, DUO_OUTER_DISPLAY.height);
-    const openFit = computeDuoViewport(fitW, fitH, DUO_INNER_DISPLAY.width, DUO_INNER_DISPLAY.height);
-
-    // Drive ALL visual geometry strictly from the continuous angle [0, 180]
-    // so there is NEVER a discrete jump at the 30° posture threshold.
-    const t = Math.max(0, Math.min(1, this.duoHingeAngle / 180));
-    const openHalfW = openFit.width / 2;
-
-    // As the device unfolds (t: 0 -> 1):
-    // - right page smoothly scales from contained outer box to half of contained open box
-    // - spineX smoothly glides rightward from the centered closed left edge to stageW / 2
-    const baseW = closedFit.width + (openHalfW - closedFit.width) * t;
-    const baseH = closedFit.height + (openFit.height - closedFit.height) * t;
-    const closedSpineX = (stageW - closedFit.width) / 2;
-    const openSpineX = stageW / 2;
-    const spineX = closedSpineX + (openSpineX - closedSpineX) * t;
-    const baseY = (stageH - baseH) / 2;
-
-    const foldDeg = Math.max(0, Math.min(180, 180 - this.duoHingeAngle));
-    const leftProjW = baseW * Math.max(0, Math.cos((foldDeg * Math.PI) / 180));
-
-    const openScale = openFit.scale * 3;
-    const closedScale = closedFit.scale * 3;
-    const vpPerPt = closedScale + (openScale - closedScale) * t;
-    const outerR = this.duoShowBezel ? Math.max(14, Math.min(48, 55 * vpPerPt)) : 0;
-    const hingeBlend = Math.max(0, 1 - t * 6); // smoothly vanishes over 0°..30°
-    const hingeR = this.duoShowBezel ? Math.max(0, Math.min(12, 8 * closedScale) * hingeBlend) : 0;
-
-    return {
-      stageW,
-      stageH,
-      baseW,
-      baseH,
-      spineX,
-      baseY,
-      foldDeg,
-      leftProjW,
-      outerR,
-      hingeR,
-      bezelW,
-    };
-  }
-
-  private duoCreaseOpacity(): number {
-    if (this.duoHingeAngle <= 0.5 || this.duoHingeAngle >= 179.5) {
-      return 0;
-    }
-    const fold = Math.max(0, Math.min(180, 180 - this.duoHingeAngle));
-    return Math.max(0, Math.min(0.85, Math.sin((fold * Math.PI) / 180) * 0.85));
   }
 
   private resolveWatchDisplayConfig(): WatchDisplayConfig {
@@ -784,10 +666,6 @@ struct SimulatorRunner {
     this.stopBootStatusPoller();
     this.stopHardwareSyncPoller();
     this.stopWebViewBridgePoller();
-    this.stopWatchCrownCoasting();
-    this.clearWatchCrownHoldTimer();
-    this.clearWatchCrownReleaseTimer();
-    this.clearAssistiveIdleTimer();
     this.stopDuoAnimation();
     this.duoBridge.stop();
     simulatorHardwareBridge.stopBluetoothObserver();
@@ -967,7 +845,7 @@ struct SimulatorRunner {
     return 'Apple Watch';
   }
 
-  private triggerWatchHaptic(strong: boolean): void {
+  private triggerHaptic(strong: boolean): void {
     try {
       vibrator.startVibration(
         {
@@ -982,168 +860,26 @@ struct SimulatorRunner {
     } catch (_) {}
   }
 
-  private stopWatchCrownCoasting(): void {
-    if (this.watchCrownCoastTimer !== -1) {
-      clearInterval(this.watchCrownCoastTimer);
-      this.watchCrownCoastTimer = -1;
-    }
-    this.watchCrownVelocity = 0;
+  private dispatchButtonState(usagePage: number, usage: number, down: boolean): void {
+    try {
+      this.runtime?.dispatchIosSimulatorButton?.(usagePage, usage, down);
+    } catch (_) {}
   }
 
-  private clearWatchCrownHoldTimer(): void {
-    if (this.watchCrownHoldTimer !== -1) {
-      clearTimeout(this.watchCrownHoldTimer);
-      this.watchCrownHoldTimer = -1;
-    }
+  private dispatchScroll(dx: number, dy: number): void {
+    try {
+      this.runtime?.dispatchIosSimulatorScroll?.(dx, dy);
+    } catch (_) {}
   }
 
-  private clearWatchCrownReleaseTimer(): void {
-    if (this.watchCrownReleaseTimer !== -1) {
-      clearTimeout(this.watchCrownReleaseTimer);
-      this.watchCrownReleaseTimer = -1;
-    }
-  }
-
-  private clearAssistiveIdleTimer(): void {
-    if (this.assistiveIdleTimer !== -1) {
-      clearTimeout(this.assistiveIdleTimer);
-      this.assistiveIdleTimer = -1;
-    }
-    if (this.assistiveHomeTapTimer !== -1) {
-      clearTimeout(this.assistiveHomeTapTimer);
-      this.assistiveHomeTapTimer = -1;
-    }
-  }
-
-  private dispatchWatchCrownDoubleClick(): void {
-    this.dispatchAssistiveButton(0x0C, 0x40, 40);
-    setTimeout(() => {
-      this.dispatchAssistiveButton(0x0C, 0x40, 40);
-    }, 105);
-  }
-
-  private onAssistiveHomeTap(): void {
-    if (this.assistiveHomeTapTimer !== -1) {
-      clearTimeout(this.assistiveHomeTapTimer);
-      this.assistiveHomeTapTimer = -1;
-      this.closeAssistiveMenu();
-      if (this.isWatchMode) {
-        this.dispatchWatchCrownDoubleClick();
-      } else {
-        this.dispatchAssistiveSwipe(0.50, 0.99, 0.50, 0.66, 220, 260);
-      }
-      return;
-    }
-    this.assistiveHomeTapTimer = setTimeout(() => {
-      this.assistiveHomeTapTimer = -1;
-      this.closeAssistiveMenu();
-      // Dual dispatch: real Home/Crown button (0x0C/0x40) + Home bar swipe on iOS
-      // so fullscreen apps/games always exit reliably.
-      this.dispatchAssistiveButton(0x0C, 0x40, 50);
-      if (!this.isWatchMode) {
-        setTimeout(() => {
-          this.dispatchAssistiveSwipe(0.50, 0.99, 0.50, 0.64, 150);
-        }, 80);
-      }
-    }, 240);
-  }
-
-  private scheduleAssistiveIdle(): void {
-    this.clearAssistiveIdleTimer();
-    if (this.assistiveMenuOpen) {
-      this.assistiveBallIdle = false;
-      return;
-    }
-    this.assistiveIdleTimer = setTimeout(() => {
-      this.assistiveIdleTimer = -1;
-      if (!this.assistiveMenuOpen) {
-        animateTo({ duration: 280, curve: Curve.EaseOut }, () => {
-          this.assistiveBallIdle = true;
-        });
-      }
-    }, 3000);
-  }
-
-  private resolvedAssistiveX(): number {
-    const ballSize = 54;
-    const edgeMargin = 8;
-    const maxX = Math.max(edgeMargin, this.hostViewportW - ballSize - edgeMargin);
-    if (this.assistiveBallX < 0) {
-      return maxX;
-    }
-    return Math.max(edgeMargin, Math.min(maxX, this.assistiveBallX));
-  }
-
-  private resolvedAssistiveY(): number {
-    const ballSize = 54;
-    const minY = 72;
-    const maxY = Math.max(minY, this.hostViewportH - ballSize - 72);
-    return Math.max(minY, Math.min(maxY, this.assistiveBallY));
-  }
-
-  private handleAssistiveBallTouch(event: TouchEvent): void {
-    if (!event.touches || event.touches.length === 0) {
-      return;
-    }
-    const tx = event.touches[0].windowX;
-    const ty = event.touches[0].windowY;
-    if (event.type === TouchType.Down) {
-      this.clearAssistiveIdleTimer();
-      this.assistiveBallIdle = false;
-      animateTo({ curve: curves.springMotion(0.28, 0.68) }, () => {
-        this.assistiveBallPressed = true;
-      });
-      this.assistiveDragStartX = tx;
-      this.assistiveDragStartY = ty;
-      this.assistiveDragOrigX = this.resolvedAssistiveX();
-      this.assistiveDragOrigY = this.resolvedAssistiveY();
-      this.assistiveDragged = false;
-    } else if (event.type === TouchType.Move) {
-      const dx = tx - this.assistiveDragStartX;
-      const dy = ty - this.assistiveDragStartY;
-      if (!this.assistiveDragged && (Math.abs(dx) > 6 || Math.abs(dy) > 6)) {
-        this.assistiveDragged = true;
-      }
-      if (this.assistiveDragged) {
-        const ballSize = 54;
-        const maxX = Math.max(8, this.hostViewportW - ballSize - 8);
-        const maxY = Math.max(72, this.hostViewportH - ballSize - 72);
-        this.assistiveBallX = Math.max(8, Math.min(maxX, this.assistiveDragOrigX + dx));
-        this.assistiveBallY = Math.max(72, Math.min(maxY, this.assistiveDragOrigY + dy));
-      }
-    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-      animateTo({ curve: curves.springMotion(0.30, 0.72) }, () => {
-        this.assistiveBallPressed = false;
-      });
-      if (this.assistiveDragged) {
-        const ballSize = 54;
-        const edgeMargin = 8;
-        const maxX = Math.max(edgeMargin, this.hostViewportW - ballSize - edgeMargin);
-        const snapRight = (this.resolvedAssistiveX() + ballSize / 2) >= (this.hostViewportW / 2);
-        animateTo({ curve: curves.springMotion(0.36, 0.78) }, () => {
-          this.assistiveBallX = snapRight ? maxX : edgeMargin;
-        });
-        this.scheduleAssistiveIdle();
-      } else if (event.type === TouchType.Up) {
-        this.triggerWatchHaptic(false);
-        this.assistiveMenuOpenedAtMs = Date.now();
-        animateTo({ curve: curves.springMotion(0.38, 0.84) }, () => {
-          this.assistiveMenuOpen = true;
-          this.assistiveBallIdle = false;
-        });
-      }
-      this.assistiveDragged = false;
-    }
-  }
-
-  private closeAssistiveMenu(): void {
-    animateTo({ curve: curves.springMotion(0.36, 0.86) }, () => {
-      this.assistiveMenuOpen = false;
-    });
-    this.scheduleAssistiveIdle();
-  }
-
-  private dispatchAssistiveSwipe(x0: number, y0: number, x1: number, y1: number, durationMs: number, holdEndMs: number = 0): void {
+  private dispatchAssistiveSwipe(
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    durationMs: number,
+    holdEndMs: number = 0
+  ): void {
     const rt = this.runtime;
     if (!rt?.dispatchIosSimulatorTouch) {
       return;
@@ -1185,165 +921,6 @@ struct SimulatorRunner {
       abilityName: 'InstallerAbility',
     }).catch((err: Error) => {
       hilog.error(DOMAIN, TAG, 'openInstallerFromAssistive failed: %{public}s', err?.message ?? String(err));
-    });
-  }
-
-  private setWatchCrownPressed(down: boolean): void {
-    this.watchCrownPressed = down;
-    if (down) {
-      this.triggerWatchHaptic(true);
-    }
-    try {
-      this.runtime?.dispatchIosSimulatorButton?.(0x0C, 0x40, down);
-    } catch (_) {}
-  }
-
-  private turnWatchCrown(deltaVp: number): void {
-    if (!Number.isFinite(deltaVp) || Math.abs(deltaVp) < 0.01) {
-      return;
-    }
-    this.watchCrownOffset += deltaVp / 5.0;
-    const detentBucket = Math.floor(this.watchCrownOffset / 2.2);
-    if (detentBucket !== this.watchCrownDetentBucket) {
-      this.watchCrownDetentBucket = detentBucket;
-      this.triggerWatchHaptic(false);
-    }
-    // Mirror iDroid WatchCase: dragging finger down along the crown scrolls watchOS up.
-    const scrollDelta = -deltaVp * 0.9;
-    try {
-      this.runtime?.dispatchIosSimulatorScroll?.(0, scrollDelta);
-    } catch (_) {}
-  }
-
-  private startWatchCrownCoasting(initialVelocityVpPerSec: number): void {
-    this.stopWatchCrownCoasting();
-    if (Math.abs(initialVelocityVpPerSec) < 120) {
-      return;
-    }
-    this.watchCrownVelocity = Math.max(-1800, Math.min(1800, initialVelocityVpPerSec));
-    this.watchCrownCoastTimer = setInterval(() => {
-      const stepVp = this.watchCrownVelocity * 0.016;
-      this.turnWatchCrown(stepVp);
-      this.watchCrownVelocity *= 0.92;
-      if (Math.abs(this.watchCrownVelocity) < 35) {
-        this.stopWatchCrownCoasting();
-      }
-    }, 16);
-  }
-
-  private handleWatchCrownTouch(event: TouchEvent): void {
-    if (!event.touches || event.touches.length === 0) {
-      return;
-    }
-    const y = event.touches[0].windowY;
-    const now = Date.now();
-    if (event.type === TouchType.Down) {
-      this.stopWatchCrownCoasting();
-      this.clearWatchCrownHoldTimer();
-      let flushedPrevRelease = false;
-      // If a previous quick tap's delayed release is still pending (rapid double-click),
-      // flush its release cleanly so the second tap's press edge is never swallowed.
-      if (this.watchCrownReleaseTimer !== -1) {
-        this.clearWatchCrownReleaseTimer();
-        this.setWatchCrownPressed(false);
-        flushedPrevRelease = true;
-      }
-      this.watchCrownDownY = y;
-      this.watchCrownLastY = y;
-      this.watchCrownLastMoveMs = now;
-      this.watchCrownVelocity = 0;
-      this.watchCrownTurning = false;
-      this.watchCrownHeld = false;
-      const isDoubleClickCandidate = (now - this.watchCrownLastTapUpMs) <= 380;
-      if (isDoubleClickCandidate) {
-        this.watchCrownLastTapUpMs = 0;
-        this.watchCrownHeld = true;
-        if (flushedPrevRelease) {
-          this.watchCrownHoldTimer = setTimeout(() => {
-            this.watchCrownHoldTimer = -1;
-            if (this.watchCrownHeld) {
-              this.setWatchCrownPressed(true);
-            }
-          }, 18);
-        } else {
-          this.setWatchCrownPressed(true);
-        }
-      } else {
-        this.watchCrownHoldTimer = setTimeout(() => {
-          this.watchCrownHoldTimer = -1;
-          if (!this.watchCrownTurning && !this.watchCrownHeld) {
-            this.watchCrownHeld = true;
-            this.setWatchCrownPressed(true);
-          }
-        }, 220);
-      }
-    } else if (event.type === TouchType.Move) {
-      const dy = y - this.watchCrownLastY;
-      const dt = Math.max(1, now - this.watchCrownLastMoveMs);
-      this.watchCrownLastY = y;
-      this.watchCrownLastMoveMs = now;
-      if (!this.watchCrownTurning && !this.watchCrownHeld && Math.abs(y - this.watchCrownDownY) > 16) {
-        this.watchCrownTurning = true;
-        this.clearWatchCrownHoldTimer();
-      }
-      if (this.watchCrownTurning) {
-        this.watchCrownVelocity = (dy * 1000.0) / dt;
-        this.turnWatchCrown(dy);
-      }
-    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-      const pendingDelayedPress = this.watchCrownHoldTimer !== -1 && this.watchCrownHeld;
-      this.clearWatchCrownHoldTimer();
-      if (this.watchCrownHeld) {
-        this.watchCrownHeld = false;
-        if (pendingDelayedPress) {
-          this.setWatchCrownPressed(true);
-          this.watchCrownReleaseTimer = setTimeout(() => {
-            this.watchCrownReleaseTimer = -1;
-            this.setWatchCrownPressed(false);
-          }, 35);
-        } else {
-          this.setWatchCrownPressed(false);
-        }
-      } else if (this.watchCrownTurning) {
-        if (event.type === TouchType.Up) {
-          this.startWatchCrownCoasting(this.watchCrownVelocity);
-        }
-      } else if (event.type === TouchType.Up) {
-        this.watchCrownLastTapUpMs = now;
-        this.clearWatchCrownReleaseTimer();
-        this.setWatchCrownPressed(true);
-        this.watchCrownReleaseTimer = setTimeout(() => {
-          this.watchCrownReleaseTimer = -1;
-          this.setWatchCrownPressed(false);
-        }, 40);
-      }
-      this.watchCrownTurning = false;
-    }
-  }
-
-  private handleWatchSideButtonTouch(event: TouchEvent): void {
-    if (event.type === TouchType.Down) {
-      if (!this.watchSideBtnPressed) {
-        this.watchSideBtnPressed = true;
-        this.triggerWatchHaptic(true);
-        try {
-          this.runtime?.dispatchIosSimulatorButton?.(0x0C, 0x30, true);
-        } catch (_) {}
-      }
-    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-      if (this.watchSideBtnPressed) {
-        this.watchSideBtnPressed = false;
-        try {
-          this.runtime?.dispatchIosSimulatorButton?.(0x0C, 0x30, false);
-        } catch (_) {}
-      }
-    }
-  }
-
-  private resetWatchPose(): void {
-    animateTo({ duration: 300, curve: Curve.EaseOut }, () => {
-      this.watchYaw = 0;
-      this.watchPitch = 0;
     });
   }
 
@@ -1598,6 +1175,10 @@ struct SimulatorRunner {
             simulatorHardwareBridge.applyGuestBrightness(br.brightness, br.seq);
           }
           const guestLandscape = Boolean(br && br.landscape);
+          if (this.fitBootPanel && br?.landscape !== undefined && this.firstFramePresented &&
+            this.duoFrameLandscape !== guestLandscape) {
+            this.duoFrameLandscape = guestLandscape;
+          }
           if (guestLandscape !== this.lastLandscape) {
             this.lastLandscape = guestLandscape;
             const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
@@ -2159,1017 +1740,6 @@ struct SimulatorRunner {
   }
 
   @Builder
-  private watchBootOverlay() {
-    if (!this.firstFramePresented) {
-      Column({ space: 10 }) {
-        if (this.bootErrorText.length === 0) {
-          LoadingProgress()
-            .width(30)
-            .height(30)
-            .color('#FFFFFF')
-          Text(this.bootPhaseText)
-            .fontSize(11.5)
-            .fontColor('#B8B8C0')
-            .textAlign(TextAlign.Center)
-            .padding({ left: 16, right: 16 })
-          Text(this.elapsedText)
-            .fontSize(11)
-            .fontColor('#6E6E77')
-        } else {
-          Text('系统模拟器')
-            .fontSize(16)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#FFFFFF')
-          Text(this.bootErrorText)
-            .fontSize(11.5)
-            .fontColor('#FF6B6B')
-            .textAlign(TextAlign.Center)
-            .padding({ left: 14, right: 14 })
-        }
-      }
-      .hitTestBehavior(HitTestMode.None)
-    }
-  }
-
-  @Builder
-  private watchCaseView() {
-    Stack({ alignContent: Alignment.Center }) {
-      // Background gesture layer: drag to tilt watch in 3D, double-tap to straighten.
-      Column()
-        .width('100%')
-        .height('100%')
-        .backgroundColor('#090B10')
-        .gesture(
-          PanGesture({ direction: PanDirection.All, distance: 4 })
-            .onActionStart((event: GestureEvent) => {
-              this.watchPoseLastX = event.offsetX;
-              this.watchPoseLastY = event.offsetY;
-            })
-            .onActionUpdate((event: GestureEvent) => {
-              const dx = event.offsetX - this.watchPoseLastX;
-              const dy = event.offsetY - this.watchPoseLastY;
-              this.watchPoseLastX = event.offsetX;
-              this.watchPoseLastY = event.offsetY;
-              this.watchYaw = Math.max(-42, Math.min(42, this.watchYaw + dx * 0.35));
-              this.watchPitch = Math.max(-38, Math.min(38, this.watchPitch - dy * 0.35));
-            })
-        )
-        .onClick(() => {
-          const now = Date.now();
-          if (now - this.watchBgLastTapMs < 320 && (this.watchYaw !== 0 || this.watchPitch !== 0)) {
-            this.resetWatchPose();
-          }
-          this.watchBgLastTapMs = now;
-        })
-
-      Column() {
-        Blank()
-
-        Column() {
-          // Upper Curved Sport Band
-          if (this.watchBandVisible) {
-            Stack({ alignContent: Alignment.Center }) {
-              Column()
-                .width(196)
-                .height(118)
-                .borderRadius({ topLeft: 32, topRight: 32, bottomLeft: 6, bottomRight: 6 })
-                .backgroundColor(this.watchBandColors[this.watchBandColorIdx])
-                .linearGradient({
-                  angle: 90,
-                  colors: [
-                    ['#40000000', 0.0],
-                    ['#18FFFFFF', 0.28],
-                    ['#00000000', 0.55],
-                    ['#4D000000', 1.0]
-                  ]
-                })
-                .border({ width: 1, color: '#2AFFFFFF' })
-              // Top shade curve where band bends behind the wrist
-              Column()
-                .width(196)
-                .height(48)
-                .position({ x: 0, y: 0 })
-                .borderRadius({ topLeft: 32, topRight: 32 })
-                .linearGradient({
-                  angle: 180,
-                  colors: [
-                    ['#88000000', 0.0],
-                    ['#00000000', 1.0]
-                  ]
-                })
-            }
-            .width(196)
-            .height(118)
-            .margin({ bottom: -16 })
-          }
-
-          // Aluminum Case + Digital Crown + Side Button
-          Row({ space: 0 }) {
-            Stack({ alignContent: Alignment.Center }) {
-              // Subtle 3D case depth shadow plate
-              Column()
-                .width(282)
-                .height(337)
-                .borderRadius(56)
-                .backgroundColor('#16181E')
-                .translate({ x: -this.watchYaw * 0.22, y: this.watchPitch * 0.22 })
-
-              // Brushed Aluminum Watch Body Bezel
-              Column() {
-                Stack({ alignContent: Alignment.Center }) {
-                  this.simulatorSurface()
-                  this.watchBootOverlay()
-                }
-                .width(248)
-                .height(303)
-                .borderRadius(42)
-                .clip(true)
-                .backgroundColor('#000000')
-              }
-              .width(280)
-              .height(335)
-              .borderRadius(56)
-              .linearGradient({
-                angle: 135,
-                colors: [
-                  ['#4A4E58', 0.0],
-                  ['#2A2D34', 0.48],
-                  ['#191B20', 1.0]
-                ]
-              })
-              .border({ width: 2, color: '#686E7D' })
-              .justifyContent(FlexAlign.Center)
-              .shadow({ radius: 36, color: '#B3000000', offsetX: 0, offsetY: 18 })
-            }
-            .zIndex(2)
-
-            // Right hardware controls: Digital Crown + Side Button (generous 44vp touch targets)
-            Column({ space: 10 }) {
-              // Digital Crown (scrollable with momentum + haptic detents + tap/double-tap/long-press)
-              Row() {
-                Column() {
-                  Column({ space: 3 }) {
-                    ForEach([0, 1, 2, 3, 4, 5, 6], (idx: number) => {
-                      Row()
-                        .width(16)
-                        .height(2)
-                        .borderRadius(1)
-                        .backgroundColor(((idx + Math.round(this.watchCrownOffset)) % 2 === 0) ? '#AEB4C2' : '#323640')
-                    }, (idx: number) => `${idx}`)
-                  }
-                }
-                .width(this.watchCrownPressed ? 17 : 22)
-                .height(62)
-                .borderRadius({ topLeft: 2, bottomLeft: 2, topRight: 10, bottomRight: 10 })
-                .linearGradient({
-                  angle: 180,
-                  colors: [
-                    ['#1E2026', 0.0],
-                    ['#6C7280', 0.32],
-                    ['#8B91A0', 0.50],
-                    ['#6C7280', 0.68],
-                    ['#1E2026', 1.0]
-                  ]
-                })
-                .border({ width: 1, color: '#7D8496' })
-                .justifyContent(FlexAlign.Center)
-              }
-              .width(44)
-              .height(74)
-              .justifyContent(FlexAlign.Start)
-              .alignItems(VerticalAlign.Center)
-              .margin({ left: -2, top: 14 })
-              .onTouch((event: TouchEvent) => this.handleWatchCrownTouch(event))
-
-              // Side Button (press/release Power / Control Center, generous 44vp hit target)
-              Row() {
-                Column()
-                  .width(this.watchSideBtnPressed ? 5 : 9)
-                  .height(68)
-                  .borderRadius({ topLeft: 2, bottomLeft: 2, topRight: 5, bottomRight: 5 })
-                  .linearGradient({
-                    angle: 90,
-                    colors: [
-                      ['#2B2E36', 0.0],
-                      [this.watchSideBtnPressed ? '#3A3E48' : '#636875', 1.0]
-                    ]
-                  })
-                  .border({ width: 1, color: '#6E7485' })
-              }
-              .width(44)
-              .height(80)
-              .justifyContent(FlexAlign.Start)
-              .alignItems(VerticalAlign.Center)
-              .margin({ left: -2 })
-              .onTouch((event: TouchEvent) => this.handleWatchSideButtonTouch(event))
-            }
-            .height(335)
-            .justifyContent(FlexAlign.Center)
-            .alignItems(HorizontalAlign.Start)
-          }
-          .zIndex(2)
-
-          // Lower Curved Sport Band with Pin-and-Tuck Holes
-          if (this.watchBandVisible) {
-            Stack({ alignContent: Alignment.Center }) {
-              Column()
-                .width(196)
-                .height(118)
-                .borderRadius({ topLeft: 6, topRight: 6, bottomLeft: 32, bottomRight: 32 })
-                .backgroundColor(this.watchBandColors[this.watchBandColorIdx])
-                .linearGradient({
-                  angle: 90,
-                  colors: [
-                    ['#40000000', 0.0],
-                    ['#18FFFFFF', 0.28],
-                    ['#00000000', 0.55],
-                    ['#4D000000', 1.0]
-                  ]
-                })
-                .border({ width: 1, color: '#2AFFFFFF' })
-              // Pin-and-tuck adjustment holes
-              Column({ space: 9 }) {
-                ForEach([0, 1, 2, 3, 4], (holeIdx: number) => {
-                  Row()
-                    .width(9)
-                    .height(6)
-                    .borderRadius(3)
-                    .backgroundColor('#80000000')
-                    .border({ width: 0.5, color: '#24FFFFFF' })
-                }, (holeIdx: number) => `hole_${holeIdx}`)
-              }
-              .margin({ top: 14 })
-              // Bottom shade curve
-              Column()
-                .width(196)
-                .height(44)
-                .position({ x: 0, y: 74 })
-                .borderRadius({ bottomLeft: 32, bottomRight: 32 })
-                .linearGradient({
-                  angle: 0,
-                  colors: [
-                    ['#88000000', 0.0],
-                    ['#00000000', 1.0]
-                  ]
-                })
-            }
-            .width(196)
-            .height(118)
-            .margin({ top: -16 })
-          }
-        }
-        .alignItems(HorizontalAlign.Center)
-        .rotate({ x: 0, y: 1, z: 0, angle: this.watchYaw, perspective: 800 })
-        .rotate({ x: 1, y: 0, z: 0, angle: this.watchPitch, perspective: 800 })
-
-        Blank()
-
-        // Bottom Watch Controls Bar
-        Row({ space: 10 }) {
-          Text(this.watchModelLabel)
-            .fontSize(12)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#C6CAD6')
-          Button(this.watchBandVisible ? '隐藏表带' : '显示表带')
-            .height(28)
-            .fontSize(11.5)
-            .fontColor('#FFFFFF')
-            .backgroundColor('#252833')
-            .borderRadius(9)
-            .padding({ left: 10, right: 10 })
-            .onClick(() => {
-              this.watchBandVisible = !this.watchBandVisible;
-              this.triggerWatchHaptic(false);
-            })
-          if (this.watchBandVisible) {
-            Button() {
-              Row({ space: 6 }) {
-                Row()
-                  .width(12)
-                  .height(12)
-                  .borderRadius(6)
-                  .backgroundColor(this.watchBandColors[this.watchBandColorIdx])
-                  .border({ width: 1, color: '#88FFFFFF' })
-                Text('换色')
-                  .fontSize(11.5)
-                  .fontColor('#FFFFFF')
-              }
-            }
-            .height(28)
-            .backgroundColor('#252833')
-            .border({ width: 1, color: '#33FFFFFF' })
-            .borderRadius(9)
-            .padding({ left: 10, right: 10 })
-            .onClick(() => {
-              this.watchBandColorIdx = (this.watchBandColorIdx + 1) % this.watchBandColors.length;
-              this.triggerWatchHaptic(false);
-            })
-          }
-          if (this.watchYaw !== 0 || this.watchPitch !== 0) {
-            Button('回正')
-              .height(28)
-              .fontSize(11.5)
-              .fontColor('#FFFFFF')
-              .backgroundColor('#313646')
-              .borderRadius(9)
-              .padding({ left: 10, right: 10 })
-              .onClick(() => this.resetWatchPose())
-          }
-        }
-        .padding({ left: 14, right: 14, top: 8, bottom: 8 })
-        .borderRadius(16)
-        .backgroundColor('#161820')
-        .border({ width: 1, color: '#26FFFFFF' })
-        .margin({ bottom: 32 })
-      }
-      .width('100%')
-      .height('100%')
-      .alignItems(HorizontalAlign.Center)
-    }
-    .width('100%')
-    .height('100%')
-    .backgroundColor('#090B10')
-    .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
-      [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
-  }
-
-  @Builder
-  private duoBootOverlay() {
-    if (!this.firstFramePresented) {
-      Column({ space: 12 }) {
-        if (this.bootErrorText.length === 0) {
-          LoadingProgress()
-            .width(36)
-            .height(36)
-            .color('#FFFFFF')
-          Text(this.bootPhaseText)
-            .fontSize(13)
-            .fontColor('#B8B8C0')
-            .textAlign(TextAlign.Center)
-            .padding({ left: 20, right: 20 })
-          Text(this.elapsedText)
-            .fontSize(11)
-            .fontColor('#6E6E77')
-        } else {
-          Text('iPhone Duo')
-            .fontSize(18)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#FFFFFF')
-          Text(this.bootErrorText)
-            .fontSize(12)
-            .fontColor('#FF6B6B')
-            .textAlign(TextAlign.Center)
-            .padding({ left: 20, right: 20 })
-        }
-      }
-      .hitTestBehavior(HitTestMode.None)
-    }
-  }
-
-  @Builder
-  private duoQuickPostureButton(label: string, angle: number, posture: number) {
-    Button(label)
-      .height(28)
-      .fontSize(11.5)
-      .fontWeight(this.duoPosture === posture && Math.abs(this.duoHingeAngle - angle) < 8
-        ? FontWeight.Medium
-        : FontWeight.Normal)
-      .fontColor(this.duoPosture === posture && Math.abs(this.duoHingeAngle - angle) < 8
-        ? '#0B0C0F'
-        : '#E5E7EE')
-      .backgroundColor(this.duoPosture === posture && Math.abs(this.duoHingeAngle - angle) < 8
-        ? '#F2F4F8'
-        : '#00000000')
-      .borderRadius(999)
-      .padding({ left: 11, right: 11 })
-      .onClick(() => {
-        this.animateDuoHingeTo(angle, posture);
-      })
-  }
-
-  @Builder
-  private duoStage() {
-    // Single-source-of-truth book-fold stage:
-    // Read this.duoLayout() directly inside the builder (no plain-object parameter)
-    // so ArkUI reliably tracks @State changes on every frame during animateTo and slider drags.
-    Stack({ alignContent: Alignment.TopStart }) {
-      // 1. Soft studio drop shadow beneath the active visible footprint
-      if (this.duoShowBezel) {
-        Row()
-          .width(this.duoLayout().baseW + this.duoLayout().leftProjW)
-          .height(this.duoLayout().baseH)
-          .borderRadius({
-            topLeft: this.duoHingeAngle <= 0.5
-              ? this.duoLayout().hingeR
-              : (this.duoHingeAngle >= 178 ? this.duoLayout().outerR : 0),
-            bottomLeft: this.duoHingeAngle <= 0.5
-              ? this.duoLayout().hingeR
-              : (this.duoHingeAngle >= 178 ? this.duoLayout().outerR : 0),
-            topRight: this.duoLayout().outerR,
-            bottomRight: this.duoLayout().outerR,
-          })
-          .backgroundColor('#000000')
-          .shadow({ radius: 36, color: '#CC000000', offsetX: 0, offsetY: 16 })
-          .position({
-            x: this.duoLayout().spineX - this.duoLayout().leftProjW,
-            y: this.duoLayout().baseY,
-          })
-          .hitTestBehavior(HitTestMode.None)
-      }
-
-      // 2. Single persistent XComponent screen surface (never destroyed on posture switch).
-      //    Right edge stays pinned to spineX + baseW; left edge clips smoothly at spineX - leftProjW.
-      Stack({ alignContent: Alignment.End }) {
-        Stack({ alignContent: Alignment.Center }) {
-          this.simulatorSurface()
-
-          Stack({ alignContent: Alignment.Center }) {
-            this.duoBootOverlay()
-          }
-          .width('100%')
-          .height('100%')
-          .hitTestBehavior(HitTestMode.None)
-        }
-        .width(this.duoHingeAngle <= 1
-          ? this.duoLayout().baseW
-          : this.duoLayout().baseW * 2)
-        .height(this.duoLayout().baseH)
-      }
-      .width(this.duoLayout().baseW + this.duoLayout().leftProjW)
-      .height(this.duoLayout().baseH)
-      .borderRadius({
-        topLeft: this.duoHingeAngle <= 0.5
-          ? this.duoLayout().hingeR
-          : (this.duoHingeAngle >= 178 ? this.duoLayout().outerR : 0),
-        bottomLeft: this.duoHingeAngle <= 0.5
-          ? this.duoLayout().hingeR
-          : (this.duoHingeAngle >= 178 ? this.duoLayout().outerR : 0),
-        topRight: this.duoLayout().outerR,
-        bottomRight: this.duoLayout().outerR,
-      })
-      .clip(true)
-      .backgroundColor('#000000')
-      .position({
-        x: this.duoLayout().spineX - this.duoLayout().leftProjW,
-        y: this.duoLayout().baseY,
-      })
-
-      // 2b. Left-half progressive folding shadow & crease vignette that sweeps with leftProjW
-      if (this.duoLayout().leftProjW > 2 && this.duoLayout().foldDeg > 0.5) {
-        Row()
-          .width(this.duoLayout().leftProjW)
-          .height(this.duoLayout().baseH)
-          .linearGradient({
-            angle: 90,
-            colors: [
-              ['#68000000', 0.0],
-              ['#1A000000', 0.35],
-              ['#00000000', 0.72],
-              ['#4D000000', 1.0],
-            ]
-          })
-          .opacity(Math.min(1, this.duoLayout().foldDeg / 75))
-          .position({
-            x: this.duoLayout().spineX - this.duoLayout().leftProjW,
-            y: this.duoLayout().baseY,
-          })
-          .hitTestBehavior(HitTestMode.None)
-      }
-
-      // 3. Right-half titanium bezel overlay (exact same x/y/width/height as right half)
-      if (this.duoShowBezel) {
-        Row()
-          .width(this.duoLayout().baseW)
-          .height(this.duoLayout().baseH)
-          .borderRadius({
-            topLeft: this.duoLayout().hingeR,
-            bottomLeft: this.duoLayout().hingeR,
-            topRight: this.duoLayout().outerR,
-            bottomRight: this.duoLayout().outerR,
-          })
-          .border(this.duoHingeAngle <= 0.5
-            ? { width: this.duoLayout().bezelW, color: '#7D8496' }
-            : {
-                width: {
-                  top: this.duoLayout().bezelW,
-                  right: this.duoLayout().bezelW,
-                  bottom: this.duoLayout().bezelW,
-                  left: 0,
-                },
-                color: '#7D8496',
-              })
-          .position({ x: this.duoLayout().spineX, y: this.duoLayout().baseY })
-          .hitTestBehavior(HitTestMode.None)
-      }
-
-      // 4. Left-half rigid cardboard leaf (exact same baseY/baseW/baseH, right edge == spineX).
-      //    Hinged at centerX: '100%' so the seam never separates at any angle.
-      //    Continuous angle [0°, 180°] with translucent fade near closed so the outer screen
-      //    remains continuously visible instead of being abruptly covered by a black slab.
-      if (this.duoHingeAngle > 0.5) {
-        Stack() {
-          if (this.duoLayout().foldDeg > 0.5 && this.duoLayout().foldDeg <= 90) {
-            // Inner face lifting toward viewer: glass sheen + subtle edge depth
-            Row()
-              .width('100%')
-              .height('100%')
-              .borderRadius({
-                topLeft: this.duoLayout().outerR,
-                bottomLeft: this.duoLayout().outerR,
-                topRight: 0,
-                bottomRight: 0,
-              })
-              .linearGradient({
-                angle: 90,
-                colors: [
-                  ['#58000000', 0.0],
-                  ['#24000000', 0.50],
-                  ['#14FFFFFF', 0.88],
-                  ['#58000000', 1.0],
-                ]
-              })
-              .opacity(Math.min(1, this.duoLayout().foldDeg / 90))
-          } else if (this.duoLayout().foldDeg > 90) {
-            // Outer flap closing down onto right half: semi-translucent tinted glass that
-            // fades smoothly away from 135°->180° to reveal the live outer display seamlessly.
-            Row()
-              .width('100%')
-              .height('100%')
-              .borderRadius({
-                topLeft: this.duoLayout().outerR,
-                bottomLeft: this.duoLayout().outerR,
-                topRight: 0,
-                bottomRight: 0,
-              })
-              .linearGradient({
-                angle: 105,
-                colors: [
-                  ['#2B303C', 0.0],
-                  ['#1B1E27', 0.50],
-                  ['#12151C', 0.85],
-                  ['#262B36', 1.0],
-                ]
-              })
-              .opacity(Math.max(0, Math.min(0.62, ((180 - this.duoLayout().foldDeg) / 55) * 0.62)))
-          }
-        }
-        .width(this.duoLayout().baseW)
-        .height(this.duoLayout().baseH)
-        .borderRadius({
-          topLeft: this.duoLayout().outerR,
-          bottomLeft: this.duoLayout().outerR,
-          topRight: 0,
-          bottomRight: 0,
-        })
-        .border(this.duoShowBezel
-          ? {
-              width: {
-                top: this.duoLayout().bezelW,
-                left: this.duoLayout().bezelW,
-                bottom: this.duoLayout().bezelW,
-                right: this.duoLayout().foldDeg > 0.5 ? 1.5 : 0,
-              },
-              color: '#8A92A4',
-            }
-          : (this.duoLayout().foldDeg > 0.5
-              ? { width: { right: 1.5 }, color: '#60FFFFFF' }
-              : { width: 0, color: '#00000000' }))
-        .opacity(this.duoLayout().foldDeg >= 168
-          ? Math.max(0, (180 - this.duoLayout().foldDeg) / 12)
-          : 1)
-        .position({
-          x: this.duoLayout().spineX - this.duoLayout().baseW,
-          y: this.duoLayout().baseY,
-        })
-        .rotate({
-          x: 0,
-          y: 1,
-          z: 0,
-          centerX: '100%',
-          centerY: '50%',
-          angle: this.duoLayout().foldDeg,
-          perspective: 820,
-        })
-        .hitTestBehavior(HitTestMode.None)
-      }
-
-      // 5. Crisp vertical hinge crease seam centered right on spineX
-      if (this.duoCreaseOpacity() > 0.01) {
-        Row()
-          .width(20)
-          .height(this.duoLayout().baseH)
-          .linearGradient({
-            angle: 90,
-            colors: [
-              ['#00000000', 0.0],
-              ['#60000000', 0.42],
-              ['#38FFFFFF', 0.50],
-              ['#70000000', 0.58],
-              ['#00000000', 1.0],
-            ]
-          })
-          .opacity(this.duoCreaseOpacity())
-          .position({ x: this.duoLayout().spineX - 10, y: this.duoLayout().baseY })
-          .hitTestBehavior(HitTestMode.None)
-      }
-
-      // 6. Hardware chrome aligned directly to spineX / baseY / baseW / baseH
-      if (this.duoShowBezel) {
-        // Right-edge Power / Touch ID side button
-        Row()
-          .width(3)
-          .height(this.duoPosture === DUO_POSTURE_FOLDED ? 48 : 38)
-          .borderRadius({ topRight: 2.5, bottomRight: 2.5 })
-          .linearGradient({
-            angle: 180,
-            colors: [['#B5BCCB', 0.0], ['#636977', 0.5], ['#2F333E', 1.0]]
-          })
-          .border({ width: { top: 0.4, bottom: 0.4, right: 0.4 }, color: '#55FFFFFF' })
-          .position({
-            x: this.duoLayout().spineX + this.duoLayout().baseW - 0.5,
-            y: this.duoLayout().baseY + this.duoLayout().baseH * 0.16,
-          })
-          .hitTestBehavior(HitTestMode.None)
-
-        if (this.duoPosture === DUO_POSTURE_FOLDED) {
-          // Cylindrical titanium hinge spine along the closed left edge
-          Row()
-            .width(7)
-            .height(Math.max(40, this.duoLayout().baseH - 16))
-            .borderRadius({ topLeft: 5, bottomLeft: 5 })
-            .linearGradient({
-              angle: 90,
-              colors: [
-                ['#1B1E25', 0.0],
-                ['#585E6C', 0.18],
-                ['#A8B0BF', 0.40],
-                ['#717787', 0.65],
-                ['#2B2F39', 0.88],
-                ['#12141A', 1.0],
-              ]
-            })
-            .border({ width: { top: 0.6, bottom: 0.6, left: 0.6 }, color: '#68FFFFFF' })
-            .position({
-              x: this.duoLayout().spineX - 6.5,
-              y: this.duoLayout().baseY + 8,
-            })
-            .hitTestBehavior(HitTestMode.None)
-
-          // Top-edge Volume buttons
-          Row({ space: 10 }) {
-            Row()
-              .width(24)
-              .height(3)
-              .borderRadius({ topLeft: 2, topRight: 2 })
-              .linearGradient({
-                angle: 90,
-                colors: [['#3B404C', 0.0], ['#A4AAB8', 0.5], ['#3B404C', 1.0]]
-              })
-            Row()
-              .width(24)
-              .height(3)
-              .borderRadius({ topLeft: 2, topRight: 2 })
-              .linearGradient({
-                angle: 90,
-                colors: [['#3B404C', 0.0], ['#A4AAB8', 0.5], ['#3B404C', 1.0]]
-              })
-          }
-          .position({
-            x: this.duoLayout().spineX + this.duoLayout().baseW * 0.36,
-            y: this.duoLayout().baseY - 2.5,
-          })
-          .hitTestBehavior(HitTestMode.None)
-        } else {
-          // Center hinge axis notches on top & bottom frame edges
-          Row()
-            .width(22)
-            .height(2.5)
-            .borderRadius(1.5)
-            .backgroundColor('#8A92A4')
-            .opacity(0.65)
-            .position({ x: this.duoLayout().spineX - 11, y: this.duoLayout().baseY - 1.5 })
-            .hitTestBehavior(HitTestMode.None)
-          Row()
-            .width(22)
-            .height(2.5)
-            .borderRadius(1.5)
-            .backgroundColor('#8A92A4')
-            .opacity(0.65)
-            .position({
-              x: this.duoLayout().spineX - 11,
-              y: this.duoLayout().baseY + this.duoLayout().baseH - 1,
-            })
-            .hitTestBehavior(HitTestMode.None)
-        }
-      }
-    }
-    .width(this.duoLayout().stageW)
-    .height(this.duoLayout().stageH)
-  }
-
-  @Builder
-  private duoCaseView() {
-    Stack({ alignContent: Alignment.Center }) {
-      // Soft radial studio backdrop matching Xcode Device Hub canvas
-      Column()
-        .width('100%')
-        .height('100%')
-        .linearGradient({
-          angle: 180,
-          colors: [
-            ['#14161D', 0.0],
-            ['#0C0E13', 0.55],
-            ['#08090D', 1.0],
-          ]
-        })
-
-      Column() {
-        Blank()
-
-        this.duoStage()
-
-        Blank()
-
-        // Xcode Device Hub–style minimal translucent posture toolbar beneath the bezel
-        Column({ space: 8 }) {
-          if (this.duoControlsExpanded) {
-            Row({ space: 10 }) {
-              Text('0°')
-                .fontSize(10.5)
-                .fontColor('#8A909E')
-              Slider({
-                value: this.duoHingeAngle,
-                min: 0,
-                max: 180,
-                step: 1,
-                style: SliderStyle.OutSet,
-              })
-                .layoutWeight(1)
-                .trackColor('#333846')
-                .selectedColor('#F2F4F8')
-                .blockColor('#FFFFFF')
-                .onChange((value: number, _mode: SliderChangeMode) => {
-                  this.stopDuoAnimation();
-                  this.applyDuoHingeAngle(value, undefined, true, true);
-                })
-              Text(`${Math.round(this.duoHingeAngle)}°`)
-                .fontSize(10.5)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#E5E7EE')
-                .width(30)
-                .textAlign(TextAlign.End)
-            }
-            .width('100%')
-            .padding({ left: 6, right: 6 })
-            .alignItems(VerticalAlign.Center)
-          }
-
-          Row({ space: 2 }) {
-            this.duoQuickPostureButton('闭合', 0, DUO_POSTURE_FOLDED)
-            this.duoQuickPostureButton('半折', 90, DUO_POSTURE_HALF_FOLDED)
-            this.duoQuickPostureButton('书本', 110, DUO_POSTURE_HALF_FOLDED)
-            this.duoQuickPostureButton('展开', 180, DUO_POSTURE_EXPANDED)
-
-            Divider()
-              .vertical(true)
-              .height(16)
-              .color('#2EFFFFFF')
-              .margin({ left: 4, right: 4 })
-
-            Button(this.duoShowBezel ? '无框' : '边框')
-              .height(28)
-              .fontSize(11)
-              .fontColor(this.duoShowBezel ? '#C6CBD6' : '#0B0C0F')
-              .backgroundColor(this.duoShowBezel ? '#00000000' : '#E6EAF2')
-              .borderRadius(999)
-              .padding({ left: 9, right: 9 })
-              .onClick(() => {
-                animateTo({ duration: 220, curve: Curve.EaseOut }, () => {
-                  this.duoShowBezel = !this.duoShowBezel;
-                });
-                this.triggerWatchHaptic(false);
-              })
-
-            Button(this.duoControlsExpanded ? '收起' : `${Math.round(this.duoHingeAngle)}°`)
-              .height(28)
-              .fontSize(11)
-              .fontColor('#D4D8E4')
-              .backgroundColor(this.duoControlsExpanded ? '#2C3240' : '#00000000')
-              .borderRadius(999)
-              .padding({ left: 9, right: 9 })
-              .onClick(() => {
-                animateTo({ duration: 200, curve: Curve.EaseOut }, () => {
-                  this.duoControlsExpanded = !this.duoControlsExpanded;
-                });
-                this.triggerWatchHaptic(false);
-              })
-          }
-          .alignItems(VerticalAlign.Center)
-        }
-        .padding({ left: 6, right: 6, top: this.duoControlsExpanded ? 8 : 5, bottom: 5 })
-        .width(this.duoControlsExpanded ? Math.min(360, this.duoContainerWidthVp - 24) : undefined)
-        .borderRadius(999)
-        .backgroundColor('#CC181B24')
-        .border({ width: 0.75, color: '#2EFFFFFF' })
-        .shadow({ radius: 22, color: '#80000000', offsetX: 0, offsetY: 8 })
-        .margin({ bottom: 26 })
-      }
-      .width('100%')
-      .height('100%')
-      .alignItems(HorizontalAlign.Center)
-    }
-    .width('100%')
-    .height('100%')
-    .backgroundColor('#08090D')
-    .onAreaChange((_oldArea: Area, newArea: Area) => {
-      const w = Number(newArea.width);
-      const h = Number(newArea.height);
-      if (w > 0 && h > 0) {
-        this.duoContainerWidthVp = w;
-        this.duoContainerHeightVp = h;
-      }
-    })
-    .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
-      [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
-  }
-
-  @Builder
-  private assistiveMenuCell(symbolRes: Resource, label: string, onTap: () => void, autoClose: boolean = true) {
-    Column({ space: 7 }) {
-      SymbolGlyph(symbolRes)
-        .fontSize(31)
-        .fontColor(['#F2F2F7'])
-        .fontWeight(FontWeight.Regular)
-      Text(label)
-        .fontSize(12.5)
-        .lineHeight(16)
-        .fontColor('#EBEBF0')
-        .textAlign(TextAlign.Center)
-        .maxLines(2)
-    }
-    .layoutWeight(1)
-    .height(78)
-    .justifyContent(FlexAlign.Center)
-    .alignItems(HorizontalAlign.Center)
-    .borderRadius(16)
-    .onClick(() => {
-      // Prevent the tap that expanded the floating ball from clicking through
-      // onto whichever menu cell lands under the finger.
-      if (Date.now() - this.assistiveMenuOpenedAtMs < 260) {
-        return;
-      }
-      this.triggerWatchHaptic(false);
-      if (autoClose) {
-        this.closeAssistiveMenu();
-      }
-      onTap();
-    })
-  }
-
-  @Builder
-  private assistiveTouchOverlay() {
-    // Transparent full-screen dismiss layer when expanded (keeps wallpaper vivid)
-    if (this.assistiveMenuOpen) {
-      Column()
-        .width('100%')
-        .height('100%')
-        .backgroundColor('#01000000')
-        .zIndex(899)
-        .onClick(() => {
-          this.closeAssistiveMenu();
-        })
-        .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
-          [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
-    }
-
-    // Single persistent morphing container: smoothly springs from the circular edge ball
-    // into the centered 8-item frosted glass squircle panel (and back).
-    Stack({ alignContent: Alignment.Center }) {
-      // Collapsed circular floating ball visual
-      Stack({ alignContent: Alignment.Center }) {
-        Circle()
-          .width(42)
-          .height(42)
-          .fill('#2BFFFFFF')
-        Circle()
-          .width(33)
-          .height(33)
-          .fill('#52FFFFFF')
-        Circle()
-          .width(24)
-          .height(24)
-          .fill('#EBFFFFFF')
-      }
-      .width(54)
-      .height(54)
-      .opacity(this.assistiveMenuOpen ? 0 : 1)
-      .hitTestBehavior(this.assistiveMenuOpen ? HitTestMode.None : HitTestMode.Default)
-
-      // Expanded 7-item symmetric perimeter menu (empty center, no Lock Screen)
-      Column({ space: 10 }) {
-        // Top row: 通知中心 · (empty) · 控制中心
-        Row() {
-          this.assistiveMenuCell($r('sys.symbol.bell_fill'), '通知\n中心', () => {
-            this.dispatchAssistiveSwipe(0.28, 0.02, 0.28, 0.68, 200);
-          })
-          Column()
-            .layoutWeight(1)
-            .height(78)
-          this.assistiveMenuCell($r('sys.symbol.slider_horizontal_2'), '控制\n中心', () => {
-            if (this.isWatchMode) {
-              this.dispatchAssistiveButton(0x0C, 0x30, 60);
-            } else {
-              this.dispatchAssistiveSwipe(0.88, 0.02, 0.88, 0.44, 180);
-            }
-          })
-        }
-        .width('100%')
-
-        // Middle row: 聚焦搜索 · (empty center) · App 切换器
-        Row() {
-          this.assistiveMenuCell($r('sys.symbol.magnifyingglass'), '聚焦搜索', () => {
-            this.dispatchAssistiveSwipe(0.50, 0.35, 0.50, 0.68, 180);
-          })
-          Column()
-            .layoutWeight(1)
-            .height(78)
-          this.assistiveMenuCell($r('sys.symbol.rectangle_on_rectangle'), 'App 切换器', () => {
-            if (this.isWatchMode) {
-              this.dispatchWatchCrownDoubleClick();
-            } else {
-              this.dispatchAssistiveSwipe(0.50, 0.99, 0.50, 0.66, 220, 260);
-            }
-          })
-        }
-        .width('100%')
-
-        // Bottom row: 静音 · 主屏幕 · 果易通
-        Row() {
-          this.assistiveMenuCell(
-            this.assistiveMuted ? $r('sys.symbol.speaker_slash') : $r('sys.symbol.speaker_wave_2'),
-            this.assistiveMuted ? '取消静音' : '静音',
-            () => {
-              this.assistiveMuted = !this.assistiveMuted;
-              this.runtime?.dispatchIosSimulatorButton?.(0x0B, 0x2E, this.assistiveMuted);
-            }
-          )
-          this.assistiveMenuCell($r('sys.symbol.circle_inset_filled'), '主屏幕', () => {
-            this.onAssistiveHomeTap();
-          }, false)
-          this.assistiveMenuCell($r('sys.symbol.gearshape'), '果易通', () => {
-            this.openInstallerFromAssistive();
-          })
-        }
-        .width('100%')
-      }
-      .width(286)
-      .padding({ left: 16, right: 16, top: 20, bottom: 20 })
-      .opacity(this.assistiveMenuOpen ? 1 : 0)
-      .scale({
-        x: this.assistiveMenuOpen ? 1.0 : 0.55,
-        y: this.assistiveMenuOpen ? 1.0 : 0.55
-      })
-      .hitTestBehavior(this.assistiveMenuOpen ? HitTestMode.Default : HitTestMode.None)
-    }
-    .width(this.assistiveMenuOpen ? 286 : 54)
-    .height(this.assistiveMenuOpen ? 288 : 54)
-    .clip(true)
-    .borderRadius(this.assistiveMenuOpen ? 42 : 27)
-    .backgroundColor(this.assistiveMenuOpen ? '#381A1C24' : '#451C1C1E')
-    .backgroundBlurStyle(BlurStyle.Thin, {
-      colorMode: ThemeColorMode.DARK,
-      adaptiveColor: AdaptiveColor.DEFAULT,
-      scale: 1.0
-    })
-    .border({ width: 0.75, color: this.assistiveMenuOpen ? '#2BFFFFFF' : '#38FFFFFF' })
-    .shadow({
-      radius: this.assistiveMenuOpen ? 28 : 16,
-      color: this.assistiveMenuOpen ? '#50000000' : '#55000000',
-      offsetX: 0,
-      offsetY: this.assistiveMenuOpen ? 10 : 4
-    })
-    .scale({
-      x: (!this.assistiveMenuOpen && this.assistiveBallPressed) ? 1.15 : 1.0,
-      y: (!this.assistiveMenuOpen && this.assistiveBallPressed) ? 1.15 : 1.0
-    })
-    .opacity(this.assistiveMenuOpen ? 1.0 : (this.assistiveBallIdle ? 0.42 : 0.96))
-    .position({
-      x: this.assistiveMenuOpen
-        ? Math.max(8, (this.hostViewportW - 286) / 2)
-        : this.resolvedAssistiveX(),
-      y: this.assistiveMenuOpen
-        ? Math.max(72, (this.hostViewportH - 288) / 2)
-        : this.resolvedAssistiveY()
-    })
-    .zIndex(950)
-    .onTouch((event: TouchEvent) => {
-      if (!this.assistiveMenuOpen) {
-        this.handleAssistiveBallTouch(event);
-      }
-    })
-  }
-
-  @Builder
   private bootTimeoutDialogOverlay() {
     Stack({ alignContent: Alignment.Center }) {
       Column({ space: 14 }) {
@@ -3229,16 +1799,70 @@ struct SimulatorRunner {
   build() {
     Stack({ alignContent: Alignment.Center }) {
       if (this.isWatchMode) {
-        this.watchCaseView()
+        WatchShell({
+          modelLabel: this.watchModelLabel,
+          firstFramePresented: this.firstFramePresented,
+          bootPhaseText: this.bootPhaseText,
+          bootErrorText: this.bootErrorText,
+          elapsedText: this.elapsedText,
+          onButtonEvent: (usagePage: number, usage: number, down: boolean) => {
+            this.dispatchButtonState(usagePage, usage, down);
+          },
+          onScrollEvent: (dx: number, dy: number) => {
+            this.dispatchScroll(dx, dy);
+          },
+          onHaptic: (strong: boolean) => {
+            this.triggerHaptic(strong);
+          },
+        }) {
+          this.simulatorSurface()
+        }
       } else if (this.isDuoMode && this.duoHostClass !== 'native-wide-fold') {
-        this.duoCaseView()
+        DuoShell({
+          hingeAngle: this.duoHingeAngle,
+          posture: this.duoPosture,
+          initialContainerWidthVp: this.duoContainerWidthVp,
+          initialContainerHeightVp: this.duoContainerHeightVp,
+          firstFramePresented: this.firstFramePresented,
+          bootPhaseText: this.bootPhaseText,
+          bootErrorText: this.bootErrorText,
+          elapsedText: this.elapsedText,
+          onAnimateHingeTo: (targetAngle: number, targetPosture?: number) => {
+            this.animateDuoHingeTo(targetAngle, targetPosture);
+          },
+          onSliderHingeChange: (angle: number) => {
+            this.stopDuoAnimation();
+            this.applyDuoHingeAngle(angle, undefined, true, true);
+          },
+          onHaptic: (strong: boolean) => {
+            this.triggerHaptic(strong);
+          },
+        }) {
+          this.simulatorSurface()
+        }
       } else {
-        Stack({ alignContent: Alignment.Center }) {
+        PhoneShell({
+          firstFramePresented: this.firstFramePresented,
+          bootPhaseText: this.bootPhaseText,
+          bootDetailText: this.bootDetailText,
+          bootErrorText: this.bootErrorText,
+          elapsedText: this.elapsedText,
+          fitBootPanel: this.fitBootPanel,
+          fitViewportWidth: this.fitBootPanel ? this.duoWindowViewport().width : 0,
+          fitViewportHeight: this.fitBootPanel ? this.duoWindowViewport().height : 0,
+          onContainerAreaChange: (w: number, h: number) => {
+            if (this.fitBootPanel) {
+              this.duoContainerWidthVp = w;
+              this.duoContainerHeightVp = h;
+            }
+          },
+        }) {
           this.simulatorSurface()
 
           ForEach(this.webViews, (wv: SimWebViewOverlay) => {
             SimWebViewItem({
               item: wv,
+              viewportScale: this.fitBootPanel ? this.duoWindowViewport().scale : 1,
               onPostEvent: (type: string, webViewId: number, evalId: number, arg1: string, arg2: string, arg3: string, flags: number) => {
                 try {
                   this.runtime?.postGuestSessionWebViewEvent?.(0, type, webViewId, evalId, arg1, arg2, arg3, flags);
@@ -3249,52 +1873,30 @@ struct SimulatorRunner {
               }
             })
           }, (wv: SimWebViewOverlay) => `${wv.id}`)
-
-          if (!this.firstFramePresented) {
-            Column({ space: 14 }) {
-              if (this.bootErrorText.length === 0) {
-                LoadingProgress()
-                  .width(40)
-                  .height(40)
-                  .color('#FFFFFF')
-                Text(this.bootPhaseText)
-                  .fontSize(14)
-                  .fontColor('#B8B8C0')
-                  .textAlign(TextAlign.Center)
-                if (this.bootDetailText.length > 0) {
-                  Text(this.bootDetailText)
-                    .fontSize(12)
-                    .fontColor('#787882')
-                    .textAlign(TextAlign.Center)
-                }
-                Text(this.elapsedText)
-                  .fontSize(12)
-                  .fontColor('#6E6E77')
-                  .margin({ top: 6 })
-              } else {
-                Text('系统模拟器')
-                  .fontSize(20)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#FFFFFF')
-                Text(this.bootErrorText)
-                  .fontSize(14)
-                  .fontColor('#FF6B6B')
-                  .textAlign(TextAlign.Center)
-                  .padding({ left: 28, right: 28 })
-              }
-            }
-            .hitTestBehavior(HitTestMode.None)
-          }
         }
-        .width('100%')
-        .height('100%')
-        .backgroundColor('#000000')
-        .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
-          [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
       }
 
       if (!this.isWatchMode && this.firstFramePresented && this.assistiveTouchEnabled) {
-        this.assistiveTouchOverlay()
+        AssistiveTouchOverlay({
+          isWatchMode: this.isWatchMode,
+          hostViewportW: this.hostViewportW,
+          hostViewportH: this.hostViewportH,
+          onDispatchSwipe: (x0: number, y0: number, x1: number, y1: number, durationMs: number, holdEndMs?: number) => {
+            this.dispatchAssistiveSwipe(x0, y0, x1, y1, durationMs, holdEndMs ?? 0);
+          },
+          onDispatchButtonTap: (usagePage: number, usage: number, holdMs?: number) => {
+            this.dispatchAssistiveButton(usagePage, usage, holdMs ?? 60);
+          },
+          onDispatchButtonState: (usagePage: number, usage: number, down: boolean) => {
+            this.dispatchButtonState(usagePage, usage, down);
+          },
+          onOpenInstaller: () => {
+            this.openInstallerFromAssistive();
+          },
+          onHaptic: (strong: boolean) => {
+            this.triggerHaptic(strong);
+          },
+        })
       }
 
       if (this.bootSlowDialogOpen) {
