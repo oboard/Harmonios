@@ -42,6 +42,9 @@ const _: [(); 60] = [(); std::mem::size_of::<HidKeyboardElement>()];
 unsafe impl HidWirePacket for HidKeyboardElement {}
 
 /// Build a 60-byte [`HidKeyboardElement`] for a button press/release or switch toggle.
+/// Note: offset +28 in Apple's `IOHIDKeyboardEventData` is `longPress` (must be `0` for
+/// normal press/release events so `backboardd` / `Carousel` multi-click and long-press
+/// timers run cleanly instead of treating every event as already long-pressed).
 #[inline]
 pub fn build_element(
     timestamp: u64,
@@ -51,18 +54,18 @@ pub fn build_element(
     down: bool,
 ) -> HidKeyboardElement {
     HidKeyboardElement {
-        h: HidEventHeader::new(timestamp, sender, 1).with_options(1),
+        h: HidEventHeader::new(timestamp, sender, 1),
         e: HidKeyboardEventData {
             size: std::mem::size_of::<HidKeyboardEventData>() as u32,
             event_type: EVENT_TYPE_KEYBOARD,
-            options: 1,
+            options: 0,
             depth: 0,
             reserved: [0; 3],
             usage_page: usage_page as u16,
             usage: usage as u16,
             down: u32::from(down),
             flags: 0,
-            press_count: 1,
+            press_count: 0,
         },
     }
 }

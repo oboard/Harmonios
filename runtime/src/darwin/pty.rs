@@ -2744,11 +2744,39 @@ fn cmd_input(args: &[String], st: &mut ShellState) -> (bool, String) {
                     sim_swipe(0.25, 0.02, 0.25, 0.65, 200, 0);
                     (true, "keyevent notification\n".to_string())
                 }
-                "power" | "lock" | "keycode_power" | "26" => {
+                "power" | "lock" | "side" | "keycode_power" | "26" => {
                     super::iokit_sim::inject_hid_button(0x0C, 0x30, true, sim_now_ns());
-                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    std::thread::sleep(std::time::Duration::from_millis(80));
                     super::iokit_sim::inject_hid_button(0x0C, 0x30, false, sim_now_ns());
                     (true, "keyevent power\n".to_string())
+                }
+                "sidelong" | "powerlong" => {
+                    super::iokit_sim::inject_hid_button(0x0C, 0x30, true, sim_now_ns());
+                    std::thread::sleep(std::time::Duration::from_millis(1200));
+                    super::iokit_sim::inject_hid_button(0x0C, 0x30, false, sim_now_ns());
+                    (true, "keyevent sidelong\n".to_string())
+                }
+                "crown" | "menu" => {
+                    super::iokit_sim::inject_hid_button(0x0C, 0x40, true, sim_now_ns());
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    super::iokit_sim::inject_hid_button(0x0C, 0x40, false, sim_now_ns());
+                    (true, "keyevent crown\n".to_string())
+                }
+                "crown2" | "crown_double" => {
+                    super::iokit_sim::inject_hid_button(0x0C, 0x40, true, sim_now_ns());
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    super::iokit_sim::inject_hid_button(0x0C, 0x40, false, sim_now_ns());
+                    std::thread::sleep(std::time::Duration::from_millis(90));
+                    super::iokit_sim::inject_hid_button(0x0C, 0x40, true, sim_now_ns());
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    super::iokit_sim::inject_hid_button(0x0C, 0x40, false, sim_now_ns());
+                    (true, "keyevent crown2\n".to_string())
+                }
+                "crownlong" | "siri" => {
+                    super::iokit_sim::inject_hid_button(0x0C, 0x40, true, sim_now_ns());
+                    std::thread::sleep(std::time::Duration::from_millis(1100));
+                    super::iokit_sim::inject_hid_button(0x0C, 0x40, false, sim_now_ns());
+                    (true, "keyevent crownlong\n".to_string())
                 }
                 "volup" | "volume_up" | "keycode_volume_up" | "24" => {
                     super::iokit_sim::inject_hid_button(0x0C, 0xE9, true, sim_now_ns());

@@ -509,13 +509,16 @@ pub fn compute_scaled_framebuffer_dims(
     }
 }
 
-/// Default scale factor for the host panel: render at 0.5x per axis (1/4 pixel count)
-/// so simulator performance stays smooth on mobile GPUs.
-/// Callers can override via `features.json` (`renderScale`), `HM_SIM_RENDER_SCALE`
-/// (`"quarter"`, `"1/4"`, `"balanced"`, `"2x"`, `"performance"`, `"native"`, or a float),
-/// or `set_display_render_scale`.
-pub fn default_render_scale_for_panel(_native_w: u32, _native_h: u32) -> f32 {
-    0.5
+/// Default scale factor for the host panel: on @3x phones (>=1080px short side),
+/// step down to exact @2x (`2/3` per axis = -56% pixel count) so logical points
+/// stay 1:1 intact while cutting CPU/GPU fillrate; keep 1.0x on @2x phones and Watch.
+pub fn default_render_scale_for_panel(native_w: u32, native_h: u32) -> f32 {
+    let short_side = native_w.min(native_h);
+    if short_side >= 1080 {
+        2.0 / 3.0
+    } else {
+        1.0
+    }
 }
 
 /// Parse `HM_SIM_RENDER_SCALE` env string (`"quarter"`, `"1/4"`, `"native"`, `"balanced"`,
@@ -8265,13 +8268,13 @@ mod tests {
 
     #[test]
     fn render_scale_computes_balanced_1080p_and_performance_tiers_and_updates_iomfb() {
-        // Default panel scale is 0.5x per axis (1/4 pixel area) for simulator performance
+        // Default panel scale on @3x phones is exact @2x (2/3 per axis) preserving 420x933 pt layout
         let default_scale = default_render_scale_for_panel(1260, 2800);
-        assert_eq!(default_scale, 0.5);
-        let quarter = compute_scaled_framebuffer_dims(1260, 2800, 460, default_scale);
-        assert_eq!(quarter.render_width, 630);
-        assert_eq!(quarter.render_height, 1400);
-        assert_eq!(quarter.display_scale, 2);
+        assert!((default_scale - (2.0 / 3.0)).abs() < 0.001);
+        let two_x = compute_scaled_framebuffer_dims(1260, 2800, 460, default_scale);
+        assert_eq!(two_x.render_width, 840);
+        assert_eq!(two_x.render_height, 1866);
+        assert_eq!(two_x.display_scale, 2);
         let native = compute_scaled_framebuffer_dims(1260, 2800, 460, 1.0);
         assert_eq!(native.render_width, 1260);
         assert_eq!(native.render_height, 2800);

@@ -2,7 +2,7 @@ import { common, Want } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { display, window } from '@kit.ArkUI';
+import { curves, display, window } from '@kit.ArkUI';
 import { vibrator } from '@kit.SensorServiceKit';
 import { loadRuntime, RuntimeExports } from 'libhm_load_probe.so';
 import { cacheLibraryName } from 'ioscache';
@@ -247,6 +247,8 @@ interface SimulatorHwRuntimeExports extends RuntimeExports {
   setIosSimulatorMicPermission?: (granted: boolean) => boolean;
   setIosSimulatorCameraPermission?: (granted: boolean) => boolean;
   setIosSimulatorBluetoothState?: (cbState: number, poweredOn: boolean) => boolean;
+  setIosSimulatorBattery?: (percent: number, charging: boolean, external: boolean) => boolean;
+  setIosSimulatorCellular?: (inService: boolean, bars: number, dataNetworkType: number, carrierName: string) => boolean;
   setIosSimulatorWifiReport?: (
     powered: boolean,
     associated: boolean,
@@ -341,6 +343,23 @@ struct SimulatorRunner {
   @State watchBandColorIdx: number = 0;
   @State watchCrownOffset: number = 0;
   @State watchCrownPressed: boolean = false;
+  @State assistiveMenuOpen: boolean = false;
+  @State assistiveBallIdle: boolean = true;
+  @State assistiveBallPressed: boolean = false;
+  @State assistiveTouchEnabled: boolean = true;
+  @State assistiveBallX: number = -1;
+  @State assistiveBallY: number = 420;
+  @State assistiveMuted: boolean = false;
+  private assistiveDragStartX: number = 0;
+  private assistiveDragStartY: number = 0;
+  private assistiveDragOrigX: number = 0;
+  private assistiveDragOrigY: number = 0;
+  private assistiveDragged: boolean = false;
+  private assistiveIdleTimer: number = -1;
+  private assistiveHomeTapTimer: number = -1;
+  private assistiveMenuOpenedAtMs: number = 0;
+  private hostViewportW: number = 400;
+  private hostViewportH: number = 840;
   @State watchSideBtnPressed: boolean = false;
   @State watchYaw: number = 0;
   @State watchPitch: number = 0;
@@ -378,6 +397,8 @@ struct SimulatorRunner {
   private watchCrownVelocity: number = 0;
   private watchCrownCoastTimer: number = -1;
   private watchCrownHoldTimer: number = -1;
+  private watchCrownReleaseTimer: number = -1;
+  private watchCrownLastTapUpMs: number = 0;
   private watchCrownTurning: boolean = false;
   private watchCrownHeld: boolean = false;
   private watchCrownDownY: number = 0;
@@ -409,7 +430,10 @@ struct SimulatorRunner {
   private bootCompleted: boolean = false;
   private bootWaitStartedMs: number = 0;
   private nextBootPromptAtMs: number = 0;
-  private bootSlowDialogOpen: boolean = false;
+  @State private bootSlowDialogOpen: boolean = false;
+  @State private bootSlowDialogMessage: string = '';
+  private bootSlowDialogSnap: SimulatorStatusPayload | undefined = undefined;
+  private bootSlowDialogElapsedMs: number = 0;
   private bootSlowDismissed: boolean = false;
   private lastBootPollMs: number = 0;
   private lastBootStage: string = 'launchd';
@@ -457,6 +481,7 @@ struct SimulatorRunner {
         }
       }
       const vmCfg = this.resolveActiveVmConfig(filesDir);
+    this.loadAssistiveTouchSetting(vmCfg.iosRoot);
       this.detectWatchModeFromRoot(vmCfg.iosRoot);
     } catch (_) {}
   }
@@ -761,10 +786,13 @@ struct SimulatorRunner {
     this.stopWebViewBridgePoller();
     this.stopWatchCrownCoasting();
     this.clearWatchCrownHoldTimer();
+    this.clearWatchCrownReleaseTimer();
+    this.clearAssistiveIdleTimer();
     this.stopDuoAnimation();
     this.duoBridge.stop();
     simulatorHardwareBridge.stopBluetoothObserver();
     simulatorHardwareBridge.stopWifiObserver();
+    simulatorHardwareBridge.stopStatusTelemetryObserver();
     simulatorHardwareBridge.stopLocationObserver();
     try {
       this.runtime?.detachRenderSurface();
@@ -969,6 +997,197 @@ struct SimulatorRunner {
     }
   }
 
+  private clearWatchCrownReleaseTimer(): void {
+    if (this.watchCrownReleaseTimer !== -1) {
+      clearTimeout(this.watchCrownReleaseTimer);
+      this.watchCrownReleaseTimer = -1;
+    }
+  }
+
+  private clearAssistiveIdleTimer(): void {
+    if (this.assistiveIdleTimer !== -1) {
+      clearTimeout(this.assistiveIdleTimer);
+      this.assistiveIdleTimer = -1;
+    }
+    if (this.assistiveHomeTapTimer !== -1) {
+      clearTimeout(this.assistiveHomeTapTimer);
+      this.assistiveHomeTapTimer = -1;
+    }
+  }
+
+  private dispatchWatchCrownDoubleClick(): void {
+    this.dispatchAssistiveButton(0x0C, 0x40, 40);
+    setTimeout(() => {
+      this.dispatchAssistiveButton(0x0C, 0x40, 40);
+    }, 105);
+  }
+
+  private onAssistiveHomeTap(): void {
+    if (this.assistiveHomeTapTimer !== -1) {
+      clearTimeout(this.assistiveHomeTapTimer);
+      this.assistiveHomeTapTimer = -1;
+      this.closeAssistiveMenu();
+      if (this.isWatchMode) {
+        this.dispatchWatchCrownDoubleClick();
+      } else {
+        this.dispatchAssistiveSwipe(0.50, 0.99, 0.50, 0.66, 220, 260);
+      }
+      return;
+    }
+    this.assistiveHomeTapTimer = setTimeout(() => {
+      this.assistiveHomeTapTimer = -1;
+      this.closeAssistiveMenu();
+      // Dual dispatch: real Home/Crown button (0x0C/0x40) + Home bar swipe on iOS
+      // so fullscreen apps/games always exit reliably.
+      this.dispatchAssistiveButton(0x0C, 0x40, 50);
+      if (!this.isWatchMode) {
+        setTimeout(() => {
+          this.dispatchAssistiveSwipe(0.50, 0.99, 0.50, 0.64, 150);
+        }, 80);
+      }
+    }, 240);
+  }
+
+  private scheduleAssistiveIdle(): void {
+    this.clearAssistiveIdleTimer();
+    if (this.assistiveMenuOpen) {
+      this.assistiveBallIdle = false;
+      return;
+    }
+    this.assistiveIdleTimer = setTimeout(() => {
+      this.assistiveIdleTimer = -1;
+      if (!this.assistiveMenuOpen) {
+        animateTo({ duration: 280, curve: Curve.EaseOut }, () => {
+          this.assistiveBallIdle = true;
+        });
+      }
+    }, 3000);
+  }
+
+  private resolvedAssistiveX(): number {
+    const ballSize = 54;
+    const edgeMargin = 8;
+    const maxX = Math.max(edgeMargin, this.hostViewportW - ballSize - edgeMargin);
+    if (this.assistiveBallX < 0) {
+      return maxX;
+    }
+    return Math.max(edgeMargin, Math.min(maxX, this.assistiveBallX));
+  }
+
+  private resolvedAssistiveY(): number {
+    const ballSize = 54;
+    const minY = 72;
+    const maxY = Math.max(minY, this.hostViewportH - ballSize - 72);
+    return Math.max(minY, Math.min(maxY, this.assistiveBallY));
+  }
+
+  private handleAssistiveBallTouch(event: TouchEvent): void {
+    if (!event.touches || event.touches.length === 0) {
+      return;
+    }
+    const tx = event.touches[0].windowX;
+    const ty = event.touches[0].windowY;
+    if (event.type === TouchType.Down) {
+      this.clearAssistiveIdleTimer();
+      this.assistiveBallIdle = false;
+      animateTo({ curve: curves.springMotion(0.28, 0.68) }, () => {
+        this.assistiveBallPressed = true;
+      });
+      this.assistiveDragStartX = tx;
+      this.assistiveDragStartY = ty;
+      this.assistiveDragOrigX = this.resolvedAssistiveX();
+      this.assistiveDragOrigY = this.resolvedAssistiveY();
+      this.assistiveDragged = false;
+    } else if (event.type === TouchType.Move) {
+      const dx = tx - this.assistiveDragStartX;
+      const dy = ty - this.assistiveDragStartY;
+      if (!this.assistiveDragged && (Math.abs(dx) > 6 || Math.abs(dy) > 6)) {
+        this.assistiveDragged = true;
+      }
+      if (this.assistiveDragged) {
+        const ballSize = 54;
+        const maxX = Math.max(8, this.hostViewportW - ballSize - 8);
+        const maxY = Math.max(72, this.hostViewportH - ballSize - 72);
+        this.assistiveBallX = Math.max(8, Math.min(maxX, this.assistiveDragOrigX + dx));
+        this.assistiveBallY = Math.max(72, Math.min(maxY, this.assistiveDragOrigY + dy));
+      }
+    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      animateTo({ curve: curves.springMotion(0.30, 0.72) }, () => {
+        this.assistiveBallPressed = false;
+      });
+      if (this.assistiveDragged) {
+        const ballSize = 54;
+        const edgeMargin = 8;
+        const maxX = Math.max(edgeMargin, this.hostViewportW - ballSize - edgeMargin);
+        const snapRight = (this.resolvedAssistiveX() + ballSize / 2) >= (this.hostViewportW / 2);
+        animateTo({ curve: curves.springMotion(0.36, 0.78) }, () => {
+          this.assistiveBallX = snapRight ? maxX : edgeMargin;
+        });
+        this.scheduleAssistiveIdle();
+      } else if (event.type === TouchType.Up) {
+        this.triggerWatchHaptic(false);
+        this.assistiveMenuOpenedAtMs = Date.now();
+        animateTo({ curve: curves.springMotion(0.38, 0.84) }, () => {
+          this.assistiveMenuOpen = true;
+          this.assistiveBallIdle = false;
+        });
+      }
+      this.assistiveDragged = false;
+    }
+  }
+
+  private closeAssistiveMenu(): void {
+    animateTo({ curve: curves.springMotion(0.36, 0.86) }, () => {
+      this.assistiveMenuOpen = false;
+    });
+    this.scheduleAssistiveIdle();
+  }
+
+  private dispatchAssistiveSwipe(x0: number, y0: number, x1: number, y1: number, durationMs: number, holdEndMs: number = 0): void {
+    const rt = this.runtime;
+    if (!rt?.dispatchIosSimulatorTouch) {
+      return;
+    }
+    const steps = Math.max(6, Math.round(durationMs / 16));
+    const stepMs = Math.max(8, Math.round(durationMs / steps));
+    rt.dispatchIosSimulatorTouch(0, 0, x0, y0);
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      const cx = x0 + (x1 - x0) * t;
+      const cy = y0 + (y1 - y0) * t;
+      setTimeout(() => {
+        this.runtime?.dispatchIosSimulatorTouch?.(0, 1, cx, cy);
+      }, i * stepMs);
+    }
+    setTimeout(() => {
+      this.runtime?.dispatchIosSimulatorTouch?.(0, 2, x1, y1);
+    }, steps * stepMs + holdEndMs + 12);
+  }
+
+  private dispatchAssistiveButton(usagePage: number, usage: number, holdMs: number = 60): void {
+    const rt = this.runtime;
+    if (!rt?.dispatchIosSimulatorButton) {
+      return;
+    }
+    rt.dispatchIosSimulatorButton(usagePage, usage, true);
+    setTimeout(() => {
+      this.runtime?.dispatchIosSimulatorButton?.(usagePage, usage, false);
+    }, holdMs);
+  }
+
+  private openInstallerFromAssistive(): void {
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!ctx) {
+      return;
+    }
+    ctx.startAbility({
+      bundleName: 'fun.oboard.harmonios.installer',
+      abilityName: 'InstallerAbility',
+    }).catch((err: Error) => {
+      hilog.error(DOMAIN, TAG, 'openInstallerFromAssistive failed: %{public}s', err?.message ?? String(err));
+    });
+  }
+
   private setWatchCrownPressed(down: boolean): void {
     this.watchCrownPressed = down;
     if (down) {
@@ -1021,25 +1240,49 @@ struct SimulatorRunner {
     if (event.type === TouchType.Down) {
       this.stopWatchCrownCoasting();
       this.clearWatchCrownHoldTimer();
+      let flushedPrevRelease = false;
+      // If a previous quick tap's delayed release is still pending (rapid double-click),
+      // flush its release cleanly so the second tap's press edge is never swallowed.
+      if (this.watchCrownReleaseTimer !== -1) {
+        this.clearWatchCrownReleaseTimer();
+        this.setWatchCrownPressed(false);
+        flushedPrevRelease = true;
+      }
       this.watchCrownDownY = y;
       this.watchCrownLastY = y;
       this.watchCrownLastMoveMs = now;
       this.watchCrownVelocity = 0;
       this.watchCrownTurning = false;
       this.watchCrownHeld = false;
-      this.watchCrownHoldTimer = setTimeout(() => {
-        this.watchCrownHoldTimer = -1;
-        if (!this.watchCrownTurning && !this.watchCrownHeld) {
-          this.watchCrownHeld = true;
+      const isDoubleClickCandidate = (now - this.watchCrownLastTapUpMs) <= 380;
+      if (isDoubleClickCandidate) {
+        this.watchCrownLastTapUpMs = 0;
+        this.watchCrownHeld = true;
+        if (flushedPrevRelease) {
+          this.watchCrownHoldTimer = setTimeout(() => {
+            this.watchCrownHoldTimer = -1;
+            if (this.watchCrownHeld) {
+              this.setWatchCrownPressed(true);
+            }
+          }, 18);
+        } else {
           this.setWatchCrownPressed(true);
         }
-      }, 350);
+      } else {
+        this.watchCrownHoldTimer = setTimeout(() => {
+          this.watchCrownHoldTimer = -1;
+          if (!this.watchCrownTurning && !this.watchCrownHeld) {
+            this.watchCrownHeld = true;
+            this.setWatchCrownPressed(true);
+          }
+        }, 220);
+      }
     } else if (event.type === TouchType.Move) {
       const dy = y - this.watchCrownLastY;
       const dt = Math.max(1, now - this.watchCrownLastMoveMs);
       this.watchCrownLastY = y;
       this.watchCrownLastMoveMs = now;
-      if (!this.watchCrownTurning && !this.watchCrownHeld && Math.abs(y - this.watchCrownDownY) > 6) {
+      if (!this.watchCrownTurning && !this.watchCrownHeld && Math.abs(y - this.watchCrownDownY) > 16) {
         this.watchCrownTurning = true;
         this.clearWatchCrownHoldTimer();
       }
@@ -1048,19 +1291,31 @@ struct SimulatorRunner {
         this.turnWatchCrown(dy);
       }
     } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      const pendingDelayedPress = this.watchCrownHoldTimer !== -1 && this.watchCrownHeld;
       this.clearWatchCrownHoldTimer();
       if (this.watchCrownHeld) {
         this.watchCrownHeld = false;
-        this.setWatchCrownPressed(false);
+        if (pendingDelayedPress) {
+          this.setWatchCrownPressed(true);
+          this.watchCrownReleaseTimer = setTimeout(() => {
+            this.watchCrownReleaseTimer = -1;
+            this.setWatchCrownPressed(false);
+          }, 35);
+        } else {
+          this.setWatchCrownPressed(false);
+        }
       } else if (this.watchCrownTurning) {
         if (event.type === TouchType.Up) {
           this.startWatchCrownCoasting(this.watchCrownVelocity);
         }
       } else if (event.type === TouchType.Up) {
+        this.watchCrownLastTapUpMs = now;
+        this.clearWatchCrownReleaseTimer();
         this.setWatchCrownPressed(true);
-        setTimeout(() => {
+        this.watchCrownReleaseTimer = setTimeout(() => {
+          this.watchCrownReleaseTimer = -1;
           this.setWatchCrownPressed(false);
-        }, 90);
+        }, 40);
       }
       this.watchCrownTurning = false;
     }
@@ -1092,10 +1347,30 @@ struct SimulatorRunner {
     });
   }
 
+  private loadAssistiveTouchSetting(iosRoot: string): void {
+    try {
+      const featPath = `${iosRoot}/System/Library/Caches/harmonios/features.json`;
+      if (!fs.accessSync(featPath)) {
+        this.assistiveTouchEnabled = true;
+        return;
+      }
+      const raw = fs.readTextSync(featPath);
+      const parsed = JSON.parse(raw) as Record<string, Object>;
+      if (typeof parsed['assistiveTouchEnabled'] === 'boolean') {
+        this.assistiveTouchEnabled = parsed['assistiveTouchEnabled'] as boolean;
+      } else {
+        this.assistiveTouchEnabled = true;
+      }
+    } catch (_) {
+      this.assistiveTouchEnabled = true;
+    }
+  }
+
   private ensureSimulatorBooted(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
     const filesDir = ctx?.getApplicationContext()?.filesDir ?? '/data/storage/el2/base/files';
     const vmCfg = this.resolveActiveVmConfig(filesDir);
+    this.loadAssistiveTouchSetting(vmCfg.iosRoot);
 
     if (!this.runtime) {
       try {
@@ -1254,6 +1529,24 @@ struct SimulatorRunner {
           const rt = this.runtime as SimulatorHwRuntimeExports | undefined;
           try {
             rt?.setIosSimulatorWifiScanLines?.(lines);
+          } catch (_) {}
+        }
+      );
+      simulatorHardwareBridge.startStatusTelemetryObserver(
+        (bat) => {
+          const rt = this.runtime as SimulatorHwRuntimeExports | undefined;
+          try {
+            // On Apple Watch, reporting external charging while plugged into USB
+            // triggers watchOS Nightstand Mode; keep battery % live without forcing Nightstand.
+            const chg = this.isWatchMode ? false : bat.charging;
+            const ext = this.isWatchMode ? false : bat.external;
+            rt?.setIosSimulatorBattery?.(bat.percent, chg, ext);
+          } catch (_) {}
+        },
+        (cell) => {
+          const rt = this.runtime as SimulatorHwRuntimeExports | undefined;
+          try {
+            rt?.setIosSimulatorCellular?.(cell.inService, cell.bars, cell.dataNetworkType, cell.carrierName);
           } catch (_) {}
         }
       );
@@ -1643,11 +1936,20 @@ struct SimulatorRunner {
     });
   }
 
+  private dismissBootTimeoutDialog(markUserDismissed: boolean): void {
+    this.bootSlowDialogOpen = false;
+    this.bootSlowDialogSnap = undefined;
+    this.bootSlowDialogElapsedMs = 0;
+    if (markUserDismissed) {
+      this.bootSlowDismissed = true;
+      this.nextBootPromptAtMs = 0;
+    }
+  }
+
   private showBootTimeoutDialog(snap: SimulatorStatusPayload | undefined, elapsedMs: number): void {
     if (this.bootSlowDialogOpen || this.bootSlowDismissed || this.bootCompleted) {
       return;
     }
-    this.bootSlowDialogOpen = true;
     this.bootPromptCount += 1;
     this.logBootTimeoutSnapshot(snap, elapsedMs);
     const elapsedSec = Math.max(1, Math.round(elapsedMs / 1000));
@@ -1656,41 +1958,10 @@ struct SimulatorRunner {
       : `${this.lastBootStage} 启动已超过 ${elapsedSec} 秒`;
     const firstBootNote = this.isFirstBoot ? '首次启动通常需要更长时间。' : '';
     const message = `${stageDesc}。${firstBootNote}您可以继续等待，或导出日志反馈给开发者。`;
-    try {
-      this.getUIContext().showAlertDialog({
-        title: '启动时间过长',
-        message: message,
-        autoCancel: false,
-        alignment: DialogAlignment.Center,
-        primaryButton: {
-          value: '继续等待',
-          fontColor: '#666666',
-          action: () => {
-            this.bootSlowDialogOpen = false;
-            this.bootSlowDismissed = true;
-            this.nextBootPromptAtMs = 0;
-          }
-        },
-        secondaryButton: {
-          value: '导出日志',
-          fontColor: '#0A59F7',
-          action: () => {
-            this.bootSlowDialogOpen = false;
-            this.bootSlowDismissed = true;
-            this.nextBootPromptAtMs = 0;
-            this.launchInstallerExportLogs(snap, elapsedMs);
-          }
-        },
-        cancel: () => {
-          this.bootSlowDialogOpen = false;
-          this.bootSlowDismissed = true;
-          this.nextBootPromptAtMs = 0;
-        }
-      });
-    } catch (err) {
-      this.bootSlowDialogOpen = false;
-      hilog.error(DOMAIN, TAG, 'showBootTimeoutDialog failed: %{public}s', String(err));
-    }
+    this.bootSlowDialogMessage = message;
+    this.bootSlowDialogSnap = snap;
+    this.bootSlowDialogElapsedMs = elapsedMs;
+    this.bootSlowDialogOpen = true;
   }
 
   private startBootStatusPoller(): void {
@@ -1726,13 +1997,25 @@ struct SimulatorRunner {
           this.appendBootLog(`FIRST_FRAME frames=${frames}`);
         }
         this.recordRecentExits(snap);
+        const liveNow = snap.liveProcesses ?? [];
+        let hasClockFace = false;
+        if (this.isWatchMode) {
+          for (const p of liveNow) {
+            if (p.executable.indexOf('ClockFace') >= 0) {
+              hasClockFace = true;
+              break;
+            }
+          }
+        }
         const hasSbReadyField = typeof snap.springBoardReady === 'boolean';
-        const sbReady = hasSbReadyField ? (Boolean(snap.springBoardReady) && frames > 0) : (frames > 0);
+        const sbReady = (hasSbReadyField ? (Boolean(snap.springBoardReady) && frames > 0) : (frames > 0))
+          || (this.isWatchMode && hasClockFace && frames > 0);
         if (sbReady) {
           if (!this.firstFramePresented) {
             this.firstFramePresented = true;
           }
           this.bootCompleted = true;
+          this.dismissBootTimeoutDialog(false);
           this.markBootCompleted();
           const readyFlagsHex = `0x${(snap.springBoardBootFlags ?? 0).toString(16)}`;
           this.appendBootLog(
@@ -2020,53 +2303,65 @@ struct SimulatorRunner {
             }
             .zIndex(2)
 
-            // Right hardware controls: Digital Crown + Side Button
-            Column({ space: 20 }) {
-              // Digital Crown (scrollable with momentum + haptic detents + press/hold Home)
-              Column() {
-                Column({ space: 3 }) {
-                  ForEach([0, 1, 2, 3, 4, 5, 6], (idx: number) => {
-                    Row()
-                      .width(16)
-                      .height(2)
-                      .borderRadius(1)
-                      .backgroundColor(((idx + Math.round(this.watchCrownOffset)) % 2 === 0) ? '#AEB4C2' : '#323640')
-                  }, (idx: number) => `${idx}`)
+            // Right hardware controls: Digital Crown + Side Button (generous 44vp touch targets)
+            Column({ space: 10 }) {
+              // Digital Crown (scrollable with momentum + haptic detents + tap/double-tap/long-press)
+              Row() {
+                Column() {
+                  Column({ space: 3 }) {
+                    ForEach([0, 1, 2, 3, 4, 5, 6], (idx: number) => {
+                      Row()
+                        .width(16)
+                        .height(2)
+                        .borderRadius(1)
+                        .backgroundColor(((idx + Math.round(this.watchCrownOffset)) % 2 === 0) ? '#AEB4C2' : '#323640')
+                    }, (idx: number) => `${idx}`)
+                  }
                 }
-              }
-              .width(this.watchCrownPressed ? 17 : 22)
-              .height(62)
-              .borderRadius({ topLeft: 2, bottomLeft: 2, topRight: 10, bottomRight: 10 })
-              .linearGradient({
-                angle: 180,
-                colors: [
-                  ['#1E2026', 0.0],
-                  ['#6C7280', 0.32],
-                  ['#8B91A0', 0.50],
-                  ['#6C7280', 0.68],
-                  ['#1E2026', 1.0]
-                ]
-              })
-              .border({ width: 1, color: '#7D8496' })
-              .justifyContent(FlexAlign.Center)
-              .margin({ left: -2, top: 20 })
-              .onTouch((event: TouchEvent) => this.handleWatchCrownTouch(event))
-
-              // Side Button (press/release Power/Dock)
-              Column()
-                .width(this.watchSideBtnPressed ? 5 : 9)
-                .height(68)
-                .borderRadius({ topLeft: 2, bottomLeft: 2, topRight: 5, bottomRight: 5 })
+                .width(this.watchCrownPressed ? 17 : 22)
+                .height(62)
+                .borderRadius({ topLeft: 2, bottomLeft: 2, topRight: 10, bottomRight: 10 })
                 .linearGradient({
-                  angle: 90,
+                  angle: 180,
                   colors: [
-                    ['#2B2E36', 0.0],
-                    [this.watchSideBtnPressed ? '#3A3E48' : '#636875', 1.0]
+                    ['#1E2026', 0.0],
+                    ['#6C7280', 0.32],
+                    ['#8B91A0', 0.50],
+                    ['#6C7280', 0.68],
+                    ['#1E2026', 1.0]
                   ]
                 })
-                .border({ width: 1, color: '#6E7485' })
-                .margin({ left: -2 })
-                .onTouch((event: TouchEvent) => this.handleWatchSideButtonTouch(event))
+                .border({ width: 1, color: '#7D8496' })
+                .justifyContent(FlexAlign.Center)
+              }
+              .width(44)
+              .height(74)
+              .justifyContent(FlexAlign.Start)
+              .alignItems(VerticalAlign.Center)
+              .margin({ left: -2, top: 14 })
+              .onTouch((event: TouchEvent) => this.handleWatchCrownTouch(event))
+
+              // Side Button (press/release Power / Control Center, generous 44vp hit target)
+              Row() {
+                Column()
+                  .width(this.watchSideBtnPressed ? 5 : 9)
+                  .height(68)
+                  .borderRadius({ topLeft: 2, bottomLeft: 2, topRight: 5, bottomRight: 5 })
+                  .linearGradient({
+                    angle: 90,
+                    colors: [
+                      ['#2B2E36', 0.0],
+                      [this.watchSideBtnPressed ? '#3A3E48' : '#636875', 1.0]
+                    ]
+                  })
+                  .border({ width: 1, color: '#6E7485' })
+              }
+              .width(44)
+              .height(80)
+              .justifyContent(FlexAlign.Start)
+              .alignItems(VerticalAlign.Center)
+              .margin({ left: -2 })
+              .onTouch((event: TouchEvent) => this.handleWatchSideButtonTouch(event))
             }
             .height(335)
             .justifyContent(FlexAlign.Center)
@@ -2698,70 +2993,323 @@ struct SimulatorRunner {
       [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
   }
 
-  build() {
-    if (this.isWatchMode) {
-      this.watchCaseView()
-    } else if (this.isDuoMode && this.duoHostClass !== 'native-wide-fold') {
-      this.duoCaseView()
-    } else {
-      Stack({ alignContent: Alignment.Center }) {
-        this.simulatorSurface()
+  @Builder
+  private assistiveMenuCell(symbolRes: Resource, label: string, onTap: () => void, autoClose: boolean = true) {
+    Column({ space: 7 }) {
+      SymbolGlyph(symbolRes)
+        .fontSize(31)
+        .fontColor(['#F2F2F7'])
+        .fontWeight(FontWeight.Regular)
+      Text(label)
+        .fontSize(12.5)
+        .lineHeight(16)
+        .fontColor('#EBEBF0')
+        .textAlign(TextAlign.Center)
+        .maxLines(2)
+    }
+    .layoutWeight(1)
+    .height(78)
+    .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
+    .borderRadius(16)
+    .onClick(() => {
+      // Prevent the tap that expanded the floating ball from clicking through
+      // onto whichever menu cell lands under the finger.
+      if (Date.now() - this.assistiveMenuOpenedAtMs < 260) {
+        return;
+      }
+      this.triggerWatchHaptic(false);
+      if (autoClose) {
+        this.closeAssistiveMenu();
+      }
+      onTap();
+    })
+  }
 
-        ForEach(this.webViews, (wv: SimWebViewOverlay) => {
-          SimWebViewItem({
-            item: wv,
-            onPostEvent: (type: string, webViewId: number, evalId: number, arg1: string, arg2: string, arg3: string, flags: number) => {
-              try {
-                this.runtime?.postGuestSessionWebViewEvent?.(0, type, webViewId, evalId, arg1, arg2, arg3, flags);
-              } catch (_) {}
-            },
-            onExecuteCommand: (item: SimWebViewOverlay, cmd: SimWebViewCommand) => {
-              this.executeSimWebViewCommand(item, cmd);
+  @Builder
+  private assistiveTouchOverlay() {
+    // Transparent full-screen dismiss layer when expanded (keeps wallpaper vivid)
+    if (this.assistiveMenuOpen) {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#01000000')
+        .zIndex(899)
+        .onClick(() => {
+          this.closeAssistiveMenu();
+        })
+        .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
+          [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
+    }
+
+    // Single persistent morphing container: smoothly springs from the circular edge ball
+    // into the centered 8-item frosted glass squircle panel (and back).
+    Stack({ alignContent: Alignment.Center }) {
+      // Collapsed circular floating ball visual
+      Stack({ alignContent: Alignment.Center }) {
+        Circle()
+          .width(42)
+          .height(42)
+          .fill('#2BFFFFFF')
+        Circle()
+          .width(33)
+          .height(33)
+          .fill('#52FFFFFF')
+        Circle()
+          .width(24)
+          .height(24)
+          .fill('#EBFFFFFF')
+      }
+      .width(54)
+      .height(54)
+      .opacity(this.assistiveMenuOpen ? 0 : 1)
+      .hitTestBehavior(this.assistiveMenuOpen ? HitTestMode.None : HitTestMode.Default)
+
+      // Expanded 7-item symmetric perimeter menu (empty center, no Lock Screen)
+      Column({ space: 10 }) {
+        // Top row: 通知中心 · (empty) · 控制中心
+        Row() {
+          this.assistiveMenuCell($r('sys.symbol.bell_fill'), '通知\n中心', () => {
+            this.dispatchAssistiveSwipe(0.28, 0.02, 0.28, 0.68, 200);
+          })
+          Column()
+            .layoutWeight(1)
+            .height(78)
+          this.assistiveMenuCell($r('sys.symbol.slider_horizontal_2'), '控制\n中心', () => {
+            if (this.isWatchMode) {
+              this.dispatchAssistiveButton(0x0C, 0x30, 60);
+            } else {
+              this.dispatchAssistiveSwipe(0.88, 0.02, 0.88, 0.44, 180);
             }
           })
-        }, (wv: SimWebViewOverlay) => `${wv.id}`)
-
-        if (!this.firstFramePresented) {
-          Column({ space: 14 }) {
-            if (this.bootErrorText.length === 0) {
-              LoadingProgress()
-                .width(40)
-                .height(40)
-                .color('#FFFFFF')
-              Text(this.bootPhaseText)
-                .fontSize(14)
-                .fontColor('#B8B8C0')
-                .textAlign(TextAlign.Center)
-              if (this.bootDetailText.length > 0) {
-                Text(this.bootDetailText)
-                  .fontSize(12)
-                  .fontColor('#787882')
-                  .textAlign(TextAlign.Center)
-              }
-              Text(this.elapsedText)
-                .fontSize(12)
-                .fontColor('#6E6E77')
-                .margin({ top: 6 })
-            } else {
-              Text('系统模拟器')
-                .fontSize(20)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#FFFFFF')
-              Text(this.bootErrorText)
-                .fontSize(14)
-                .fontColor('#FF6B6B')
-                .textAlign(TextAlign.Center)
-                .padding({ left: 28, right: 28 })
-            }
-          }
-          .hitTestBehavior(HitTestMode.None)
         }
+        .width('100%')
+
+        // Middle row: 聚焦搜索 · (empty center) · App 切换器
+        Row() {
+          this.assistiveMenuCell($r('sys.symbol.magnifyingglass'), '聚焦搜索', () => {
+            this.dispatchAssistiveSwipe(0.50, 0.35, 0.50, 0.68, 180);
+          })
+          Column()
+            .layoutWeight(1)
+            .height(78)
+          this.assistiveMenuCell($r('sys.symbol.rectangle_on_rectangle'), 'App 切换器', () => {
+            if (this.isWatchMode) {
+              this.dispatchWatchCrownDoubleClick();
+            } else {
+              this.dispatchAssistiveSwipe(0.50, 0.99, 0.50, 0.66, 220, 260);
+            }
+          })
+        }
+        .width('100%')
+
+        // Bottom row: 静音 · 主屏幕 · 果易通
+        Row() {
+          this.assistiveMenuCell(
+            this.assistiveMuted ? $r('sys.symbol.speaker_slash') : $r('sys.symbol.speaker_wave_2'),
+            this.assistiveMuted ? '取消静音' : '静音',
+            () => {
+              this.assistiveMuted = !this.assistiveMuted;
+              this.runtime?.dispatchIosSimulatorButton?.(0x0B, 0x2E, this.assistiveMuted);
+            }
+          )
+          this.assistiveMenuCell($r('sys.symbol.circle_inset_filled'), '主屏幕', () => {
+            this.onAssistiveHomeTap();
+          }, false)
+          this.assistiveMenuCell($r('sys.symbol.gearshape'), '果易通', () => {
+            this.openInstallerFromAssistive();
+          })
+        }
+        .width('100%')
       }
-      .width('100%')
-      .height('100%')
-      .backgroundColor('#000000')
-      .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
-        [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
+      .width(286)
+      .padding({ left: 16, right: 16, top: 20, bottom: 20 })
+      .opacity(this.assistiveMenuOpen ? 1 : 0)
+      .scale({
+        x: this.assistiveMenuOpen ? 1.0 : 0.55,
+        y: this.assistiveMenuOpen ? 1.0 : 0.55
+      })
+      .hitTestBehavior(this.assistiveMenuOpen ? HitTestMode.Default : HitTestMode.None)
     }
+    .width(this.assistiveMenuOpen ? 286 : 54)
+    .height(this.assistiveMenuOpen ? 288 : 54)
+    .clip(true)
+    .borderRadius(this.assistiveMenuOpen ? 42 : 27)
+    .backgroundColor(this.assistiveMenuOpen ? '#381A1C24' : '#451C1C1E')
+    .backgroundBlurStyle(BlurStyle.Thin, {
+      colorMode: ThemeColorMode.DARK,
+      adaptiveColor: AdaptiveColor.DEFAULT,
+      scale: 1.0
+    })
+    .border({ width: 0.75, color: this.assistiveMenuOpen ? '#2BFFFFFF' : '#38FFFFFF' })
+    .shadow({
+      radius: this.assistiveMenuOpen ? 28 : 16,
+      color: this.assistiveMenuOpen ? '#50000000' : '#55000000',
+      offsetX: 0,
+      offsetY: this.assistiveMenuOpen ? 10 : 4
+    })
+    .scale({
+      x: (!this.assistiveMenuOpen && this.assistiveBallPressed) ? 1.15 : 1.0,
+      y: (!this.assistiveMenuOpen && this.assistiveBallPressed) ? 1.15 : 1.0
+    })
+    .opacity(this.assistiveMenuOpen ? 1.0 : (this.assistiveBallIdle ? 0.42 : 0.96))
+    .position({
+      x: this.assistiveMenuOpen
+        ? Math.max(8, (this.hostViewportW - 286) / 2)
+        : this.resolvedAssistiveX(),
+      y: this.assistiveMenuOpen
+        ? Math.max(72, (this.hostViewportH - 288) / 2)
+        : this.resolvedAssistiveY()
+    })
+    .zIndex(950)
+    .onTouch((event: TouchEvent) => {
+      if (!this.assistiveMenuOpen) {
+        this.handleAssistiveBallTouch(event);
+      }
+    })
+  }
+
+  @Builder
+  private bootTimeoutDialogOverlay() {
+    Stack({ alignContent: Alignment.Center }) {
+      Column({ space: 14 }) {
+        Text('启动时间过长')
+          .fontSize(18)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#18191C')
+          .textAlign(TextAlign.Center)
+        Text(this.bootSlowDialogMessage)
+          .fontSize(14)
+          .lineHeight(20)
+          .fontColor('#4E525A')
+          .textAlign(TextAlign.Center)
+        Row({ space: 12 }) {
+          Button('继续等待')
+            .layoutWeight(1)
+            .height(40)
+            .fontSize(15)
+            .fontColor('#666666')
+            .backgroundColor('#F1F3F5')
+            .borderRadius(20)
+            .onClick(() => {
+              this.dismissBootTimeoutDialog(true);
+            })
+          Button('导出日志')
+            .layoutWeight(1)
+            .height(40)
+            .fontSize(15)
+            .fontColor('#FFFFFF')
+            .backgroundColor('#0A59F7')
+            .borderRadius(20)
+            .onClick(() => {
+              const snap = this.bootSlowDialogSnap;
+              const elapsedMs = this.bootSlowDialogElapsedMs;
+              this.dismissBootTimeoutDialog(true);
+              this.launchInstallerExportLogs(snap, elapsedMs);
+            })
+        }
+        .width('100%')
+        .margin({ top: 4 })
+      }
+      .width('82%')
+      .constraintSize({ maxWidth: 340 })
+      .padding({ left: 22, right: 22, top: 22, bottom: 18 })
+      .backgroundColor('#FFFFFF')
+      .borderRadius(24)
+      .shadow({ radius: 28, color: '#40000000', offsetX: 0, offsetY: 10 })
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#73000000')
+    .zIndex(999)
+    .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
+      [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Center }) {
+      if (this.isWatchMode) {
+        this.watchCaseView()
+      } else if (this.isDuoMode && this.duoHostClass !== 'native-wide-fold') {
+        this.duoCaseView()
+      } else {
+        Stack({ alignContent: Alignment.Center }) {
+          this.simulatorSurface()
+
+          ForEach(this.webViews, (wv: SimWebViewOverlay) => {
+            SimWebViewItem({
+              item: wv,
+              onPostEvent: (type: string, webViewId: number, evalId: number, arg1: string, arg2: string, arg3: string, flags: number) => {
+                try {
+                  this.runtime?.postGuestSessionWebViewEvent?.(0, type, webViewId, evalId, arg1, arg2, arg3, flags);
+                } catch (_) {}
+              },
+              onExecuteCommand: (item: SimWebViewOverlay, cmd: SimWebViewCommand) => {
+                this.executeSimWebViewCommand(item, cmd);
+              }
+            })
+          }, (wv: SimWebViewOverlay) => `${wv.id}`)
+
+          if (!this.firstFramePresented) {
+            Column({ space: 14 }) {
+              if (this.bootErrorText.length === 0) {
+                LoadingProgress()
+                  .width(40)
+                  .height(40)
+                  .color('#FFFFFF')
+                Text(this.bootPhaseText)
+                  .fontSize(14)
+                  .fontColor('#B8B8C0')
+                  .textAlign(TextAlign.Center)
+                if (this.bootDetailText.length > 0) {
+                  Text(this.bootDetailText)
+                    .fontSize(12)
+                    .fontColor('#787882')
+                    .textAlign(TextAlign.Center)
+                }
+                Text(this.elapsedText)
+                  .fontSize(12)
+                  .fontColor('#6E6E77')
+                  .margin({ top: 6 })
+              } else {
+                Text('系统模拟器')
+                  .fontSize(20)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor('#FFFFFF')
+                Text(this.bootErrorText)
+                  .fontSize(14)
+                  .fontColor('#FF6B6B')
+                  .textAlign(TextAlign.Center)
+                  .padding({ left: 28, right: 28 })
+              }
+            }
+            .hitTestBehavior(HitTestMode.None)
+          }
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#000000')
+        .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
+          [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
+      }
+
+      if (!this.isWatchMode && this.firstFramePresented && this.assistiveTouchEnabled) {
+        this.assistiveTouchOverlay()
+      }
+
+      if (this.bootSlowDialogOpen) {
+        this.bootTimeoutDialogOverlay()
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .onAreaChange((_oldArea: Area, newArea: Area) => {
+      const w = Number(newArea.width);
+      const h = Number(newArea.height);
+      if (w > 0 && h > 0) {
+        this.hostViewportW = w;
+        this.hostViewportH = h;
+      }
+    })
   }
 }

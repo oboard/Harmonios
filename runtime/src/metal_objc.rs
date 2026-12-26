@@ -1768,7 +1768,10 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
         // can upload CPU pixels without hitting CpuAccessPrivate.
         let has_cpu_pixels = crate::iosurface::table().surface_seed(surface_id) > 1;
         let requested_rt = parsed_usage.contains(TextureUsage::RENDER_TARGET);
-        let is_fullscreen_rt = requested_rt && width >= 800 && height >= 800;
+        let rt_metrics = crate::darwin::iokit_sim::render_display_metrics();
+        let min_rt_w = u64::from(rt_metrics.render_width / 2).max(160);
+        let min_rt_h = u64::from(rt_metrics.render_height / 2).max(160);
+        let is_fullscreen_rt = requested_rt && width >= min_rt_w && height >= min_rt_h;
         let sm = if !is_compressed && storage_mode == 2 && is_fullscreen_rt && !has_cpu_pixels {
             StorageMode::Private
         } else {

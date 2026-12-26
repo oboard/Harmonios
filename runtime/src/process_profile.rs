@@ -117,38 +117,39 @@ pub fn classify_process(
 ) -> u32 {
     let mut f = PROF_NONE;
     let has_app_bundle = exe.contains(".app/") && !exe.contains(".appex/");
+    let basename = exe.rsplit('/').next().unwrap_or(exe);
 
-    if pid == 1 || exe.contains("/launchd") {
+    if pid == 1 || basename == "launchd" {
         f |= PROF_LAUNCHD;
     }
-    if exe.contains("xpcproxy") {
+    if basename == "xpcproxy" {
         f |= PROF_XPC_PROXY;
     }
-    if exe.contains("SpringBoard") {
+    if matches!(basename, "SpringBoard" | "Carousel") {
         f |= PROF_SPRINGBOARD;
     }
-    if exe.contains("backboardd") {
+    if basename == "backboardd" {
         f |= PROF_BACKBOARD;
     }
-    if exe.contains("assistivetouchd") || exe.contains("AssistiveTouch.app/") {
+    if matches!(basename, "assistivetouchd" | "AssistiveTouch") {
         f |= PROF_ASSISTIVE_TOUCH;
     }
-    if exe.contains("runningboardd") {
+    if basename == "runningboardd" {
         f |= PROF_RUNNINGBOARD;
     }
-    if exe.contains("iconservicesagent") {
+    if basename == "iconservicesagent" {
         f |= PROF_ICON_SERVICES;
     }
-    if exe.contains("com.apple.WebKit.") {
+    if basename.starts_with("com.apple.WebKit.") {
         f |= PROF_WEBKIT_EXT;
     }
-    if exe.contains("com.apple.WebKit.Networking") {
+    if basename == "com.apple.WebKit.Networking" {
         f |= PROF_WEBKIT_NETWORKING;
     }
-    if exe.contains("com.apple.WebKit.WebContent") {
+    if basename == "com.apple.WebKit.WebContent" {
         f |= PROF_WEBKIT_WEB_CONTENT;
     }
-    if exe.contains("PosterBoard") {
+    if basename == "PosterBoard" {
         f |= PROF_POSTER_BOARD;
     }
     if is_wallpaper_poster_appex {
@@ -157,10 +158,10 @@ pub fn classify_process(
     if is_control_center {
         f |= PROF_CONTROL_CENTER;
     }
-    if exe.contains("Spotlight.app/") {
+    if basename == "Spotlight" {
         f |= PROF_SPOTLIGHT;
     }
-    if exe.contains("/dasd") {
+    if basename == "dasd" {
         f |= PROF_DASD;
     }
     if exe.contains("/chronod") {
