@@ -109,7 +109,7 @@ public:
     static void StopReclaimThread();
 
     static void LogGlobalMemStats(int round, size_t liveProcs);
-    static uint64_t CurrentVmRssMb();
+    static uint64_t CurrentVmRssMb(uint64_t *fileMb = nullptr);
     static uint64_t CurrentPssMb();
     static uint64_t CurrentMemAvailMb();
     static size_t CachedSelfVmaCount(bool backgroundSweep = false);

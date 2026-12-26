@@ -2,6 +2,7 @@
 #include "execution_probe/process_profile.h"
 #include "execution_probe/webkit_bridge.h"
 #include "vpm_simulator.h"
+#include "vpm_memory_pressure.h"
 #include "../graphics/metal_objc_ffi.h"
 #include "cache_image.h"
 #include "data_pager.h"
@@ -1290,7 +1291,7 @@ std::atomic<bool> g_prewarmRefillThrottledLogged {false};
 // less than 3.5 GiB available. Already-prewarmed slots remain usable; the pool
 // simply drains instead of continuously competing with the foreground app.
 constexpr uint64_t kPrewarmRefillMinAvailKb = 3584ULL * 1024ULL;
-constexpr uint64_t kHostMemLowMb = 1024ULL;
+using hm::vpm::kHostMemLowMb;
 constexpr uint64_t kHostMemCriticalMb = 640ULL;
 
 template <typename T, typename = void>
@@ -3411,12 +3412,15 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                 {
                     const auto vaCap = hm_query_va_slot_capacity();
                     SyncVaSlotCapacityToRust(vaCap);
-                    const uint64_t rssMb = HmDataPager::CurrentVmRssMb();
+                    uint64_t fileMb = 0;
+                    const uint64_t rssMb = HmDataPager::CurrentVmRssMb(&fileMb);
                     const uint64_t availKb = HostAvailableMemoryKbForPrewarm();
                     const uint64_t availMb = availKb / 1024ULL;
                     const bool hostMemLow = (availKb > 0 && availMb < kHostMemLowMb);
                     const bool hostMemCritical = (availKb > 0 && availMb < kHostMemCriticalMb);
                     const size_t vmas = HmDataPager::CachedSelfVmaCount(rssMb < 3400 && !hostMemLow);
+                    const bool fileDominated = hm::vpm::FileDominatedLegacyRss(
+                        vaCap.sharedTextActive, rssMb, fileMb, availMb, vmas);
                     uint64_t nowNs = 0;
                     hm_guest_clock(nullptr, 0, &nowNs);
                     constexpr uint64_t kGraceNs = 15ULL * 1000000000ULL;
@@ -3511,8 +3515,13 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                     rec.executable.find("com.apple.WebKit.") == std::string::npos) {
                                     cands.emplace_back(0, rec.startedNs, pid, "pressure-appex", rec.executable);
                                 } else if (rec.backgroundedNs != 0 &&
-                                           (rssMb >= 3600 || vmas >= 48000 || hostMemLow) &&
+                                           (rssMb >= hm::vpm::kBackgroundRssMb ||
+                                            vmas >= hm::vpm::kBackgroundVmas || hostMemLow) &&
                                            rec.executable.find("com.apple.WebKit.") == std::string::npos) {
+                                    // Extensions were considered above. Only defer the app itself.
+                                    if (fileDominated && rec.executable.find(".app/") != std::string::npos) {
+                                        continue;
+                                    }
                                     cands.emplace_back(1, rec.backgroundedNs, pid, "pressure-bg-app", rec.executable);
                                 } else if ((rssMb >= 3700 || vmas >= 50000 || hostMemCritical) &&
                                            (rec.executable.find("PosterBoard") != std::string::npos ||

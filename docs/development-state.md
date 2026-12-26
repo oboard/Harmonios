@@ -75,6 +75,14 @@
   - 交互点击启动 Safari 缩放模糊过渡（`v1001467`）：[shared_text_v1467_safari.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/shared_text_v1467_safari.jpeg)
   - **111 并发真实 iOS 进程**运行中的完整桌面（`v1001469`）：[shared_text_v1469_100procs_home.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/shared_text_v1469_100procs_home.jpeg)
 
+### 2026-12-26 Pura X Max 旧布局的后台应用回收
+
+- **现场**：在 iOS 27.3 兼容布局下切换设置、计算器和日历时，后台设置被 `pressure-bg-app` 回收。该轮监测显示 `VmRSS=4052 MiB`，其中 `RssFile=3306 MiB`。回收时 `MemAvailable=1827 MiB`，VMA 数为 45406。
+- **策略**：在原有巡检中从同一份 `/proc/self/status` 读取两项驻留数据。仅在旧布局、文件页超过一半、非文件驻留低于 3600 MiB、可用内存至少 1024 MiB、VMA 数大于零且低于 48000 时，暂缓仅因 RSS 超阈值而回收后台应用。扩展、共享布局、低内存与地址空间耗尽路径保持原有行为。
+- **取舍**：文件页不一定都能立即回收。应用可能持有更多驻留页，条件变化后由后续周期重新判断。未修复进程终止后的场景重建。
+- **验证**：`clang++ -std=c++20 -Inative/platform tests/native_vpm_memory_pressure.cpp -o /tmp/hm-vpm-pressure && /tmp/hm-vpm-pressure` 通过 15 项边界断言。独立 `hmruntime` 构建通过，原生共享布局与线程池测试通过。
+- **回放**：四轮 Pura X Max 记录中共 40 个样本，6 个达到后台压力条件且均以文件映射为主，新策略会暂缓这些样本上的应用回收。样本对应巡检时的内存状态，不等同于实际阻止了 6 次进程退出。
+
 ### 2026-12-25 Shared-`__TEXT` + Private-`__DATA` 真机达成 `BOOT_READY` 与全维内存/VA 全面反超标准模式（`MRT-AL10` / iOS 27.3 `24C69` / `v1001447`）
 
 - **真机验证环境**：`MRT-AL10`（`10.0.0.140:37269`），`hmruntime` `v1001447`（`payloadSha256=984db4346ca57ee1`）、`ioscache` Shared-`__TEXT` AOT（`payloadSha256=6ff577e0f905b472+59e6f22f619b6a4e`）、`iossystm`（`payloadSha256=b070ec8e25731290`）。
