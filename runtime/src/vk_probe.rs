@@ -12,6 +12,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static PROBE_DONE: AtomicBool = AtomicBool::new(false);
 
+fn log_tune(msg: &str) {
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        extern "C" {
+            fn hm_hw_log_str(msg: *const std::ffi::c_char);
+        }
+        if let Ok(cs) = std::ffi::CString::new(msg) {
+            unsafe {
+                hm_hw_log_str(cs.as_ptr());
+            }
+        }
+    }
+    #[cfg(not(all(target_os = "linux", not(test))))]
+    {
+        eprintln!("{msg}");
+    }
+}
+
 fn cstr_to_str(raw: &[std::ffi::c_char]) -> &str {
     unsafe { CStr::from_ptr(raw.as_ptr()) }
         .to_str()
@@ -298,7 +316,22 @@ pub unsafe fn run_once(
                 | vk::MemoryPropertyFlags::HOST_CACHED,
         )
     });
+    let has_lazily_allocated_memory = (0..mem.memory_type_count as usize).any(|i| {
+        let fl = mem.memory_types[i].property_flags;
+        fl.contains(
+            vk::MemoryPropertyFlags::DEVICE_LOCAL
+                | vk::MemoryPropertyFlags::LAZILY_ALLOCATED,
+        )
+    });
     let queue_count = qfams.first().map(|q| q.queue_count).unwrap_or(1);
+    let has_logic_op = f.logic_op != 0;
+    let has_imageless_framebuffer =
+        f12.imageless_framebuffer != 0 || has_ext("VK_KHR_imageless_framebuffer");
+    let has_descriptor_update_template =
+        api_minor >= 1 || has_ext("VK_KHR_descriptor_update_template");
+    let has_inline_uniform_block =
+        f13.inline_uniform_block != 0 || has_ext("VK_EXT_inline_uniform_block");
+    let has_astc_decode_mode = has_ext("VK_EXT_astc_decode_mode");
     crate::gpu::set_capabilities(crate::gpu::GpuCapabilities {
         api_minor,
         queue_count,
@@ -311,7 +344,27 @@ pub unsafe fn run_once(
         has_unified_host_cached_memory: has_unified_host_cached,
         has_ohos_external_memory: has_ext("VK_OHOS_external_memory"),
         has_dual_src_blend: f.dual_src_blend != 0,
+        has_lazily_allocated_memory,
+        has_logic_op,
+        has_imageless_framebuffer,
+        has_descriptor_update_template,
+        has_inline_uniform_block,
+        has_astc_decode_mode,
+        max_compute_work_group_invocations: lim.max_compute_work_group_invocations,
+        max_bound_descriptor_sets: lim.max_bound_descriptor_sets,
+        min_storage_buffer_offset_alignment: lim.min_storage_buffer_offset_alignment,
     });
+    log_tune(&format!(
+        "gpu_caps lazily_alloc={} logic_op={} imageless_fb={} desc_tmpl={} inline_ub={} astc_decode={} max_wg={} max_sets={}",
+        has_lazily_allocated_memory as u8,
+        has_logic_op as u8,
+        has_imageless_framebuffer as u8,
+        has_descriptor_update_template as u8,
+        has_inline_uniform_block as u8,
+        has_astc_decode_mode as u8,
+        lim.max_compute_work_group_invocations,
+        lim.max_bound_descriptor_sets
+    ));
 
     let _ = std::fs::write(out_path, report.as_bytes());
 }

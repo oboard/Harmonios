@@ -99,7 +99,15 @@ struct ParsedInode {
     bool isFlatInline = false;
 };
 
+struct DentryCacheEntry {
+    uint32_t err = 0;
+    uint64_t nid = 0;
+    std::string canonical;
+};
+
 struct MountedErofs {
+    static constexpr size_t kMaxDentryCacheEntries = 4096;
+
     std::string iosRoot;
     int fd = -1;
     uint64_t fileSize = 0;
@@ -113,6 +121,12 @@ struct MountedErofs {
     void *metaMap = nullptr;
     size_t metaMapLen = 0;
     uint64_t metaMapFileOff = 0;
+
+    // Bounded thread-safe dentry/path cache (positive nid + negative misses).
+    mutable std::mutex dentryMutex;
+    mutable std::unordered_map<std::string, DentryCacheEntry> dentryCache;
+    mutable std::vector<std::string> dentryRing;
+    mutable size_t dentryRingIdx = 0;
 
     ~MountedErofs() {
         if (metaMap && metaMap != MAP_FAILED) {
@@ -191,9 +205,19 @@ struct MountedErofs {
         if (done < total && inode.isFlatInline) {
             const uint64_t tailOff = (offset + done) - fullSize;
             const size_t part = total - done;
-            const ssize_t n = pread(fd, dst + done, part, static_cast<off_t>(inode.inlineOff + tailOff));
-            if (n < 0) return done > 0 ? static_cast<ssize_t>(done) : -1;
-            done += static_cast<size_t>(n);
+            const uint64_t inlineFileOff = inode.inlineOff + tailOff;
+            if (metaMap && inlineFileOff >= metaMapFileOff &&
+                inlineFileOff <= metaMapFileOff + metaMapLen &&
+                part <= (metaMapFileOff + metaMapLen) - inlineFileOff) {
+                std::memcpy(dst + done,
+                    static_cast<const uint8_t *>(metaMap) + (inlineFileOff - metaMapFileOff),
+                    part);
+                done += part;
+            } else {
+                const ssize_t n = pread(fd, dst + done, part, static_cast<off_t>(inlineFileOff));
+                if (n < 0) return done > 0 ? static_cast<ssize_t>(done) : -1;
+                done += static_cast<size_t>(n);
+            }
         }
         return static_cast<ssize_t>(done);
     }
@@ -398,18 +422,52 @@ uint32_t ResolveInErofs(
     ParsedInode &outInode,
     std::string &outCanonical)
 {
+    const bool cacheable = guestPath.size() <= 2048;
+    thread_local std::string tlsKey;
+    if (cacheable) {
+        tlsKey.clear();
+        tlsKey.reserve(guestPath.size() + 2);
+        tlsKey.push_back(followFinal ? '1' : '0');
+        tlsKey.push_back(':');
+        tlsKey.append(guestPath.data(), guestPath.size());
+
+        DentryCacheEntry cached {};
+        bool hit = false;
+        {
+            std::lock_guard<std::mutex> lock(fs.dentryMutex);
+            auto it = fs.dentryCache.find(tlsKey);
+            if (it != fs.dentryCache.end()) {
+                cached = it->second;
+                hit = true;
+            }
+        }
+        if (hit) {
+            if (cached.err != 0) return cached.err;
+            if (fs.ReadInode(cached.nid, outInode)) {
+                outCanonical = cached.canonical;
+                return 0;
+            }
+        }
+    }
+
+    uint32_t resultErr = 62; // Darwin ELOOP
     std::string current = NormalizePath(guestPath);
     for (int depth = 0; depth < 16; ++depth) {
         ParsedInode cur {};
-        if (!fs.ReadInode(fs.rootNid, cur)) return 2;
+        if (!fs.ReadInode(fs.rootNid, cur)) {
+            resultErr = 2;
+            break;
+        }
         if (current == "/") {
             outInode = cur;
             outCanonical = "/";
-            return 0;
+            resultErr = 0;
+            break;
         }
         std::string prefix;
         size_t pos = 1;
         bool restarted = false;
+        bool failed = false;
         while (pos <= current.size()) {
             size_t slash = current.find('/', pos);
             const bool isLast = (slash == std::string::npos);
@@ -420,12 +478,18 @@ uint32_t ResolveInErofs(
 
             uint64_t nextNid = 0;
             if (!fs.LookupInDir(cur, seg, nextNid) || !fs.ReadInode(nextNid, cur)) {
-                return 2; // ENOENT
+                resultErr = 2; // ENOENT
+                failed = true;
+                break;
             }
             if (S_ISLNK(cur.mode) && (!isLast || followFinal)) {
                 std::string target(static_cast<size_t>(std::min<uint64_t>(cur.size, 1024)), '\0');
                 const ssize_t n = fs.ReadInodeBytes(cur, 0, reinterpret_cast<uint8_t *>(target.data()), target.size());
-                if (n < 0) return 5;
+                if (n < 0) {
+                    resultErr = 5;
+                    failed = true;
+                    break;
+                }
                 target.resize(static_cast<size_t>(n));
                 std::string nextPath;
                 if (!target.empty() && target[0] == '/') {
@@ -448,13 +512,34 @@ uint32_t ResolveInErofs(
             if (isLast) {
                 outInode = cur;
                 outCanonical = std::move(prefix);
-                return 0;
+                resultErr = 0;
+                break;
             }
             pos = slash + 1;
         }
-        if (!restarted) break;
+        if (failed || !restarted) break;
     }
-    return 62; // Darwin ELOOP
+
+    if (cacheable) {
+        DentryCacheEntry entry {};
+        entry.err = resultErr;
+        if (resultErr == 0) {
+            entry.nid = outInode.nid;
+            entry.canonical = outCanonical;
+        }
+        std::lock_guard<std::mutex> lock(fs.dentryMutex);
+        if (fs.dentryCache.find(tlsKey) == fs.dentryCache.end()) {
+            if (fs.dentryCache.size() >= MountedErofs::kMaxDentryCacheEntries) {
+                fs.dentryCache.erase(fs.dentryRing[fs.dentryRingIdx]);
+                fs.dentryRing[fs.dentryRingIdx] = tlsKey;
+                fs.dentryRingIdx = (fs.dentryRingIdx + 1) % MountedErofs::kMaxDentryCacheEntries;
+            } else {
+                fs.dentryRing.push_back(tlsKey);
+            }
+            fs.dentryCache.emplace(tlsKey, std::move(entry));
+        }
+    }
+    return resultErr;
 }
 
 void FillStatFromInode(const ParsedInode &in, struct stat &st) {

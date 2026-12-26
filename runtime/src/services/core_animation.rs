@@ -261,7 +261,12 @@ impl SystemService for CoreAnimationRenderService {
                 return Some(MachServiceResult::Reply(CAS_REGISTER_CLIENT_REPLY_SIZE));
             }
             KernReturn::Failure.code() as i32
-        } else if id == CAS_GET_DISPLAYS {
+        } else if id == CAS_GET_DISPLAYS
+            || (id == CAS_GET_DISPLAY_INFO
+                && bits & 0x8000_0000 == 0
+                && request.len() == 36
+                && Self::word(request, 32) == Some(0))
+        {
             if bits & 0x8000_0000 == 0 && request.len() == 36 {
                 if Self::word(request, 32)? == 0 {
                     // QuartzCore decodes a CF property list after receiving the
@@ -289,7 +294,7 @@ impl SystemService for CoreAnimationRenderService {
             } else {
                 MigReturn::BadArguments.as_i32()
             }
-        } else if id == CAS_GET_DISPLAY_INFO {
+        } else if id == CAS_GET_DISPLAY_INFO || id == CAS_GET_DISPLAY_INFO + 1 {
             if bits & 0x8000_0000 != 0 || request.len() != 36 {
                 MigReturn::BadArguments.as_i32()
             } else {
@@ -318,9 +323,14 @@ impl SystemService for CoreAnimationRenderService {
                             ),
                         ));
                     }
+                    KernReturn::Failure.code() as i32
+                } else {
+                    KernReturn::Failure.code() as i32
                 }
-                KernReturn::Failure.code() as i32
             }
+        } else if id == CAS_GET_DISPLAY_INFO + 2 {
+            // Standalone iOS 18 QuartzCore probe (id=0x9d2a) expects KERN_SUCCESS.
+            0
         } else {
             MigReturn::BadId.as_i32()
         };

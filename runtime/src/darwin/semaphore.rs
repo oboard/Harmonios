@@ -282,6 +282,42 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
     ) {
         return None;
     }
+    fn parse_timedwait_duration(frame: &TrapFrame, trap: Syscall) -> Result<Option<Duration>, u32> {
+        if !matches!(
+            trap,
+            Syscall::SemaphoreTimedwait | Syscall::SemaphoreTimedwaitSignal
+        ) {
+            return Ok(None);
+        }
+        let sec_idx = if trap == Syscall::SemaphoreTimedwaitSignal {
+            2
+        } else {
+            1
+        };
+        let nsec_idx = sec_idx + 1;
+        let raw = frame.arguments[sec_idx];
+        let sec = raw as u32;
+        let packed_nsec = (raw >> 32) as u32 as i32;
+        let nsec = if (raw >> 32) != 0 {
+            if !(0..1_000_000_000).contains(&packed_nsec) {
+                return Err(KernReturn::InvalidArgument.code());
+            }
+            packed_nsec
+        } else {
+            let arg_nsec = frame.arguments[nsec_idx] as u32 as i32;
+            if !(0..1_000_000_000).contains(&arg_nsec) {
+                if arg_nsec == 1_000_000_000 {
+                    return Err(KernReturn::InvalidArgument.code());
+                }
+                // ARM64 callers pack {tv_sec, tv_nsec} in one register and leave
+                // the next register uninitialized when tv_nsec == 0.
+                0
+            } else {
+                arg_nsec
+            }
+        };
+        Ok(Some(Duration::new(u64::from(sec), nsec as u32)))
+    }
     let name = frame.arguments[0] as u32;
     if frame.arguments[0] != u64::from(name) || !process.ports.has_send(name) {
         return Some(KernReturn::InvalidArgument.code());
@@ -315,24 +351,9 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 return Some(sig_res);
             }
         }
-        let timeout = if matches!(
-            trap,
-            Syscall::SemaphoreTimedwait | Syscall::SemaphoreTimedwaitSignal
-        ) {
-            let sec_idx = if trap == Syscall::SemaphoreTimedwaitSignal {
-                2
-            } else {
-                1
-            };
-            let nsec_idx = sec_idx + 1;
-            let sec = frame.arguments[sec_idx] as u32;
-            let nsec = frame.arguments[nsec_idx] as u32 as i32;
-            if !(0..1_000_000_000).contains(&nsec) {
-                return Some(KernReturn::InvalidArgument.code());
-            }
-            Some(Duration::new(u64::from(sec), nsec as u32))
-        } else {
-            None
+        let timeout = match parse_timedwait_duration(frame, trap) {
+            Ok(t) => t,
+            Err(e) => return Some(e),
         };
         match shared.try_acquire() {
             Ok(true) => return Some(KernReturn::Success.code()),
@@ -382,24 +403,9 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
             return Some(sig_res);
         }
     }
-    let timeout = if matches!(
-        trap,
-        Syscall::SemaphoreTimedwait | Syscall::SemaphoreTimedwaitSignal
-    ) {
-        let sec_idx = if trap == Syscall::SemaphoreTimedwaitSignal {
-            2
-        } else {
-            1
-        };
-        let nsec_idx = sec_idx + 1;
-        let sec = frame.arguments[sec_idx] as u32;
-        let nsec = frame.arguments[nsec_idx] as u32 as i32;
-        if !(0..1_000_000_000).contains(&nsec) {
-            return Some(KernReturn::InvalidArgument.code());
-        }
-        Some(Duration::new(u64::from(sec), nsec as u32))
-    } else {
-        None
+    let timeout = match parse_timedwait_duration(frame, trap) {
+        Ok(t) => t,
+        Err(e) => return Some(e),
     };
     let id = match process.semaphores.begin(name) {
         Ok(id) => id,

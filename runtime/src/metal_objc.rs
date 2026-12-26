@@ -3255,6 +3255,21 @@ pub unsafe extern "C" fn hm_metal_objc_probe_function_with_air(
     })
 }
 
+struct MtlFunctionCache {
+    by_key: HashMap<(u64, String), u64>,
+    handles: std::collections::HashSet<u64>,
+}
+
+fn mtl_function_cache() -> &'static Mutex<MtlFunctionCache> {
+    static CACHE: OnceLock<Mutex<MtlFunctionCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(MtlFunctionCache {
+            by_key: HashMap::new(),
+            handles: std::collections::HashSet::new(),
+        })
+    })
+}
+
 /// Create a function from a real Metal library entry point.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_library_new_function(
@@ -3268,10 +3283,40 @@ pub unsafe extern "C" fn hm_metal_objc_library_new_function(
         let name = unsafe { std::ffi::CStr::from_ptr(name) }
             .to_str()
             .map_err(|e| e.to_string())?;
+        let key = (library, name.to_string());
+        if let Ok(cache) = mtl_function_cache().lock() {
+            if let Some(&handle) = cache.by_key.get(&key) {
+                static LOGGED_FUNC_CACHE: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED_FUNC_CACHE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    #[cfg(all(target_os = "linux", not(test)))]
+                    {
+                        extern "C" {
+                            fn hm_hw_log_str(msg: *const std::ffi::c_char);
+                        }
+                        let msg = c"mtl_func_cache_active";
+                        unsafe {
+                            hm_hw_log_str(msg.as_ptr());
+                        }
+                    }
+                    #[cfg(not(all(target_os = "linux", not(test))))]
+                    eprintln!("mtl_func_cache_active");
+                }
+                return Ok(handle);
+            }
+        }
         let function = unsafe { handle_ref::<Library>(library, "library")? }
             .new_function_with_name(name)
             .map_err(|e| e.to_string())?;
-        Ok(owned_handle(function))
+        let handle = owned_handle(function);
+        if let Ok(mut cache) = mtl_function_cache().lock() {
+            if cache.by_key.len() > 4096 {
+                cache.by_key.clear();
+            }
+            cache.by_key.insert(key, handle);
+            cache.handles.insert(handle);
+        }
+        Ok(handle)
     })
 }
 
@@ -3548,8 +3593,14 @@ fn new_or_cached_render_pipeline(
         .new_render_pipeline_state(descriptor, &PipelineOptions::default())
         .map_err(|e| e.to_string())?;
     if let Ok(mut cache) = render_pipeline_cache().lock() {
-        if cache.len() > 2048 {
-            cache.clear();
+        if cache.len() > 8192 {
+            let mut to_remove = Vec::with_capacity(2048);
+            for k in cache.keys().take(2048) {
+                to_remove.push(*k);
+            }
+            for k in to_remove {
+                cache.remove(&k);
+            }
         }
         cache
             .entry(bucket_key)
@@ -3742,6 +3793,9 @@ pub unsafe extern "C" fn hm_metal_objc_library_clone(library: u64) -> u64 {
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_library_release(library: u64) {
     protect((), || {
+        if let Ok(mut cache) = mtl_function_cache().lock() {
+            cache.by_key.retain(|(lib, _), _| *lib != library);
+        }
         unsafe { release_handle::<Library>(library) };
         Ok(())
     });
@@ -3759,6 +3813,14 @@ pub unsafe extern "C" fn hm_metal_objc_function_clone(function: u64) -> u64 {
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_function_release(function: u64) {
     protect((), || {
+        if let Ok(cache) = mtl_function_cache().lock() {
+            if cache.handles.contains(&function) {
+                return Ok(());
+            }
+        }
+        if let Ok(mut ccache) = compute_pipeline_cache().lock() {
+            ccache.retain(|&(_, fn_h), _| fn_h != function);
+        }
         unsafe { release_handle::<Function>(function) };
         Ok(())
     });
@@ -3781,6 +3843,11 @@ pub unsafe extern "C" fn hm_metal_objc_pipeline_release(pipeline: u64) {
     });
 }
 
+fn compute_pipeline_cache() -> &'static Mutex<HashMap<(u64, u64), ComputePipelineState>> {
+    static CACHE: OnceLock<Mutex<HashMap<(u64, u64), ComputePipelineState>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Create a compute pipeline from a real compute `MTLFunction`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_device_new_compute_pipeline(
@@ -3788,11 +3855,42 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_compute_pipeline(
     compute_function: u64,
 ) -> u64 {
     protect(0, || {
-        let device = unsafe { handle_ref::<Device>(device, "device")? };
+        if let Ok(cache) = compute_pipeline_cache().lock() {
+            if let Some(cached) = cache.get(&(device, compute_function)) {
+                return Ok(owned_handle(cached.clone()));
+            }
+        }
+        let dev_ref = unsafe { handle_ref::<Device>(device, "device")? };
         let function = unsafe { handle_ref::<Function>(compute_function, "compute function")? };
-        let pipeline = device
+        let pipeline = dev_ref
             .new_compute_pipeline_state_with_function(function, &PipelineOptions::default())
             .map_err(|e| e.to_string())?;
+        if let Ok(mut cache) = compute_pipeline_cache().lock() {
+            if cache.len() > 2048 {
+                let mut to_remove = Vec::with_capacity(512);
+                for k in cache.keys().take(512) {
+                    to_remove.push(*k);
+                }
+                for k in to_remove {
+                    cache.remove(&k);
+                }
+            }
+            cache.insert((device, compute_function), pipeline.clone());
+            static LOGGED_CP_CACHE: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED_CP_CACHE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                #[cfg(all(target_os = "linux", not(test)))]
+                {
+                    extern "C" {
+                        fn hm_hw_log_str(msg: *const std::ffi::c_char);
+                    }
+                    let msg = c"compute_pipeline_cache=1";
+                    unsafe {
+                        hm_hw_log_str(msg.as_ptr());
+                    }
+                }
+            }
+        }
         Ok(owned_handle(pipeline))
     })
 }
@@ -4299,7 +4397,8 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_texture_ex2(
         }
         let raw_fmt = u32::try_from(pixel_format).map_err(|e| e.to_string())?;
         let pixel_format = PixelFormat::try_from(raw_fmt).map_err(|e| e.to_string())?;
-        let usage = TextureUsage::try_from(usage).map_err(|e| e.to_string())?;
+        let raw_usage = usage;
+        let usage = TextureUsage::try_from(raw_usage).map_err(|e| e.to_string())?;
         let tex_type = TextureType::try_from(u32::try_from(texture_type).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
         let mut descriptor = TextureDescriptor::texture_2d(
@@ -4315,7 +4414,33 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_texture_ex2(
         descriptor.sample_count = sample_count.max(1);
         descriptor.usage = usage;
         descriptor.swizzle = decode_swizzle(swizzle)?;
-        let sm = if is_depth_or_stencil_format(raw_fmt)
+        let is_transient_rt = (usage.contains(TextureUsage::RENDER_TARGET)
+            || is_depth_or_stencil_format(raw_fmt)
+            || sample_count > 1)
+            && !usage.contains(TextureUsage::SHADER_READ)
+            && (raw_usage & 0x02) == 0; // not MTLTextureUsageShaderWrite
+        let sm = if storage_mode == 3
+            && crate::gpu::capabilities().has_lazily_allocated_memory
+            && is_transient_rt
+        {
+            static LOGGED_MEMORYLESS: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED_MEMORYLESS.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                #[cfg(all(target_os = "linux", not(test)))]
+                {
+                    extern "C" {
+                        fn hm_hw_log_str(msg: *const std::ffi::c_char);
+                    }
+                    let msg = c"metal_memoryless_enabled";
+                    unsafe {
+                        hm_hw_log_str(msg.as_ptr());
+                    }
+                }
+                #[cfg(not(all(target_os = "linux", not(test))))]
+                eprintln!("metal_memoryless_enabled");
+            }
+            StorageMode::Memoryless
+        } else if is_depth_or_stencil_format(raw_fmt)
             || sample_count > 1
             || texture_type == 4
             || storage_mode == 2
@@ -5585,6 +5710,48 @@ pub unsafe extern "C" fn hm_metal_objc_compute_dispatch_threads(
     tz: u64,
 ) -> i32 {
     protect(1, || {
+        let mut tx = tx.max(1);
+        let mut ty = ty.max(1);
+        let mut tz = tz.max(1);
+        let orig_tx = tx;
+        let orig_ty = ty;
+        let orig_tz = tz;
+        let max_inv = crate::gpu::capabilities().max_compute_work_group_invocations as u64;
+        if max_inv > 0 {
+            if tz > max_inv {
+                tz = max_inv;
+            }
+            let max_xy = (max_inv / tz).max(1);
+            if ty > max_xy {
+                ty = max_xy;
+            }
+            let max_x = (max_inv / (ty.saturating_mul(tz)).max(1)).max(1);
+            if tx > max_x {
+                tx = max_x;
+            }
+            if (tx, ty, tz) != (orig_tx, orig_ty, orig_tz) {
+                static CLAMP_LOGS: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                if CLAMP_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+                    let msg = format!(
+                        "compute_wg_clamped orig=({orig_tx},{orig_ty},{orig_tz}) clamped=({tx},{ty},{tz}) max_inv={max_inv}"
+                    );
+                    #[cfg(all(target_os = "linux", not(test)))]
+                    {
+                        extern "C" {
+                            fn hm_hw_log_str(msg: *const std::ffi::c_char);
+                        }
+                        if let Ok(cs) = std::ffi::CString::new(msg) {
+                            unsafe {
+                                hm_hw_log_str(cs.as_ptr());
+                            }
+                        }
+                    }
+                    #[cfg(not(all(target_os = "linux", not(test))))]
+                    eprintln!("{msg}");
+                }
+            }
+        }
         unsafe { handle_mut::<ComputeCommandEncoder>(encoder, "compute encoder")? }
             .dispatch_threads(Size::new(wx, wy, wz), Size::new(tx, ty, tz))
             .map_err(|e| e.to_string())?;

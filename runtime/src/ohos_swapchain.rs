@@ -244,6 +244,35 @@ fn boost_present_thread_qos() {
     if let Some(set_qos) = sym {
         let _ = set_qos(5); // QOS_USER_INTERACTIVE
     }
+    #[cfg(not(test))]
+    {
+        extern "C" {
+            fn hm_vpm_pin_perf_cores(tid: i32);
+        }
+        unsafe {
+            hm_vpm_pin_perf_cores(0);
+        }
+    }
+    static LOGGED_QOS_AFFINITY: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED_QOS_AFFINITY.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let msg = "compositor_qos_affinity=1";
+        #[cfg(not(test))]
+        {
+            extern "C" {
+                fn hm_hw_log_str(msg: *const std::ffi::c_char);
+            }
+            if let Ok(cs) = std::ffi::CString::new(msg) {
+                unsafe {
+                    hm_hw_log_str(cs.as_ptr());
+                }
+            }
+        }
+        #[cfg(test)]
+        {
+            eprintln!("{msg}");
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1534,6 +1563,27 @@ impl PresentCore {
         sync_cmd.wait_until_scheduled().map_err(|e| e.to_string())?;
         let sched_us = t_sched.elapsed().as_micros() as u64;
 
+        static LOGGED_ACQUIRE_TUNE: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED_ACQUIRE_TUNE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let msg = "swapchain_acquire_1ms";
+            #[cfg(all(target_os = "linux", not(test)))]
+            {
+                extern "C" {
+                    fn hm_hw_log_str(msg: *const std::ffi::c_char);
+                }
+                if let Ok(cs) = std::ffi::CString::new(msg) {
+                    unsafe {
+                        hm_hw_log_str(cs.as_ptr());
+                    }
+                }
+            }
+            #[cfg(not(all(target_os = "linux", not(test))))]
+            {
+                eprintln!("{msg}");
+            }
+        }
+
         let t_acq = std::time::Instant::now();
         let acquire_sem = self.acquire_semaphores[slot];
         let mut acquire_result = Err(vk::Result::TIMEOUT);
@@ -1551,7 +1601,7 @@ impl PresentCore {
                 Err(vk::Result::TIMEOUT | vk::Result::NOT_READY | vk::Result::ERROR_SURFACE_LOST_KHR)
                     if attempt < 7 =>
                 {
-                    std::thread::sleep(std::time::Duration::from_millis(8));
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 Err(_) => break,
             }
