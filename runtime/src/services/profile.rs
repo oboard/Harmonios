@@ -146,7 +146,7 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         id: "usermanagerd",
         tier: 2,
         env_var: "HM_NATIVE_USERMANAGERD",
-        default_enabled: true,
+        default_enabled: false,
         route: NativeServiceRoute::Parked,
         canonical_service: "com.apple.mobile.usermanagerd.xpc",
         mach_services: &["com.apple.mobile.usermanagerd.xpc"],
