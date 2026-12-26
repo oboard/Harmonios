@@ -486,7 +486,7 @@ pub fn compute_scaled_framebuffer_dims(
         let raw = (v.round() as u32).clamp(320.min(max_v), max_v);
         (raw & !1).max(320.min(max_v))
     };
-    let (rw, rh) = if clamped >= 0.995 {
+    let (rw, rh) = if clamped >= 0.995 || (nw <= 512 && nh <= 512) {
         (nw, nh)
     } else {
         (round_even(nw as f32 * clamped, nw), round_even(nh as f32 * clamped, nh))
@@ -509,24 +509,24 @@ pub fn compute_scaled_framebuffer_dims(
     }
 }
 
-/// Default scale factor for the host panel: render at native 1.0x resolution
-/// (`@3x` on 3K panels) so `MobileGestalt` (`ArtworkDeviceSubType`),
-/// `SpringBoardHome`, and `UIKit` layout metrics match the physical screen 1:1
-/// without `@2x`/`@3x` artwork mismatch or oversized UI scaling.
-/// Callers can still opt into downscaled rendering via `HM_SIM_RENDER_SCALE`
-/// (`"balanced"`, `"2x"`, `"performance"`, or a float) or `set_display_render_scale`.
+/// Default scale factor for the host panel: render at 0.5x per axis (1/4 pixel count)
+/// so simulator performance stays smooth on mobile GPUs.
+/// Callers can override via `features.json` (`renderScale`), `HM_SIM_RENDER_SCALE`
+/// (`"quarter"`, `"1/4"`, `"balanced"`, `"2x"`, `"performance"`, `"native"`, or a float),
+/// or `set_display_render_scale`.
 pub fn default_render_scale_for_panel(_native_w: u32, _native_h: u32) -> f32 {
-    1.0
+    0.5
 }
 
-/// Parse `HM_SIM_RENDER_SCALE` env string (`"native"`, `"balanced"`, `"1080p"`, `"2x"`,
-/// `"performance"`, or a numeric float in `0.40..=1.00`).
+/// Parse `HM_SIM_RENDER_SCALE` env string (`"quarter"`, `"1/4"`, `"native"`, `"balanced"`,
+/// `"1080p"`, `"2x"`, `"performance"`, or a numeric float in `0.40..=1.00`).
 pub fn parse_render_scale_spec(spec: &str, native_w: u32, native_h: u32) -> Option<f32> {
     let s = spec.trim().to_ascii_lowercase();
     if s.is_empty() || s == "auto" {
         return Some(default_render_scale_for_panel(native_w, native_h));
     }
     match s.as_str() {
+        "quarter" | "1/4" | "0.5x" => Some(0.5),
         "native" | "full" | "1x" => Some(1.0),
         "balanced" | "1080p" => {
             let short_side = native_w.min(native_h).max(1);
@@ -8265,10 +8265,14 @@ mod tests {
 
     #[test]
     fn render_scale_computes_balanced_1080p_and_performance_tiers_and_updates_iomfb() {
-        // Default panel scale is native 1.0x (@3x on 3K panels) so UI scaling matches 1:1
+        // Default panel scale is 0.5x per axis (1/4 pixel area) for simulator performance
         let default_scale = default_render_scale_for_panel(1260, 2800);
-        assert_eq!(default_scale, 1.0);
-        let native = compute_scaled_framebuffer_dims(1260, 2800, 460, default_scale);
+        assert_eq!(default_scale, 0.5);
+        let quarter = compute_scaled_framebuffer_dims(1260, 2800, 460, default_scale);
+        assert_eq!(quarter.render_width, 630);
+        assert_eq!(quarter.render_height, 1400);
+        assert_eq!(quarter.display_scale, 2);
+        let native = compute_scaled_framebuffer_dims(1260, 2800, 460, 1.0);
         assert_eq!(native.render_width, 1260);
         assert_eq!(native.render_height, 2800);
         assert_eq!(native.display_scale, 3);
@@ -8291,6 +8295,8 @@ mod tests {
         );
 
         // Spec parser handles named tiers and floats
+        assert_eq!(parse_render_scale_spec("quarter", 1260, 2800), Some(0.5));
+        assert_eq!(parse_render_scale_spec("1/4", 1260, 2800), Some(0.5));
         assert_eq!(parse_render_scale_spec("native", 1260, 2800), Some(1.0));
         assert_eq!(parse_render_scale_spec("performance", 1260, 2800), Some(0.65));
         assert_eq!(parse_render_scale_spec("0.75", 1260, 2800), Some(0.75));

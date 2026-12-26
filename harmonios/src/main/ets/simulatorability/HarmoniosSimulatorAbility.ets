@@ -13,6 +13,11 @@ export default class HarmoniosSimulatorAbility extends UIAbility {
   private mainWindow: window.Window | undefined = undefined;
   private incomingWantSeq: number = 0;
   private readonly avoidAreaListener = (): void => { this.updateSafeArea(); };
+  private readonly windowEventListener = (event: window.WindowEventType): void => {
+    if (event === window.WindowEventType.WINDOW_ACTIVE) {
+      this.applyEdgeAntiMistouch();
+    }
+  };
 
   private pxToVp(px: number): number {
     try {
@@ -168,13 +173,21 @@ export default class HarmoniosSimulatorAbility extends UIAbility {
   private applyEdgeAntiMistouch(): void {
     const mainWindow = this.mainWindow;
     if (!mainWindow) return;
-    // Prevent accidental edge back gestures and require double-swipe to reveal
-    // HarmonyOS status bar / bottom navigation pill (game-grade edge guard).
+    // Game-grade immersive anti-mistouch configuration:
+    // 1. Explicitly mark the main window as immersive (API 12+).
+    try {
+      mainWindow.setImmersiveModeEnabledState(true);
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'setImmersiveModeEnabledState(true) unsupported/failed: %{public}s', String(err));
+    }
+    // 2. Disable side-swipe back gesture hot zone (API 13+).
     try {
       mainWindow.setGestureBackEnabled(false).catch((err: Error) => {
         hilog.warn(DOMAIN, TAG, 'setGestureBackEnabled(false) unsupported/failed: %{public}s', String(err));
       });
     } catch (_) {}
+    // 3. Hide status bar, 3-button nav bar, and bottom navigation indicator
+    //    so HarmonyOS activates fullscreen auto-hide / double-swipe protection.
     try {
       mainWindow.setSpecificSystemBarEnabled('status', false, true).catch(() => {});
       mainWindow.setSpecificSystemBarEnabled('navigationIndicator', false, true).catch(() => {});
@@ -189,6 +202,7 @@ export default class HarmoniosSimulatorAbility extends UIAbility {
       this.mainWindow = mainWindow;
       simulatorHardwareBridge.attachWindow(mainWindow);
       mainWindow.on('avoidAreaChange', this.avoidAreaListener);
+      mainWindow.on('windowEvent', this.windowEventListener);
       mainWindow.setWindowKeepScreenOn(true).catch(() => {});
       mainWindow.setWindowSystemBarEnable([]).catch(() => {});
       mainWindow.setPreferredOrientation(window.Orientation.PORTRAIT).catch((err: Error) => {
@@ -220,6 +234,7 @@ export default class HarmoniosSimulatorAbility extends UIAbility {
       simulatorHardwareBridge.detachWindow(this.mainWindow);
     }
     this.mainWindow?.off('avoidAreaChange', this.avoidAreaListener);
+    this.mainWindow?.off('windowEvent', this.windowEventListener);
     this.mainWindow = undefined;
   }
 
