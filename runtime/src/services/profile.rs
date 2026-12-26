@@ -130,7 +130,7 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         id: "distnoted",
         tier: 2,
         env_var: "HM_NATIVE_DISTNOTED",
-        default_enabled: false,
+        default_enabled: true,
         route: NativeServiceRoute::Parked,
         canonical_service: "com.apple.distributed_notifications@1v3",
         mach_services: &[
@@ -156,7 +156,7 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         id: "fseventsd",
         tier: 2,
         env_var: "HM_NATIVE_FSEVENTSD",
-        default_enabled: false,
+        default_enabled: true,
         route: NativeServiceRoute::Parked,
         canonical_service: "com.apple.FSEvents",
         mach_services: &["com.apple.FSEvents"],
@@ -190,7 +190,7 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         id: "dasd",
         tier: 2,
         env_var: "HM_NATIVE_DASD",
-        default_enabled: false,
+        default_enabled: true,
         route: NativeServiceRoute::Parked,
         canonical_service: "com.apple.duetactivityscheduler",
         mach_services: &[
@@ -204,7 +204,7 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         id: "nanoregistry",
         tier: 2,
         env_var: "HM_NATIVE_NANOREGISTRY",
-        default_enabled: false,
+        default_enabled: true,
         route: NativeServiceRoute::Parked,
         canonical_service: "com.apple.nano.nanoregistry.paireddeviceregistry",
         mach_services: &[
