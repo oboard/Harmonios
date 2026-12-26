@@ -2082,7 +2082,7 @@ pub unsafe extern "C" fn hm_metal_objc_swapchain_present_iosurface(
     protect(-1, || {
         let swapchain = unsafe { handle_mut::<OhosSwapchain>(swapchain, "swapchain")? };
         let queue = unsafe { handle_ref::<CommandQueue>(queue, "queue")? };
-        let Some(base_tex) = lookup_iosurface_texture(base_surface_id) else {
+        let Some(base_tex) = crate::metal_objc::scanout_texture(base_surface_id) else {
             return Err(format!(
                 "IOSurface {base_surface_id} has no shared GPU Texture backing"
             ));
