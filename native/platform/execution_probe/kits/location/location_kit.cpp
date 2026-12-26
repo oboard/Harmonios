@@ -305,6 +305,7 @@ struct DeferredLocCtx {
     void *manager;
     void *delegate;
     bool deliverLoc;
+    bool notifyAuth;
 };
 
 void DeferredDeliverCallback(void *rawCtx)
@@ -315,17 +316,21 @@ void DeferredDeliverCallback(void *rawCtx)
     void *manager = ctx->manager;
     void *delegate = ctx->delegate;
     bool deliverLoc = ctx->deliverLoc;
+    const bool notifyAuth = ctx->notifyAuth;
     delete ctx;
 
     auto &st = gLocState.current();
-    NotifyDelegateAuth(st, manager, delegate);
+    // Starting updates can be a direct consequence of the authorization
+    // callback. Replaying authorization for each location request sends
+    // clients such as Compass into a dispatch_after feedback loop.
+    if (notifyAuth) NotifyDelegateAuth(st, manager, delegate);
     if (deliverLoc) {
         DeliverLocationUpdate(st, manager, delegate);
     }
     if (manager) st.calls.callObject(manager, "release");
 }
 
-void ScheduleDelivery(LocationState &st, void *manager, void *delegate, void *queue, bool deliverLoc, int64_t delayNs)
+void ScheduleDelivery(LocationState &st, void *manager, void *delegate, void *queue, bool deliverLoc, int64_t delayNs, bool notifyAuth = true)
 {
     if (!manager) return;
     EnsureDispatchSyms(st);
@@ -338,7 +343,7 @@ void ScheduleDelivery(LocationState &st, void *manager, void *delegate, void *qu
     if (!targetQ) targetQ = st.mainQueue;
     if (!st.dispatchAfterF || !st.dispatchTime || !targetQ) return;
     st.calls.callObject(manager, "retain");
-    auto *ctx = new DeferredLocCtx {manager, delegate, deliverLoc};
+    auto *ctx = new DeferredLocCtx {manager, delegate, deliverLoc, notifyAuth};
     SyncCurrentGuestX18();
     const uint64_t when = st.dispatchTime(0ULL, delayNs);
     st.dispatchAfterF(when, targetQ, ctx, DeferredDeliverCallback);
@@ -458,7 +463,7 @@ void HookStartUpdatingLocation(void *self, void *)
 {
     GuestX18Guard guard;
     auto &st = gLocState.current();
-    ScheduleDelivery(st, self, nullptr, nullptr, true, 30LL * 1000LL * 1000LL);
+    ScheduleDelivery(st, self, nullptr, nullptr, true, 30LL * 1000LL * 1000LL, false);
 }
 
 void HookReverseGeocode(void *self, void *, void *location, void *completion)
@@ -563,6 +568,10 @@ void *EnsureHMGeoTicketClass(LocationState &st)
     addMethod(cls, st.calls.selector("submitWithHandler:timeout:networkActivity:"),
               reinterpret_cast<void *>(TicketSubmit3), "v@:@q@");
     addMethod(cls, st.calls.selector("submitWithHandler:queue:networkActivity:"),
+              reinterpret_cast<void *>(TicketSubmitQueue3), "v@:@@@");
+    // Compass on iOS 27 also sends the reversed option order. Both variants
+    // pass the handler first and share the existing synchronous delivery.
+    addMethod(cls, st.calls.selector("submitWithHandler:networkActivity:queue:"),
               reinterpret_cast<void *>(TicketSubmitQueue3), "v@:@@@");
     addMethod(cls, st.calls.selector("cancel"),
               reinterpret_cast<void *>(HookNoopVoid), "v@:");
