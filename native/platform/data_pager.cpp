@@ -330,6 +330,13 @@ struct CachedIndex {
     std::string path;
     uint64_t device = 0, inode = 0, bytes = 0, modifiedNs = 0;
     std::shared_ptr<const HmDataIndex> index;
+    uint64_t span = 0;
+    std::array<uint8_t, 16> uuid {};
+
+    bool MatchesGuest(uint64_t requestedSpan, const uint8_t *requestedUuid, uint64_t preferred) const {
+        return span == requestedSpan && (!preferred || index->preferred == preferred) &&
+            std::memcmp(uuid.data(), requestedUuid, uuid.size()) == 0;
+    }
 };
 std::vector<CachedIndex> indexCache;
 
@@ -1392,7 +1399,12 @@ std::shared_ptr<const HmDataIndex> HmDataPager::OpenIndex(const char *path, uint
         for (auto &entry : indexCache) {
             if (entry.path == path && entry.device == device && entry.inode == info.st_ino &&
                     entry.bytes == uint64_t(info.st_size) && entry.modifiedNs == modifiedNs) {
-                close(fd); return entry.index;
+                close(fd);
+                if (!entry.MatchesGuest(span, uuid, expectedPreferred)) {
+                    error = "cache-data-header-invalid";
+                    return nullptr;
+                }
+                return entry.index;
             }
         }
     }
@@ -1455,13 +1467,16 @@ std::shared_ptr<const HmDataIndex> HmDataPager::OpenIndex(const char *path, uint
     std::lock_guard<std::mutex> lock(indexMutex);
     for (auto &entry : indexCache) {
         if (entry.path == path && entry.device == device && entry.inode == info.st_ino &&
-                entry.bytes == index->fileBytes && entry.modifiedNs == modifiedNs) {
+                entry.bytes == index->fileBytes && entry.modifiedNs == modifiedNs &&
+                entry.MatchesGuest(span, uuid, expectedPreferred)) {
             return entry.index;
         }
     }
     indexCache.erase(std::remove_if(indexCache.begin(), indexCache.end(),
         [path](const CachedIndex &entry) { return entry.path == path; }), indexCache.end());
-    indexCache.push_back({path, device, index->inode, index->fileBytes, modifiedNs, index});
+    CachedIndex entry {path, device, index->inode, index->fileBytes, modifiedNs, index, span};
+    std::memcpy(entry.uuid.data(), header.data() + 8, entry.uuid.size());
+    indexCache.push_back(std::move(entry));
     return index;
 }
 
