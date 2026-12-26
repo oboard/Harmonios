@@ -4,7 +4,7 @@
 use super::{cache, cache_pack, elf_builder, hap_repack, ipsw_fs, macho, pacstrip, write_json, Result};
 use harmonios_format::iokit_registry::{
     build_registry, identity_for_device_tree, parse_device_tree, parse_im4p_payload,
-    serialize_os_binary,
+    serialize_os_binary, TvGuest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -2017,8 +2017,14 @@ pub fn prune_launchd_cache_and_collect_programs(ios_root: &Path) -> Result<Vec<S
         fs::copy(&cache_path, &orig_path).map_err(|e| format!("backup launchd.plist: {e}"))?;
     }
 
+    let tv = fs::read_to_string(ios_root.join("System/Library/Caches/harmonios/identity"))
+        .ok()
+        .and_then(|text| text.lines().find_map(|line| {
+            TvGuest::from_model(line.strip_prefix("machine=")?)
+        }));
+    let stamp = tv.map(TvGuest::launcher).unwrap_or(LAUNCHD_PRUNE_VERSION);
     let already_stamped = fs::read_to_string(&stamp_path)
-        .map(|s| s == LAUNCHD_PRUNE_VERSION)
+        .map(|s| s == stamp)
         .unwrap_or(false);
 
     let src_to_read = if already_stamped {
@@ -2035,6 +2041,9 @@ pub fn prune_launchd_cache_and_collect_programs(ios_root: &Path) -> Result<Vec<S
     let mut keep_set: BTreeSet<&str> = LAUNCHD_CORE_KEEP_LABELS.iter().copied().collect();
     if is_watch {
         keep_set.extend(WATCH_KEEP_LABELS.iter().copied());
+    }
+    if let Some(guest) = tv {
+        keep_set.insert(guest.launcher());
     }
     let eager_set: BTreeSet<&str> = LAUNCHD_EAGER_LABELS.iter().copied().collect();
     let mut disabled_set: BTreeSet<&str> = LAUNCHD_DISABLED_LABELS
@@ -2098,7 +2107,7 @@ pub fn prune_launchd_cache_and_collect_programs(ios_root: &Path) -> Result<Vec<S
         plist::Value::Dictionary(doc)
             .to_file_binary(&cache_path)
             .map_err(|e| format!("write pruned launchd.plist: {e}"))?;
-        fs::write(&stamp_path, LAUNCHD_PRUNE_VERSION).map_err(|e| e.to_string())?;
+        fs::write(&stamp_path, stamp).map_err(|e| e.to_string())?;
     }
 
     Ok(core_programs.into_iter().collect())
@@ -2212,13 +2221,17 @@ fn extract_tree_from_readers(
 fn find_device_tree_member_in_ipsw(ipsw_path: &Path) -> Result<(String, Vec<u8>)> {
     let f = File::open(ipsw_path).map_err(|e| e.to_string())?;
     let mut z = ZipArchive::new(f).map_err(|e| e.to_string())?;
-    let mut candidate: Option<String> = None;
+    let mut candidate = None;
     for i in 0..z.len() {
         let entry = z.by_index(i).map_err(|e| e.to_string())?;
         let name = entry.name();
         if name.starts_with("Firmware/all_flash/DeviceTree.") && name.ends_with(".im4p") {
-            candidate = Some(name.to_string());
-            break;
+            // J490AP is the tabletop model in a combined HomeView restore.
+            if name.eq_ignore_ascii_case("Firmware/all_flash/DeviceTree.j490ap.im4p") {
+                candidate = Some(name.to_string());
+                break;
+            }
+            candidate.get_or_insert_with(|| name.to_string());
         }
     }
     let member = candidate.ok_or("no Firmware/all_flash/DeviceTree.*.im4p found in IPSW")?;
@@ -2226,6 +2239,25 @@ fn find_device_tree_member_in_ipsw(ipsw_path: &Path) -> Result<(String, Vec<u8>)
     let mut bytes = Vec::with_capacity(entry.size() as usize);
     entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     Ok((member, bytes))
+}
+
+/// Reject a mismatched guest before replacing any VM files. Use the
+/// DeviceTree, since both products identify themselves as Apple TVOS.
+pub fn validate_tv_firmware(path: &Path, target: &str) -> Result<()> {
+    let expected = match target {
+        "tvOS" => Some(TvGuest::AppleTv),
+        "HomeView" => Some(TvGuest::HomeView),
+        _ => None,
+    };
+    let (_, bytes) = find_device_tree_member_in_ipsw(path)?;
+    let dt = parse_device_tree(&decode_device_tree_bytes(&bytes)?)?;
+    let model = dt.prop("model").map(harmonios_format::iokit_registry::cstr_bytes).unwrap_or_default();
+    let actual = TvGuest::from_model(model);
+    if expected != actual || (actual.is_none() &&
+        (model.starts_with("AppleTV") || model.starts_with("HomeAccessory"))) {
+        return Err(format!("固件机型 {model} 与目标实例 {target} 不匹配或暂不支持").into());
+    }
+    Ok(())
 }
 
 pub struct PrepareIosSystemOptions<'a> {
@@ -5760,6 +5792,91 @@ mod tests {
         assert_eq!(b, 0x140d_be09);
         // Backward -4
         assert_eq!(arm64_unconditional_branch(0x1004, 0x1000).unwrap(), 0x17ff_ffff);
+    }
+
+    #[test]
+    fn tv_launchd_preserves_only_the_matching_launcher() {
+        let root = std::env::temp_dir().join(format!("hm-tv-launch-{}", std::process::id()));
+        let xpc = root.join("System/Library/xpc");
+        let cache = root.join("System/Library/Caches/harmonios");
+        fs::create_dir_all(&xpc).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        let mut jobs = plist::Dictionary::new();
+        for board in ["PineBoard", "BreadBoard"] {
+            let mut job = plist::Dictionary::new();
+            job.insert("Label".into(), format!("com.apple.{board}").into());
+            job.insert("Program".into(), format!("/bin/{board}").into());
+            job.insert("RunAtLoad".into(), true.into());
+            job.insert("KeepAlive".into(), true.into());
+            jobs.insert(board.into(), job.into());
+        }
+        let mut doc = plist::Dictionary::new();
+        doc.insert("LaunchDaemons".into(), jobs.into());
+        write_xml_plist(&xpc.join("launchd.plist"), doc).unwrap();
+        for (model, eager) in [("AppleTV14,1", "PineBoard"), ("HomeAccessory17,1", "BreadBoard"), ("iPhone14,8", "")] {
+            fs::write(cache.join("identity"), format!("machine={model}\n")).unwrap();
+            let programs = prune_launchd_cache_and_collect_programs(&root).unwrap();
+            let doc = plist::Value::from_file(xpc.join("launchd.plist")).unwrap();
+            let jobs = doc.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap();
+            for board in ["PineBoard", "BreadBoard"] {
+                assert!(programs.contains(&format!("/bin/{board}")));
+                let job = jobs[board].as_dictionary().unwrap();
+                for key in ["RunAtLoad", "KeepAlive"] {
+                    assert_eq!(job.get(key).and_then(plist::Value::as_boolean) == Some(true), board == eager);
+                }
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tv_firmware_rejects_mismatched_or_unsupported_models() {
+        let path = std::env::temp_dir().join(format!("hm-tv-model-{}.ipsw", std::process::id()));
+        for (model, target) in [
+            ("AppleTV14,1", "tvOS"), ("HomeAccessory17,1", "HomeView"),
+            ("HomeAccessory17,2", ""), ("iPhone14,8", "iOS"),
+        ] {
+            let mut tree = vec![1, 0, 0, 0, 0, 0, 0, 0];
+            tree.extend_from_slice(b"model");
+            tree.resize(40, 0);
+            tree.extend_from_slice(&(model.len() as u32 + 1).to_le_bytes());
+            tree.extend_from_slice(model.as_bytes());
+            tree.push(0);
+            tree.resize(tree.len().next_multiple_of(4), 0);
+            let mut zip = ZipWriter::new(File::create(&path).unwrap());
+            zip.start_file("Firmware/all_flash/DeviceTree.board.im4p", FileOptions::default()).unwrap();
+            zip.write_all(&tree).unwrap();
+            zip.finish().unwrap();
+            for label in ["tvOS", "HomeView", "iOS"] {
+                assert_eq!(validate_tv_firmware(&path, label).is_ok(), label == target, "{model} {label}");
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn combined_homeview_restore_selects_tabletop_image_and_tree() {
+        let path = std::env::temp_dir().join(format!("hm-homeview-{}.ipsw", std::process::id()));
+        let mut zip = ZipWriter::new(File::create(&path).unwrap());
+        let opts = FileOptions::default();
+        let mut identities = Vec::new();
+        for board in ["wall", "j490ap"] {
+            zip.start_file(format!("Firmware/all_flash/DeviceTree.{board}.im4p"), opts).unwrap();
+            zip.write_all(board.as_bytes()).unwrap();
+            zip.start_file(format!("{board}.dmg"), opts).unwrap();
+            zip.write_all(b"image").unwrap();
+            identities.push(json!({
+                "Info": {"DeviceClass": board},
+                "Manifest": {"OS": {"Info": {"Path": format!("{board}.dmg")}}}
+            }));
+        }
+        zip.start_file("BuildManifest.plist", opts).unwrap();
+        plist::to_writer_xml(&mut zip, &json!({"BuildIdentities": identities})).unwrap();
+        zip.finish().unwrap();
+        let summary = ipsw_fs::inspect_ipsw(&path).unwrap();
+        assert_eq!(summary.rootfs_member.as_deref(), Some("j490ap.dmg"));
+        assert_eq!(find_device_tree_member_in_ipsw(&path).unwrap().1, b"j490ap");
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

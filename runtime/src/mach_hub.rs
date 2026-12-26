@@ -2934,7 +2934,7 @@ impl MachHub {
         if exe.ends_with("/systemstatusd") {
             role |= ROLE_SYSTEM_STATUS;
             state.system_status_pid = pid;
-        } else if exe.ends_with("/SpringBoard") || exe.ends_with("/Carousel") {
+        } else if exe.ends_with("/SpringBoard") || exe.ends_with("/Carousel") || exe.ends_with("/PineBoard") || exe.ends_with("/BreadBoard") {
             role |= ROLE_SPRINGBOARD;
             state.springboard_pid = pid;
         } else if exe.ends_with("/PosterBoard") {
@@ -2991,7 +2991,7 @@ impl MachHub {
             return false;
         }
         exe.ends_with("/SpringBoard")
-            || exe.ends_with("/Carousel")
+            || exe.ends_with("/Carousel") || exe.ends_with("/PineBoard") || exe.ends_with("/BreadBoard")
             || exe.ends_with("/backboardd")
             || exe.ends_with("/PosterBoard")
             || exe.contains("InputUI")

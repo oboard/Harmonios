@@ -538,7 +538,9 @@ fn heal_stale_launchservices_csstore(
         }
     }
 
-    let required_needles: &[&[u8]] = if is_watchos {
+    let required_needles: &[&[u8]] = if let Some(guest) = crate::darwin::sysctl::tv_guest() {
+        &[guest.launcher().as_bytes()]
+    } else if is_watchos {
         &[b"com.apple.Carousel"]
     } else if !has_poster_appex_on_disk {
         &[b"com.apple.springboard"]
@@ -1043,6 +1045,15 @@ fn seed_control_center(var_dir: &Path) {
     let _ = plist::Value::Dictionary(root).to_file_binary(&cc_icon_state);
 }
 
+fn seed_tv_button(mobile_prefs: &Path) {
+    let prefs = mobile_prefs.join("com.apple.PineBoardServices.plist");
+    if !prefs.exists() {
+        let mut defaults = plist::Dictionary::new();
+        defaults.insert("WatchListButtonEnabled".into(), false.into());
+        let _ = plist::Value::Dictionary(defaults).to_file_binary(prefs);
+    }
+}
+
 /// Seed core first-boot preference plists inside `<ios_root>/private/var` so
 /// `SpringBoard` goes straight to the Home Screen (skipping Setup Assistant,
 /// Lock Screen auto-lock, and DataMigrator) and CoreAnimation renders 8-bit BGRA
@@ -1066,7 +1077,8 @@ pub fn seed_simulator_boot_preferences(ios_root: &Path) {
                 .and_then(|d| d.as_array())
                 .is_some_and(|arr| !arr.is_empty())
         });
-    if !bb_cfg_has_digitizer {
+    let tv = crate::darwin::sysctl::tv_guest();
+    if !bb_cfg_has_digitizer && tv != Some(harmonios_format::iokit_registry::TvGuest::AppleTv) {
         if let Some(parent) = bb_cfg.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -1559,6 +1571,10 @@ systemusers:*:299:mobile\n",
     buddy.insert("Locale".into(), plist::Value::String(buddy_locale));
     let _ = plist::Value::Dictionary(buddy)
         .to_file_binary(mobile_prefs.join("com.apple.purplebuddy.plist"));
+
+    if tv == Some(harmonios_format::iokit_registry::TvGuest::AppleTv) {
+        seed_tv_button(&mobile_prefs);
+    }
 
     // 3a. On watchOS, skip iPhone pairing setup via `com.apple.nanobuddy.plist`.
     let is_watchos = is_watchos_root(ios_root);
@@ -2594,6 +2610,21 @@ mod tests {
         assert!(!known_good.exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tv_guest_home_button_preserves_user_settings() {
+        let dir = std::env::temp_dir().join(format!("hm-tv-button-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("com.apple.PineBoardServices.plist");
+        seed_tv_button(&dir);
+        let mut prefs = plist::Value::from_file(&path).unwrap().into_dictionary().unwrap();
+        assert_eq!(prefs["WatchListButtonEnabled"].as_boolean(), Some(false));
+        prefs.insert("WatchListButtonEnabled".into(), true.into());
+        plist::Value::Dictionary(prefs.clone()).to_file_binary(&path).unwrap();
+        seed_tv_button(&dir);
+        assert_eq!(plist::Value::from_file(&path).unwrap().into_dictionary(), Some(prefs));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

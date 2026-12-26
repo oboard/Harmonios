@@ -1078,7 +1078,44 @@ fn make_hid_service(
     }
 }
 
-fn default_placeholder_fill(name: &str, is_watch: bool, is_pad: bool) -> Option<Vec<u8>> {
+/// The two guests share the Apple TVOS product name, but have different
+/// launchers, hardware and input devices. Never infer one from the OS alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TvGuest {
+    AppleTv,
+    HomeView,
+}
+
+impl TvGuest {
+    pub fn from_model(model: &str) -> Option<Self> {
+        match model {
+            "AppleTV14,1" => Some(Self::AppleTv),
+            "HomeAccessory17,1" => Some(Self::HomeView),
+            _ => None,
+        }
+    }
+
+    pub fn launcher(self) -> &'static str {
+        match self {
+            Self::AppleTv => "com.apple.PineBoard",
+            Self::HomeView => "com.apple.BreadBoard",
+        }
+    }
+}
+
+fn default_placeholder_fill(name: &str, model: &str) -> Option<Vec<u8>> {
+    let is_watch = model.starts_with("Watch");
+    let is_pad = model.starts_with("iPad");
+    if let Some(tv) = TvGuest::from_model(model) {
+        let apple_tv = tv == TvGuest::AppleTv;
+        match name {
+            "chip-id" if !apple_tv => return Some(0x8140u32.to_le_bytes().to_vec()),
+            "board-id" => return Some(2u32.to_le_bytes().to_vec()),
+            "model-number" => return apple_tv.then(|| b"MN873\0".to_vec()),
+            "regulatory-model-number" => return apple_tv.then(|| b"A2737\0".to_vec()),
+            _ => {}
+        }
+    }
     if is_watch {
         match name {
             "chip-id" => return Some(0x8310u32.to_le_bytes().to_vec()),
@@ -1114,11 +1151,11 @@ fn default_placeholder_fill(name: &str, is_watch: bool, is_pad: bool) -> Option<
     }
 }
 
-fn dt_to_reg_nodes(dt: &DtNode, ids: &mut IdGen, is_watch: bool, is_pad: bool) -> RegNode {
+fn dt_to_reg_nodes(dt: &DtNode, ids: &mut IdGen, model: &str) -> RegNode {
     let mut props = Vec::with_capacity(dt.props.len() + 8);
     for p in &dt.props {
         if p.placeholder {
-            if let Some(filled) = default_placeholder_fill(&p.name, is_watch, is_pad) {
+            if let Some(filled) = default_placeholder_fill(&p.name, model) {
                 dict_set(&mut props, p.name.clone(), OsValue::Data(filled));
             }
             continue;
@@ -1139,13 +1176,13 @@ fn dt_to_reg_nodes(dt: &DtNode, ids: &mut IdGen, is_watch: bool, is_pad: bool) -
             OsValue::Data(1u32.to_le_bytes().to_vec()),
         );
     } else if name == "chosen" {
-        let scale: u32 = if is_watch || is_pad { 2 } else { 3 };
+        let scale: u32 = if model.starts_with("Watch") || model.starts_with("iPad") || TvGuest::from_model(model).is_some() { 2 } else { 3 };
         dict_set(
             &mut props,
             "display-scale",
             OsValue::Data(scale.to_le_bytes().to_vec()),
         );
-        if !is_watch {
+        if !model.starts_with("Watch") {
             // Demoted production fuse state: mobileactivationd hactivates so SpringBoard
             // reaches the real Home Screen without SEP/baseband activation.
             for (k, v) in [
@@ -1167,7 +1204,7 @@ fn dt_to_reg_nodes(dt: &DtNode, ids: &mut IdGen, is_watch: bool, is_pad: bool) -
         if cname == "xART" {
             continue;
         }
-        children.push(dt_to_reg_nodes(c, ids, is_watch, is_pad));
+        children.push(dt_to_reg_nodes(c, ids, model));
     }
 
     RegNode {
@@ -1275,9 +1312,10 @@ pub fn build_registry(dt: &DtNode, include_camera: bool) -> RegNode {
     let mut ids = IdGen { next: 0x1000_00100 };
     let model_str = dt.prop("model").map(cstr_bytes).unwrap_or("");
     let is_watch = model_str.starts_with("Watch");
-    let is_pad = model_str.starts_with("iPad");
+    let tv = TvGuest::from_model(model_str);
+    let home = tv == Some(TvGuest::HomeView);
 
-    let mut tree = dt_to_reg_nodes(dt, &mut ids, is_watch, is_pad);
+    let mut tree = dt_to_reg_nodes(dt, &mut ids, model_str);
     let base = base_chain();
 
     let mut services = vec![
@@ -1444,7 +1482,7 @@ pub fn build_registry(dt: &DtNode, include_camera: bool) -> RegNode {
     };
 
     let container_id = ids.take();
-    let vol_children = vec![
+    let mut vol_children = vec![
         make_volume(
             &mut ids,
             "disk0s1s1",
@@ -1489,7 +1527,12 @@ pub fn build_registry(dt: &DtNode, include_camera: bool) -> RegNode {
             "",
         ),
     ];
-    let container = RegNode {
+    if home {
+        vol_children.push(make_volume(
+            &mut ids, "disk0s1s8", "User", 2, "Guest", true, false, "",
+        ));
+    }
+    let mut container = RegNode {
         name: "AppleAPFSContainer".into(),
         class: "AppleAPFSContainer".into(),
         chain: vec![
@@ -1514,6 +1557,9 @@ pub fn build_registry(dt: &DtNode, include_camera: bool) -> RegNode {
         ],
         children: vol_children,
     };
+    if home {
+        container.chain.splice(1..1, ["AppleAPFSContainerScheme".into(), "IOPartitionScheme".into()]);
+    }
     let physical_id = ids.take();
     let part_id = ids.take();
     let physical = RegNode {
@@ -1534,7 +1580,7 @@ pub fn build_registry(dt: &DtNode, include_camera: bool) -> RegNode {
         children: vec![RegNode {
             name: "Container".into(),
             class: "IOMedia".into(),
-            chain: media,
+            chain: if home { prepend_chain(&["AppleAPFSMedia"], &media) } else { media },
             planes: PLANE_IO_SERVICE,
             id: part_id,
             props: vec![
@@ -1555,18 +1601,24 @@ pub fn build_registry(dt: &DtNode, include_camera: bool) -> RegNode {
     services.push(physical);
 
     // Input & HID services (`touchscreen`, `buttons`, motion sensors, `ringer`)
-    services.push(make_hid_service(
-        &mut ids,
-        "touchscreen",
-        "Touchscreen",
-        0x0D,
-        0x04,
-        vec![("DisplayIntegrated", OsValue::Bool(true))],
-    ));
+    if tv == Some(TvGuest::AppleTv) {
+        services.push(make_hid_service(
+            &mut ids, "keyboard", "Keyboard", 1, 6, vec![],
+        ));
+    } else {
+        services.push(make_hid_service(
+            &mut ids,
+            "touchscreen",
+            "Touchscreen",
+            0x0D,
+            0x04,
+            vec![("DisplayIntegrated", OsValue::Bool(true))],
+        ));
+    }
     services.push(make_hid_service(
         &mut ids, "buttons", "Buttons", 0x0C, 0x01, vec![],
     ));
-    if !is_watch {
+    if !is_watch && tv.is_none() {
         services.push(make_hid_service(
             &mut ids,
             "accel",
@@ -1662,6 +1714,33 @@ pub fn build_registry(dt: &DtNode, include_camera: bool) -> RegNode {
     // Remove absent Wi-Fi and baseband nodes so `wifid` / cellular `CommCenter` do not hang boot.
     drop_nodes_named(&mut tree, "wlan");
     drop_nodes_named(&mut tree, "baseband");
+
+    // J255AP has an HDMI controller instead of a built-in panel. Present a
+    // single primary display to backboardd, even on a tree with both nodes.
+    if tv == Some(TvGuest::AppleTv) {
+        drop_nodes_named(&mut tree, "dispext0");
+        if find_node_mut(&mut tree, "disp0").is_none() {
+            let display = RegNode {
+                name: "disp0".into(),
+                class: "IOService".into(),
+                chain: base.clone(),
+                planes: PLANE_IO_DEVICE_TREE,
+                id: ids.take(),
+                props: vec![
+                    ("name".into(), OsValue::Data(b"disp0\0".to_vec())),
+                    ("device_type".into(), OsValue::Data(b"display-subsystem\0".to_vec())),
+                    ("compatible".into(), OsValue::Data(b"disp0,t8110\0".to_vec())),
+                    ("primary".into(), OsValue::Data(vec![0; 4])),
+                ],
+                children: vec![],
+            };
+            if let Some(io) = find_node_mut(&mut tree, "arm-io") {
+                io.children.push(display);
+            } else {
+                tree.children.push(display);
+            }
+        }
+    }
 
     // Attach `IOMobileFramebufferShim` under `disp0`.
     if let Some(disp0) = find_node_mut(&mut tree, "disp0") {
@@ -1761,6 +1840,8 @@ pub fn builtin_panel_for_model(model: &str) -> Option<(u32, u32, u32)> {
         "iPhone15,2" | "iPhone15,4" | "iPhone16,1" => Some((1179, 2556, 460)), // 393x852 @3x
         "iPhone15,3" | "iPhone15,5" | "iPhone16,2" => Some((1290, 2796, 460)), // 430x932 @3x
         "iPad14,1" | "iPad14,2" => Some((1488, 2266, 326)),
+        "AppleTV14,1" => Some((3840, 2160, 160)),
+        "HomeAccessory17,1" => Some((1088, 1088, 220)),
         "Watch7,1" | "Watch7,3" => Some((352, 430, 326)),
         "Watch7,2" | "Watch7,4" => Some((396, 484, 326)),
         "Watch7,5" => Some((410, 502, 338)),
@@ -1786,7 +1867,11 @@ pub fn identity_for_device_tree(
         format!("board={board}"),
         format!("target_type={target_type}"),
     ];
-    if model.starts_with("Watch") {
+    if model == "AppleTV14,1" {
+        lines.push("hostname=Apple-TV".into());
+    } else if model == "HomeAccessory17,1" {
+        lines.push("hostname=HomeView".into());
+    } else if model.starts_with("Watch") {
         lines.push("hostname=Apple-Watch".into());
     } else if model.starts_with("Mac") {
         lines.push("hostname=Mac".into());
@@ -1853,6 +1938,39 @@ mod tests {
         let xml = serialize_os_xml(&val);
         let parsed_xml = parse_os_prop(xml.as_bytes()).unwrap();
         assert_eq!(parsed_xml, val);
+    }
+
+    #[test]
+    fn tv_guests_have_distinct_panels_inputs_and_volumes() {
+        for (model, panel, host, tv) in [
+            ("AppleTV14,1", (3840, 2160, 160), "Apple-TV", true),
+            ("HomeAccessory17,1", (1088, 1088, 220), "HomeView", false),
+        ] {
+            let prop = |key: &str, value: &str| DtProp {
+                name: key.into(), value: value.as_bytes().to_vec(), placeholder: false,
+            };
+            let dt = DtNode {
+                props: vec![prop("model", model)],
+                children: vec![DtNode {
+                    props: vec![prop("name", if tv { "dispext0" } else { "disp0" })],
+                    children: vec![],
+                }],
+            };
+            let mut reg = build_registry(&dt, false);
+            assert!(find_node_mut(&mut reg, "dispext0").is_none());
+            let disp = find_node_mut(&mut reg, "disp0").unwrap();
+            assert_eq!(disp.children.len(), 1);
+            assert_eq!(disp.children[0].class, "IOMobileFramebufferShim");
+            assert_eq!(find_node_mut(&mut reg, "keyboard").is_some(), tv);
+            assert_eq!(find_node_mut(&mut reg, "touchscreen").is_some(), !tv);
+            assert_eq!(find_node_mut(&mut reg, "Guest").is_some(), !tv);
+            assert!(find_node_mut(&mut reg, "gyro").is_none());
+            assert_eq!(builtin_panel_for_model(model), Some(panel));
+            let id = identity_for_device_tree(&dt, Some(("test", "build"))).unwrap();
+            assert!(id.contains(&format!("hostname={host}\n")));
+            assert!(id.contains("os_build=build"));
+        }
+        assert_eq!(TvGuest::from_model("HomeAccessory17,2"), None);
     }
 
     #[test]

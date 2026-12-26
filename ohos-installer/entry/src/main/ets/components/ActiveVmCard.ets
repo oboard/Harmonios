@@ -1,4 +1,4 @@
-import { VmOsType } from '../model/VmInstances';
+import { VmOsType, isTvGuest } from '../model/VmInstances';
 
 @Component
 export struct ActiveVmCard {
@@ -14,7 +14,7 @@ export struct ActiveVmCard {
       Row({ space: 12 }) {
         Column() {
           SymbolGlyph(
-            this.osType === 'watch'
+            isTvGuest(this.osType) ? $r('sys.symbol.aspect_ratio') : this.osType === 'watch'
               ? $r('sys.symbol.watch_fill')
               : (this.osType === 'ipados' ? $r('sys.symbol.pad') : $r('sys.symbol.phone_1'))
           )

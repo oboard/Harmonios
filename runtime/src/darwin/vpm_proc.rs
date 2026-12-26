@@ -322,7 +322,7 @@ pub struct VpmKernel {
     proc_epoch: AtomicU64,
     proc_table: Mutex<ProcTableState>,
     proc_cv: Condvar,
-    personas: Mutex<PersonaState>,
+    personas: Mutex<Option<PersonaState>>,
     audits: Mutex<AuditState>,
 }
 
@@ -335,7 +335,7 @@ pub fn kernel() -> &'static VpmKernel {
         proc_epoch: AtomicU64::new(1),
         proc_table: Mutex::new(ProcTableState::default()),
         proc_cv: Condvar::new(),
-        personas: Mutex::new(PersonaState::default()),
+        personas: Mutex::new(None),
         audits: Mutex::new(AuditState::default()),
     })
 }
@@ -498,6 +498,7 @@ pub fn ios_root() -> String {
 }
 
 pub fn reset_for_boot() {
+    *kernel().personas.lock().unwrap_or_else(|e| e.into_inner()) = None;
     static BOOT_RESET_ONCE: AtomicBool = AtomicBool::new(false);
     if !BOOT_RESET_ONCE.swap(true, Ordering::AcqRel) {
         super::posix_shm::reset_for_boot();
@@ -1150,7 +1151,7 @@ pub fn persona_of_pid(pid: u32) -> u32 {
         .get(&pid)
         .map(|e| e.persona)
         .unwrap_or(PERSONA_NONE);
-    if persona == PERSONA_NONE && super::sysctl::is_watchos() {
+    if persona == PERSONA_NONE && (super::sysctl::is_watchos() || super::sysctl::tv_guest().is_some()) {
         PERSONA_SYSTEM_ID
     } else {
         persona
@@ -1571,7 +1572,16 @@ pub fn dispatch_persona(process: &Process, frame: &mut TrapFrame) -> bool {
     }
     let current_persona = persona_of_pid(about_pid);
 
-    let mut table = kernel().personas.lock().unwrap_or_else(|e| e.into_inner());
+    // Identity is loaded after kernel creation. tvOS usermanagerd allocates
+    // all personas itself, including the system persona.
+    let mut state = kernel().personas.lock().unwrap_or_else(|e| e.into_inner());
+    let table = state.get_or_insert_with(|| {
+        if super::sysctl::tv_guest().is_some() {
+            PersonaState { next_id: 0, entries: Vec::new() }
+        } else {
+            PersonaState::default()
+        }
+    });
     // watchOS launchd spawns daemons without an explicit persona, yet system
     // daemons (containermanagerd, lsd, backboardd, pkd, bluetoothd) query the
     // caller's persona and abort on ESRCH. Mirror XNU/iDroid: expose the
@@ -3165,7 +3175,12 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         .join("System/Library/MediaCapture/ISP.mediacapture")
         .is_file();
     CAMERA_PROVIDER_ENABLED.store(camera_enabled, std::sync::atomic::Ordering::Relaxed);
-    let stamp_path = xpc_dir.join(".launchd.compiled_only_v79");
+    let tv_launcher = super::sysctl::tv_guest().map(|guest| guest.launcher());
+    let stamp_path = xpc_dir.join(if tv_launcher.is_some() {
+        ".launchd.compiled_only_tv1"
+    } else {
+        ".launchd.compiled_only_v79"
+    });
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
     let native_profile = crate::services::profile::enabled_profile_summary();
     let stamp_expected = format!(
@@ -3636,6 +3651,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                     };
                     let defer = section != "XPCServices"
                         && !remove
+                        && tv_launcher != Some(label)
                         && !EAGER_CORE_BOOT_LABELS.contains(&label);
                     (remove, defer)
                 }

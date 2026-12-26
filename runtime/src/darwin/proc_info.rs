@@ -31,6 +31,12 @@ const PROC_PIDTASKINFO_SIZE: usize = 96;
 const PROC_PIDUNIQIDENTIFIERINFO_SIZE: usize = 56;
 const PROC_PIDT_BSDINFOWITHUNIQID_SIZE: usize = 192;
 const PLATFORM_IOS: u32 = 2;
+const PLATFORM_TVOS: u32 = 3;
+
+fn guest_platform() -> u32 {
+    if super::sysctl::tv_guest().is_some() { PLATFORM_TVOS } else { PLATFORM_IOS }
+}
+
 const ESRCH: u32 = 3;
 const ENOMEM: u32 = 12;
 const EFAULT: u32 = 14;
@@ -338,7 +344,7 @@ pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<(u32, u64)> 
                 copy_fixed(&b)
             }
             PROC_PIDEXITREASONINFO | PROC_PIDEXITREASONBASICINFO => Some((ESRCH, 0)),
-            PROC_PIDPLATFORMINFO => copy_fixed(&PLATFORM_IOS.to_le_bytes()),
+            PROC_PIDPLATFORMINFO => copy_fixed(&guest_platform().to_le_bytes()),
             _ => Some((EINVAL, 0)),
         };
     }
@@ -382,7 +388,7 @@ pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<(u32, u64)> 
             copy_fixed(&b)
         }
         PROC_PIDEXITREASONINFO | PROC_PIDEXITREASONBASICINFO => Some((ESRCH, 0)),
-        PROC_PIDPLATFORMINFO => copy_fixed(&PLATFORM_IOS.to_le_bytes()),
+        PROC_PIDPLATFORMINFO => copy_fixed(&guest_platform().to_le_bytes()),
         _ => Some((EINVAL, 0)),
     }
 }

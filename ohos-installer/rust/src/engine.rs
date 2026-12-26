@@ -581,6 +581,8 @@ impl OhosInstallerEngine {
             "iPad14,8" => "iPad Air 11\" (M2)",
             "iPad16,1" => "iPad mini (A17 Pro)",
             "iPad13,18" => "iPad (10th gen)",
+            "AppleTV14,1" => "Apple TV 4K",
+            "HomeAccessory17,1" => "Apple HomeView",
             "Watch7,5" => "Apple Watch Ultra 2",
             "Watch7,2" => "Apple Watch Series 9",
             "Watch7,1" => "Apple Watch Series 9",
@@ -3228,6 +3230,8 @@ impl OhosInstallerEngine {
         let _cancel_guard = ProgressHookGuard;
         self.check_job_cancelled()?;
 
+        harmonios_converter::toolkit::ios_system_prep::validate_tv_firmware(ipsw_path, target_label)
+            .map_err(|e| e.to_string())?;
         let signing = self.signing_material()?;
         let bundle = self.target_bundle();
         let is_primary_root = target_root_rel == "ios-root";

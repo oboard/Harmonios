@@ -703,7 +703,7 @@ pub fn prepare_arm64e_experiment(input: &Path, output: &Path) -> Result<serde_js
     let image = macho::parse(&original)?;
     if image.file_type != 2
         || !is_arm64e_subtype(image.cpu_subtype)
-        || !matches!(image.platform, Some(2) | Some(4))
+        || !image.platform.is_some_and(harmonios_format::macho::is_guest_platform)
         || image.encrypted
         || image.slice_offset != 0
     {
@@ -2746,7 +2746,7 @@ pub fn bootstrap(input: &Path, primary: &Path, out: &Path) -> Result<()> {
         return Err("dyld UUID does not match cache".into());
     }
     let m = macho::parse(&b)?;
-    if m.file_type != 7 || !matches!(m.platform, Some(2) | Some(4)) || !m.dependencies.is_empty() || !m.chained_fixups
+    if m.file_type != 7 || !m.platform.is_some_and(harmonios_format::macho::is_guest_platform) || !m.dependencies.is_empty() || !m.chained_fixups
     {
         return Err("invalid standalone dyld".into());
     }
@@ -2836,7 +2836,7 @@ pub fn build_iosboot_so(
     const PAGE16K: u64 = 0x4000;
     let b = read(dyld_path)?;
     let m = macho::parse(&b)?;
-    if m.file_type != 7 || !matches!(m.platform, Some(2) | Some(4)) || !m.dependencies.is_empty() || !m.chained_fixups {
+    if m.file_type != 7 || !m.platform.is_some_and(harmonios_format::macho::is_guest_platform) || !m.dependencies.is_empty() || !m.chained_fixups {
         return Err("invalid standalone dyld for libhm_iosboot.so".into());
     }
     let entry_vm = m

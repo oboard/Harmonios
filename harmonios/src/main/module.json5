@@ -114,6 +114,13 @@
         ]
       },
       {
+        "name": "TvOutputAbility",
+        "srcEntry": "./ets/simulatorability/TvOutputAbility.ets",
+        "exported": false,
+        "launchType": "multiton",
+        "orientation": "landscape"
+      },
+      {
         "name": "HarmoniosSpecifiedAbility",
         "srcEntry": "./ets/specifiedability/HarmoniosSpecifiedAbility.ets",
         "description": "$string:SpecifiedAbility_desc",

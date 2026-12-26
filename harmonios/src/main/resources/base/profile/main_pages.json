@@ -1,6 +1,7 @@
 {
   "src": [
     "pages/AppRunner",
-    "pages/SimulatorRunner"
+    "pages/SimulatorRunner",
+    "pages/TvOutputScreen"
   ]
 }

@@ -70,6 +70,7 @@ import {
 } from '../model/IpswCatalog';
 import {
   addVmInstance,
+  isTvGuest,
   createDefaultVmRegistry,
   getActiveVm,
   loadVmRegistry,
@@ -983,6 +984,10 @@ struct Index {
     return vm.installed || (this.snapshot?.ioscacheSoReady === true);
   }
 
+  private isTvInstance(): boolean {
+    return isTvGuest(this.activeVm().osType);
+  }
+
   private isActiveVmWatch(): boolean {
     return this.activeVm().osType === 'watch';
   }
@@ -1012,6 +1017,7 @@ struct Index {
   }
 
   private syncIpswSelectionForVm(vm: VmInstance): void {
+    if (isTvGuest(vm.osType)) return;
     const targetDevice = resolveIpswDeviceId(vm.osType, vm.deviceModel);
     this.ipswDeviceId = targetDevice;
     if (this.selectedIpsw.identifier !== targetDevice) {
@@ -1054,14 +1060,14 @@ struct Index {
       ? this.newVmModel
       : (modelOptions[0]?.model ?? DEFAULT_DEVICE_MODEL);
     const targetDevice = resolveIpswDeviceId(this.newVmOsType, model);
-    const preferred = resolvePreferredFirmware(targetDevice);
+    const preferred = isTvGuest(this.newVmOsType) ? undefined : resolvePreferredFirmware(targetDevice);
     const next = addVmInstance(
       this.vmRegistry,
       this.newVmName,
       this.newVmOsType,
       model,
-      preferred ? preferred.version : this.selectedIpsw.version,
-      preferred ? preferred.buildId : this.selectedIpsw.buildId
+      isTvGuest(this.newVmOsType) ? '' : (preferred ? preferred.version : this.selectedIpsw.version),
+      isTvGuest(this.newVmOsType) ? '' : (preferred ? preferred.buildId : this.selectedIpsw.buildId)
     );
     this.persistVmRegistry(next);
     const createdVm = getActiveVm(next);
@@ -1077,6 +1083,10 @@ struct Index {
     this.syncActiveVmToEngine(vm);
     this.vmManagerVisible = false;
     this.activeTab = 1;
+    if (isTvGuest(vm.osType)) {
+      this.onPickAndImportIpsw();
+      return;
+    }
     this.syncIpswSelectionForVm(vm);
     this.ipswPickerVisible = true;
     this.loadIpswCatalog(this.ipswDeviceId, false);
@@ -1094,6 +1104,9 @@ struct Index {
   }
 
   private newVmModelOptions(): DevicePreset[] {
+    if (isTvGuest(this.newVmOsType)) {
+      return DEVICE_PRESETS.filter((p: DevicePreset) => p.category === this.newVmOsType);
+    }
     if (this.newVmOsType === 'watch') {
       return DEVICE_PRESETS.filter((p: DevicePreset) => p.category === 'watch');
     }
@@ -1169,7 +1182,7 @@ struct Index {
       this.taskDockDismissed = false;
       const vm = this.activeVm();
       const targetRootDir = resolveVmRootDir(vm);
-      const targetLabel = vm.osType === 'watch' ? 'watchOS' : (vm.osType === 'ipados' ? 'iPadOS' : 'iOS');
+      const targetLabel = vmOsDisplayName(vm.osType);
       startImportIpsw(this.dlSnap.localPath, targetRootDir, targetLabel);
       await this.refreshSnapshotNow();
     } catch (err) {
@@ -1195,7 +1208,7 @@ struct Index {
       this.taskDockDismissed = false;
       const vm = this.activeVm();
       const targetRootDir = resolveVmRootDir(vm);
-      const targetLabel = vm.osType === 'watch' ? 'watchOS' : (vm.osType === 'ipados' ? 'iPadOS' : 'iOS');
+      const targetLabel = vmOsDisplayName(vm.osType);
       startImportIpsw(fdPath, targetRootDir, targetLabel);
       await this.refreshSnapshotNow();
     } catch (err) {
@@ -1743,6 +1756,7 @@ struct Index {
   }
 
   private currentRenderScale(): number {
+    if (this.isTvInstance()) return 1.0;
     const raw = this.snapshot?.features?.renderScale;
     if (raw === undefined || !Number.isFinite(raw) || raw <= 0) {
       return 0.67;
@@ -1891,6 +1905,7 @@ struct Index {
   private openDevicePicker(): void {
     this.captureHostScreenSize();
     const vm = this.activeVm();
+    if (isTvGuest(vm.osType)) return;
     this.deviceCategoryFilter = vm.osType === 'watch' ? 'watch' : (vm.osType === 'ipados' ? 'ipad' : 'iphone');
     this.navStack.pushPathByName('deviceModel', null);
   }
@@ -1924,7 +1939,9 @@ struct Index {
     }
   }
 
-  private displayTagLabel(tag: 'island' | 'notch' | 'home' | 'pad' | 'watch' | 'duo'): Resource | string {
+  private displayTagLabel(tag: 'island' | 'notch' | 'home' | 'pad' | 'watch' | 'duo' | 'tvos' | 'homeview'): Resource | string {
+    if (tag === 'tvos') return 'Apple TV 4K';
+    if (tag === 'homeview') return 'Apple HomeView';
     if (tag === 'duo') return '折叠双屏 · 灵动岛';
     if (tag === 'island') return $r('app.string.features_device_tag_island');
     if (tag === 'notch') return $r('app.string.features_device_tag_notch');
@@ -2548,9 +2565,9 @@ struct Index {
       await setActiveVmContext(targetRoot, vm.osType);
       const targetModel = vm.deviceModel || DEFAULT_DEVICE_MODEL;
       const curModel = this.snapshot?.features?.deviceModel || '';
-      if (targetModel.length > 0 && targetModel !== curModel) {
-        const curWallpaper = vm.osType === 'watch' ? false : (this.snapshot.features?.wallpaperEnabled ?? false);
-        const curWidgets = vm.osType === 'watch' ? false : (this.snapshot.features?.widgetsEnabled ?? false);
+      if (targetModel.length > 0 && (isTvGuest(vm.osType) || targetModel !== curModel)) {
+        const curWallpaper = vm.osType === 'watch' || isTvGuest(vm.osType) ? false : (this.snapshot.features?.wallpaperEnabled ?? false);
+        const curWidgets = vm.osType === 'watch' || isTvGuest(vm.osType) ? false : (this.snapshot.features?.widgetsEnabled ?? false);
         const curAssistive = this.snapshot.features?.assistiveTouchEnabled ?? true;
         const curReduceTransparency = this.snapshot.features?.reduceTransparency ?? false;
         await setFeatureFlags(
@@ -4009,8 +4026,8 @@ struct Index {
                 .fontColor($r('app.color.text_secondary'))
               Blank()
               Text(
-                this.isActiveVmWatch()
-                  ? 'watchOS'
+                this.isActiveVmWatch() || this.isTvInstance()
+                  ? this.activeVmOsName()
                   : (this.activeVm().osType === 'ipados'
                     ? 'iPadOS'
                     : (this.snapshot.jailbreak?.sileoEnabled ? 'JB' : 'iOS'))
@@ -4045,8 +4062,8 @@ struct Index {
                 .padding({ left: 12, right: 12 })
                 .backgroundColor($r('app.color.inset_background'))
                 .fontColor($r('sys.color.ohos_id_color_emphasize'))
-                .enabled(this.isActiveVmInstalled() && !this.isActiveVmWatch() && this.snapshot.device.connected && this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.isNonIpaJobRunning())
-                .opacity((this.isActiveVmInstalled() && !this.isActiveVmWatch() && this.snapshot.device.connected && this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.isNonIpaJobRunning()) ? 1 : 0.45)
+                .enabled(this.isActiveVmInstalled() && !this.isActiveVmWatch() && !this.isTvInstance() && this.snapshot.device.connected && this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.isNonIpaJobRunning())
+                .opacity((this.isActiveVmInstalled() && !this.isActiveVmWatch() && !this.isTvInstance() && this.snapshot.device.connected && this.snapshot.signingReady && this.snapshot.ioscacheSoReady && !this.isNonIpaJobRunning()) ? 1 : 0.45)
                 .onClick(() => this.onPickAndInstallIpa())
             }
             .width('100%')
@@ -4491,6 +4508,29 @@ struct Index {
 
   @Builder
   private ipswImportCard() {
+    if (this.isTvInstance()) {
+      Column({ space: 12 }) {
+        SectionHeader({ title: `${this.activeVmOsName()} 系统固件 · 实验性` })
+        Text(this.activeVm().osType === 'tvos'
+          ? '选择 AppleTV14,1 本地镜像。完整 OTA 请先在电脑上用 prepare_tvos.py 转换。'
+          : '选择包含 HomeAccessory17,1 的 IPSW。组合固件会自动选择桌面款。')
+          .fontSize(14)
+          .fontColor($r('app.color.text_secondary'))
+        Button('导入本地 .ipsw')
+          .width('100%')
+          .enabled(this.snapshot !== undefined && this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
+          .onClick(() => this.onPickAndImportIpsw())
+      }
+      .padding(16)
+      .backgroundColor($r('app.color.card_background'))
+      .borderRadius(20)
+    } else {
+      this.standardIpswImportCard()
+    }
+  }
+
+  @Builder
+  private standardIpswImportCard() {
     Column({ space: 6 }) {
       if (this.isDownloadingOtherIpsw()) {
         IpswOtherDownloadBanner({
@@ -4831,7 +4871,7 @@ struct Index {
           Row({ space: 12 }) {
             Column() {
               SymbolGlyph(
-                this.isActiveVmWatch()
+                this.isTvInstance() ? $r('sys.symbol.aspect_ratio') : this.isActiveVmWatch()
                   ? $r('sys.symbol.watch_fill')
                   : (this.activeVm().osType === 'ipados' ? $r('sys.symbol.pad') : $r('sys.symbol.phone_1'))
               )
@@ -4858,11 +4898,13 @@ struct Index {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
 
             SymbolGlyph($r('sys.symbol.chevron_right'))
+              .visibility(this.isTvInstance() ? Visibility.None : Visibility.Visible)
               .fontSize(15)
               .fontColor([$r('app.color.text_secondary')])
           }
           .width('100%')
           .alignItems(VerticalAlign.Center)
+          .enabled(!this.isTvInstance())
           .onClick(() => {
             if (!this.featuresSaving && !this.snapshot?.job.running) {
               this.openDevicePicker();
@@ -4897,18 +4939,20 @@ struct Index {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
 
             SymbolGlyph($r('sys.symbol.chevron_right'))
+              .visibility(this.isTvInstance() ? Visibility.None : Visibility.Visible)
               .fontSize(15)
               .fontColor([$r('app.color.text_secondary')])
           }
           .width('100%')
           .alignItems(VerticalAlign.Center)
+          .enabled(!this.isTvInstance())
           .onClick(() => {
             if (!this.featuresSaving && !this.snapshot?.job.running) {
               this.openDisplaySettings();
             }
           })
 
-          if (!this.isActiveVmWatch()) {
+          if (!this.isActiveVmWatch() && !this.isTvInstance()) {
             Divider().color($r('app.color.border_subtle'))
 
             Row({ space: 12 }) {
@@ -5210,6 +5254,23 @@ struct Index {
       }
       .width('100%')
 
+      Row({ space: 8 }) {
+        ForEach(['tvos', 'homeview'] as VmOsType[], (kind: VmOsType) => {
+          Button(kind === 'tvos' ? 'Apple TV 4K' : 'HomeView')
+            .layoutWeight(1)
+            .height(38)
+            .fontSize(13)
+            .fontColor(this.newVmOsType === kind ? '#FFFFFF' : $r('app.color.text_primary'))
+            .backgroundColor(this.newVmOsType === kind ? '#365799' : $r('app.color.inset_background'))
+            .borderRadius(10)
+            .onClick(() => {
+              this.newVmOsType = kind;
+              this.newVmModel = kind === 'tvos' ? 'AppleTV14,1' : 'HomeAccessory17,1';
+            })
+        })
+      }
+      .width('100%')
+
       TextInput({
         placeholder: `实例名称（默认：${findDevicePreset(this.newVmModel).name}）`,
         text: this.newVmName
@@ -5288,7 +5349,7 @@ struct Index {
               Row({ space: 10 }) {
                 Column() {
                   SymbolGlyph(
-                    vm.osType === 'watch'
+                    isTvGuest(vm.osType) ? $r('sys.symbol.aspect_ratio') : vm.osType === 'watch'
                       ? $r('sys.symbol.watch_fill')
                       : (vm.osType === 'ipados' ? $r('sys.symbol.pad') : $r('sys.symbol.phone_1'))
                   )
@@ -5316,7 +5377,9 @@ struct Index {
                         .borderRadius(6)
                     }
                   }
-                  Text(`${vmOsDisplayName(vm.osType)} ${vm.ipswVersion} (${vm.ipswBuild}) · ${vm.deviceModel}`)
+                  Text(vm.ipswBuild.length > 0
+                    ? `${vmOsDisplayName(vm.osType)} ${vm.ipswVersion} (${vm.ipswBuild}) · ${vm.deviceModel}`
+                    : `${vmOsDisplayName(vm.osType)} · ${vm.deviceModel}`)
                     .fontSize(11.5)
                     .fontColor($r('app.color.text_secondary'))
                   Text(vmRootLabel(vm))

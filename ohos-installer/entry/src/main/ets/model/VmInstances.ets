@@ -1,7 +1,11 @@
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { DEFAULT_DEVICE_MODEL, findDevicePreset } from './DevicePresets';
 
-export type VmOsType = 'ios' | 'ipados' | 'watch';
+export type VmOsType = 'ios' | 'ipados' | 'watch' | 'tvos' | 'homeview';
+
+export function isTvGuest(osType: VmOsType): boolean {
+  return osType === 'tvos' || osType === 'homeview';
+}
 
 export interface VmInstance {
   id: string;
@@ -50,6 +54,8 @@ function registryPath(filesDir: string): string {
 }
 
 export function defaultVmNameForOs(osType: VmOsType): string {
+  if (osType === 'tvos') return 'Apple TV 4K';
+  if (osType === 'homeview') return 'Apple HomeView';
   if (osType === 'watch') return 'Apple Watch';
   if (osType === 'ipados') return 'iPad';
   return 'iPhone';
@@ -104,7 +110,8 @@ function normalizeRegistry(raw: LegacyVmRegistry, defaultModel: string): Normali
   }
   let migrated = typeof raw.primaryId === 'string';
   const normalized: VmInstance[] = list.map((vm: LegacyVmInstance, index: number): VmInstance => {
-    const osType: VmOsType = vm.osType === 'watch' ? 'watch' : (vm.osType === 'ipados' ? 'ipados' : 'ios');
+    const osType: VmOsType = vm.osType === 'tvos' || vm.osType === 'homeview' ||
+      vm.osType === 'watch' || vm.osType === 'ipados' ? vm.osType : 'ios';
     const id = typeof vm.id === 'string' && vm.id.trim().length > 0
       ? vm.id.trim()
       : `${osType}-${(Date.now() + index).toString(36)}`;
@@ -130,7 +137,9 @@ function normalizeRegistry(raw: LegacyVmRegistry, defaultModel: string): Normali
     if (vm.isPrimary !== undefined) {
       migrated = true;
     }
-    const deviceModel = typeof vm.deviceModel === 'string' && vm.deviceModel.trim().length > 0
+    const deviceModel = osType === 'tvos' ? 'AppleTV14,1' :
+      osType === 'homeview' ? 'HomeAccessory17,1' :
+      typeof vm.deviceModel === 'string' && vm.deviceModel.trim().length > 0
       ? vm.deviceModel.trim()
       : (osType === 'watch' ? 'Watch7,1' : (osType === 'ipados' ? 'iPad16,1' : defaultModel));
     return {
@@ -138,8 +147,8 @@ function normalizeRegistry(raw: LegacyVmRegistry, defaultModel: string): Normali
       name: name,
       osType: osType,
       deviceModel: deviceModel,
-      ipswVersion: vm.ipswVersion || (osType === 'watch' ? '27.2' : '27.3'),
-      ipswBuild: vm.ipswBuild || (osType === 'watch' ? '24S118' : '24C69'),
+      ipswVersion: isTvGuest(osType) ? (vm.ipswVersion || '') : vm.ipswVersion || (osType === 'watch' ? '27.2' : '27.3'),
+      ipswBuild: isTvGuest(osType) ? (vm.ipswBuild || '') : vm.ipswBuild || (osType === 'watch' ? '24S118' : '24C69'),
       rootDir: rootDir,
       baseRootKey: vm.baseRootKey,
       overlayDir: vm.overlayDir,
@@ -412,6 +421,8 @@ export function removeVmInstance(registry: VmRegistry, id: string): VmRegistry {
 }
 
 export function vmOsDisplayName(osType: VmOsType): string {
+  if (osType === 'tvos') return 'tvOS';
+  if (osType === 'homeview') return 'HomeView';
   if (osType === 'watch') return 'watchOS';
   if (osType === 'ipados') return 'iPadOS';
   return 'iOS';
