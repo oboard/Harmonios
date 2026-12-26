@@ -88,6 +88,9 @@ std::string hm_map_shared_text_guest_view(const void *anchor, HmSignedGuestView 
 std::string hm_reset_signed_guest_view_writable_segments(const void *anchor,
     HmSignedGuestView &alias, uint64_t anchorAddend = 0);
 
+// Leave room for a foreground launch and its XPC dependencies.
+inline constexpr size_t kArenaForegroundReserve = 4;
+
 struct HmVaSlotCapacity {
     size_t legacyArenaSlots = 0;
     size_t legacyArenaUsed = 0;

@@ -26,9 +26,6 @@ namespace {
 constexpr uintptr_t kDarwinPageZeroEnd = 0x100000000ULL;
 constexpr size_t kArenaMinSpan = 1ULL << 30; // 1 GiB+ views (dyld_shared_cache)
 constexpr size_t kArenaTargetSlots = 68;   // 68 * 6 GiB = 408 GiB, leaving ~100 GiB VA for heaps/stacks/Vulkan/targetViews
-// Keep a small reserve for foreground apps and their transitively promoted
-// XPC dependencies (mach_hub.rs) so background daemons cannot exhaust all slots.
-constexpr size_t kArenaForegroundReserve = 4;
 constexpr size_t kSmallPoolBytes = 512ULL << 20; // 512 MiB packed VA arena for runtimeView / targetView (< 64 MiB)
 constexpr size_t kSmallPoolMaxView = 64ULL << 20;
 

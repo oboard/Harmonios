@@ -560,8 +560,11 @@ void HmDataPager::SetBackingDir(const std::string &dir) {
     }
 }
 
-uint64_t HmDataPager::CurrentVmRssMb() {
-    return ParseProcKb("/proc/self/status", "VmRSS:") / 1024;
+uint64_t HmDataPager::CurrentVmRssMb(uint64_t *fileMb) {
+    char status[4096];
+    ReadProcFile("/proc/self/status", status, sizeof(status));
+    if (fileMb) *fileMb = ParseBufKb(status, "RssFile:") / 1024;
+    return ParseBufKb(status, "VmRSS:") / 1024;
 }
 
 uint64_t HmDataPager::CurrentPssMb() {

@@ -108,6 +108,13 @@
   - 交互点击启动 Safari 缩放模糊过渡（`v1001467`）：[shared_text_v1467_safari.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/shared_text_v1467_safari.jpeg)
   - **111 并发真实 iOS 进程**运行中的完整桌面（`v1001469`）：[shared_text_v1469_100procs_home.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/shared_text_v1469_100procs_home.jpeg)
 
+### 2026-12-27 Pura X Max 标准模式后台应用回收
+
+- 限制仅因文件驻留突增而暂缓回收的范围。总 RSS 必须在 `[3600, 4096)` MiB，文件页超过一半，VMA 数在 1 至 47999 之间，可用内存至少 1024 MiB。两项驻留数来自同一次状态读取。
+- 共享模式、进程数达到 52、剩余槽位不高于前台预留或采样缺失时，继续原有回收。扩展和前台启动回收路径不变。
+- `clang++ -std=c++20 -Inative/platform tests/native_vpm_memory_pressure.cpp -o /tmp/hm-vpm-pressure && /tmp/hm-vpm-pressure` 检查总 RSS、可用内存、VMA 与槽位边界。
+- 旧版 54 个样本中，7 个满足内存条件，但均至少有 52 个进程，修订后不会暂缓。未在新版真机测量驻留收益。
+
 ### 2026-12-25 Shared-`__TEXT` + Private-`__DATA` 真机达成 `BOOT_READY` 与全维内存/VA 全面反超标准模式（`MRT-AL10` / iOS 27.3 `24C69` / `v1001447`）
 
 - **真机验证环境**：`MRT-AL10`（`10.0.0.140:37269`），`hmruntime` `v1001447`（`payloadSha256=984db4346ca57ee1`）、`ioscache` Shared-`__TEXT` AOT（`payloadSha256=6ff577e0f905b472+59e6f22f619b6a4e`）、`iossystm`（`payloadSha256=b070ec8e25731290`）。

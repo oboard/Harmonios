@@ -2,6 +2,7 @@
 #include "execution_probe/process_profile.h"
 #include "execution_probe/webkit_bridge.h"
 #include "vpm_simulator.h"
+#include "vpm_memory_pressure.h"
 #include "../graphics/metal_objc_ffi.h"
 #include "cache_image.h"
 #include "data_pager.h"
@@ -3352,8 +3353,11 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                 // 2) Reclaim WebKit extensions belonging to backgrounded/exited apps
                 // 3) Under RSS/VMA/slot pressure, proactively reclaim idle extensions / bg apps
                 {
-                    const uint64_t rssMb = HmDataPager::CurrentVmRssMb();
+                    uint64_t fileMb = 0;
+                    const uint64_t rssMb = HmDataPager::CurrentVmRssMb(&fileMb);
                     const size_t vmas = HmDataPager::CachedSelfVmaCount(rssMb < 3400);
+                    const uint64_t availMb = hm::vpm::FileDominatedRss(rssMb, fileMb, vmas)
+                        ? HmDataPager::CurrentMemAvailMb() : 0;
                     uint64_t nowNs = 0;
                     hm_guest_clock(nullptr, 0, &nowNs);
                     constexpr uint64_t kGraceNs = 15ULL * 1000000000ULL;
@@ -3433,6 +3437,7 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                         const auto vaCap = hm_query_va_slot_capacity();
                         const bool legacySlotPressure = !vaCap.sharedTextActive && s.liveProcs.size() >= 52;
                         const bool underPressure = (rssMb >= 3400 || vmas >= 46000 || legacySlotPressure);
+                        const bool deferApps = hm::vpm::CanDeferAppReclaim(vaCap, legacySlotPressure, availMb);
                         if (underPressure && victims.size() < 2) {
                             std::vector<std::tuple<int, uint64_t, uint32_t, const char *, std::string>> cands;
                             for (const auto &[pid, rec] : s.liveProcs) {
@@ -3446,8 +3451,13 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                     rec.executable.find("com.apple.WebKit.") == std::string::npos) {
                                     cands.emplace_back(0, rec.startedNs, pid, "pressure-appex", rec.executable);
                                 } else if (rec.backgroundedNs != 0 &&
-                                           (rssMb >= 3600 || vmas >= 48000) &&
+                                           (rssMb >= hm::vpm::kBackgroundRssMb ||
+                                            vmas >= hm::vpm::kBackgroundVmas) &&
                                            rec.executable.find("com.apple.WebKit.") == std::string::npos) {
+                                    // Extensions were considered above. Only defer the app itself.
+                                    if (deferApps && rec.executable.find(".app/") != std::string::npos) {
+                                        continue;
+                                    }
                                     cands.emplace_back(1, rec.backgroundedNs, pid, "pressure-bg-app", rec.executable);
                                 } else if ((rssMb >= 3700 || vmas >= 50000) &&
                                            (rec.executable.find("PosterBoard") != std::string::npos ||
