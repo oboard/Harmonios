@@ -1,6 +1,7 @@
 #include "data_pager.h"
 #include <cassert>
 #include <csignal>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
@@ -69,6 +70,8 @@ void TestReadableFileGap(const char *pack) {
 
 int main(int argc, char **argv) {
     assert(argc == 6);
+    // Load() reads this once, before the first fault in TestReadableFileGap.
+    if (setenv("HM_VERIFY_DATA_CRC", "1", 1) != 0) return 1;
     TestReadableFileGap(argv[1]);
     auto *raw = static_cast<uint8_t *>(mmap(nullptr, SPAN + PAGE, PROT_NONE,
         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
@@ -80,7 +83,15 @@ int main(int argc, char **argv) {
     munmap(base + SPAN, PAGE - prefix);
     uint8_t uuid[16]; std::memset(uuid, 0x11, 16);
     HmDataPager pager;
+    // TestReadableFileGap already populated the cache for this path.
     assert(!pager.Open(argv[1], base, SPAN, uuid, Sign, 0x180004000ULL));
+    assert(std::strcmp(pager.Error(), "cache-data-header-invalid") == 0);
+    assert(!pager.Open(argv[1], base, SPAN + PAGE, uuid, Sign));
+    assert(std::strcmp(pager.Error(), "cache-data-header-invalid") == 0);
+    uuid[0] ^= 1;
+    assert(!pager.Open(argv[1], base, SPAN, uuid, Sign));
+    assert(std::strcmp(pager.Error(), "cache-data-header-invalid") == 0);
+    uuid[0] ^= 1;
     assert(pager.Open(argv[1], base, SPAN, uuid, Sign, 0x180000000ULL));
     const auto address = reinterpret_cast<uintptr_t>(base + PAGE);
     assert(pager.Contains(address, PAGE));
@@ -95,6 +106,9 @@ int main(int argc, char **argv) {
     assert(Read(base + PAGE + 8192) == reinterpret_cast<uintptr_t>(base + 0x200));
     assert(lastKey == 2);
     assert(lastModifier == ((address & 0x0000ffffffffffffULL) | (0x1234ULL << 48)));
+    // The pager allows one retry if another thread may have loaded the page.
+    assert(pager.Fault(address));
+    assert(pager.Pages() == 1);
     assert(!pager.Fault(address));
     assert(pager.Access(address, 16, 1));
     assert(pager.Protect(address, PAGE, 4) == 2); // Never create executable memory.

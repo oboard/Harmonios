@@ -31,6 +31,11 @@
   - **可复用 XCTest 系统回归套件**（[tests/ios-xctest/run.sh](file:///Users/oboard/Development/Harmonios/tests/ios-xctest/run.sh)）：`lipo -thin arm64` 瘦身 Xcode `XCTest.framework`，`--cli` 模式 5.2s 跑完 14 项系统能力断言（`14 passed, 0 failed`）。
   - 早期 `rootfs.erofs` 被截断期间启动，`localizationswitcherd` 找不到 `zh-Hans-CN` 语言包并将 `zh-Hans-CN` 写入 `.GlobalPreferences.plist` 的 `IPLanguageDiscoveryRejectedLanguages` 导致后续启动回退英文；删除该 `.GlobalPreferences.plist` 后，重启即可按 `host_locale.json` 正常注入简体中文。
 
+### 2026-12-27 数据页索引的跨会话复用
+
+- 同一数据包第二次打开时，索引命中也核对请求的 UUID、跨度与非零期望基址。校验失败与首次打开一样返回 `cache-data-header-invalid`，不影响原有匹配会话。
+- `python3 tests/run_native_data_pager.py` 在临时目录生成五份合成夹具，运行已有原生回归。覆盖热缓存错配、单次并发重试、页保护、重定位及损坏的索引和页面。无需设备或真实固件。
+
 ### 2026-12-26 watchOS Shared-`__TEXT` 提速与崩溃定位、安装器 `no stub gap` 兜底及 1× 缩放修复（`v1001487`–`v1001492`）
 
 - **部署与验证状态（`MRT-AL10` `10.0.0.140:37269`）**：
