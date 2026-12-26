@@ -41,6 +41,14 @@
     1. 启动期 `32k` 次 `HmDataPager::Fault` `mprotect` 串行 `mmap_lock` 仍是 `BOOT_READY = 70.8–88.5s` 的最大固定开销（后续可探索启动期批量预映射热簇以减少 `mprotect` 次数）。
     2. 原生 3K `1272×2860 @3x`（364 万像素 × 3.4 渲染通道 = 1,250 万像素/帧）下 Maleoon 920C 在多通道液态玻璃滑屏时 GPU 同步等待 `sw = 8.9–15.5ms` 略超 `8.33ms` 120Hz 预算，需进一步优化 `metal2vulkan` 渲染通道合并或降低 `iPhone19,4` 液态玻璃离屏模糊开销。
 
+### 2026-12-26 Pura X Max 设置启动时的偏好服务查询
+
+- **现象**：iPhone Duo 的设置进程启动后可能卡住或退出。三份异常记录均显示 `signal=5`，退出前出现设置域 `ParkedXpc` 回复。通用占位服务会在偏好查询中返回缺少所需结果的成功消息。
+- **改动**：将 `com.apple.assistant.domain.system.settings.` 前缀的查询交给 `launchd`。服务存在时按正常方式查找，缺失时允许返回不可用。其他 `com.apple.assistant.*` 保持原有行为。此改动不提供 Siri 功能。
+- **对照**：在 `dc824ea` 上仅加入测试会收到意外的占位回复。修复后 `0x40000324` 和 `0x400000cf` 两种消息各自覆盖 5 个服务名，确认设置域转发、其他名称仍走原有路径。
+- **真机范围**：HOP-AL00、OpenHarmony 7.0.0.130、Maleoon 935，iOS 27.3。使用相同路由实现且保留本机图形与内存适配的集成包，冷开设置、进入通用、退回桌面、恢复通用、滚动与返回通过。未逐项测试设置功能。
+- **回归**：`cargo test --manifest-path runtime/Cargo.toml --lib --locked -- mach_hub::tests --test-threads=1` 通过 18 项。独立 `hmruntime` 的 `PackageHsp` 构建通过。全量运行时 464 通过、92 失败、5 忽略，失败名称与干净上游完全相同。
+
 ### 2026-12-25 Shared-`__TEXT` + Private-`__DATA` AOT 引擎真机完整桌面渲染、60fps 滑屏与 **111 并发真实 iOS 进程**压测突破（`MRT-AL10` / iOS 27.3 `24C69` / `v1001467`–`v1001469`）
 
 - **真机验证环境**：`MRT-AL10`（`10.0.0.140:37269`，Huawei Maleoon `HM_GPU`），iOS 27.3 `24C69` 主模拟器：

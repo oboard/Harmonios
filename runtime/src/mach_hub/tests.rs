@@ -961,6 +961,57 @@ fn missing_sleepd_lookup_parks_and_handles_w00t_and_sync_rpc() {
 }
 
 #[test]
+fn assistant_settings_domain_forwards_lookups_to_launchd() {
+    let hub = Arc::new(MachHub::new());
+    let mut launchd_vm = FakeVm::new();
+    let mut app_vm = FakeVm::new();
+    let launchd = make_virtual_process(1, hub.clone(), &mut launchd_vm);
+    let app = make_virtual_process(41, hub.clone(), &mut app_vm);
+    let bootstrap = "com.apple.xpc.launchd.assistant_test";
+    let recv = hub.check_in_service(&launchd, bootstrap).unwrap();
+    let send = hub.lookup_service(&app, bootstrap).unwrap();
+
+    for id in [0x4000_0324, 0x4000_00cf] {
+        for (name, forward) in [
+            ("com.apple.assistant.domain.system.settings.", true),
+            ("com.apple.assistant.domain.system.settings.test", true),
+            ("com.apple.assistant.domain.system.settings", false),
+            ("com.apple.assistant.domain.system.settingsExtra", false),
+            ("com.apple.assistant.settings", false),
+        ] {
+            let reply = app.ports.construct(0).unwrap();
+            let mut bytes = [0u8; 512];
+            let mut req = crate::xpc::XpcReplyBuilder::new_simple(&mut bytes, reply).unwrap();
+            req.put_string(b"name", name.as_bytes()).unwrap();
+            req.put_uint64(b"routine", 207).unwrap();
+            let len = req.finish().unwrap();
+            write_u32(&mut bytes, 0, 0x1513);
+            write_u32(&mut bytes, 8, send);
+            write_u32(&mut bytes, 12, reply);
+            write_u32(&mut bytes, 20, id);
+            app_vm.mem[0x400..0x400 + len].copy_from_slice(&bytes[..len]);
+            assert_eq!(
+                hub.try_route_send_with_mode(&app, 0x400, len, &[], None, true),
+                Some(0)
+            );
+
+            let request = launchd.vpm_inbox.pop_matching(&launchd.ports, recv);
+            let immediate = app.vpm_inbox.pop_matching(&app.ports, reply);
+            if forward {
+                assert!(immediate.is_none(), "unexpected parked reply for {name} ({id:#x})");
+                let msg = request.expect("launchd should receive the settings lookup");
+                assert_eq!(read_u32(&msg.bytes, 20), id);
+                assert_eq!(MachHub::extract_bootstrap_lookup_name(&msg.bytes, false), Some(name));
+            } else {
+                assert!(request.is_none(), "unrelated lookup forwarded for {name} ({id:#x})");
+                let msg = immediate.expect("other assistant lookups should still be parked");
+                assert_eq!(read_u32(&msg.bytes, 20), 0x2000_0000);
+            }
+        }
+    }
+}
+
+#[test]
 fn dasd_0x4000_0324_lookup_forwards_to_real_launchd_without_intercept() {
     let hub = Arc::new(MachHub::new());
     let mut launchd_vm = FakeVm::new();
