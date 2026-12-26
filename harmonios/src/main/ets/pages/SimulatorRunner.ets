@@ -473,8 +473,9 @@ struct SimulatorRunner {
     this.isDuoMode = true;
     this.duoHostClass = this.fitBootPanel ? 'native-wide-fold' :
       classifyHostDisplay(this.surfaceWidthPx, this.surfaceHeightPx);
-    const current = queryCurrentPosture();
-    const posture = this.fitBootPanel && current === DUO_POSTURE_HALF_FOLDED ? DUO_POSTURE_EXPANDED : current;
+    // Booting the landscape Duo panel on HOP-AL00 crops and inverts the
+    // home screen. Keep one portrait guest panel even on an expanded boot.
+    const posture = this.fitBootPanel ? DUO_POSTURE_FOLDED : queryCurrentPosture();
     const panel = resolveDuoDisplayForPosture(posture);
     this.duoFrameLandscape = panel.width > panel.height;
     this.duoPosture = posture;

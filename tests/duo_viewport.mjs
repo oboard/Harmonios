@@ -14,7 +14,15 @@ const outer = [1398, 2034];
 const inner = [2853, 2007];
 const portrait = [1264, 1848];
 const wide = [1848, 1264];
-const sequence = [portrait, [800, 1200], [1200, 1200], wide, [740.5, 515.75], portrait];
+const expanded = [1828, 2584];
+const sequence = [portrait, expanded, [800, 1200], [1200, 1200], wide, [740.5, 515.75], portrait];
+
+test('expanded boot keeps the full portrait panel centered', () => {
+  const view = fitDuoWindow(...expanded, ...outer, false);
+  assert.equal(Math.round(view.height), expanded[1]);
+  assert.equal(Math.round(view.width), Math.round(expanded[1] * outer[0] / outer[1]));
+  assert.ok((expanded[0] - view.width) / 2 < 30);
+});
 
 for (const panel of [outer, inner]) {
   for (const landscape of [false, true]) {
