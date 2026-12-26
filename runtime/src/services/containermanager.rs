@@ -548,6 +548,14 @@ impl ContainerManagerService {
         Some(strings_data_off + str_cursor)
     }
 
+    fn format_sandbox_token(path: &[u8]) -> Vec<u8> {
+        const PREFIX: &[u8] = b"0000000000000000000000000000000000000000000000000000000000000000;00;00000000;00000000;00000000;000000000000001a;com.apple.app-sandbox.read-write;01;0;";
+        let mut out = Vec::with_capacity(PREFIX.len() + path.len());
+        out.extend_from_slice(PREFIX);
+        out.extend_from_slice(path);
+        out
+    }
+
     fn build_container_set_data(
         out: &mut [u8],
         class: u64,
@@ -556,6 +564,7 @@ impl ContainerManagerService {
         path: &[u8],
         uuid: &[u8; 16],
         uuid_str: &[u8; 36],
+        out_paths: &mut Vec<Vec<u8>>,
     ) -> Option<usize> {
         if class == 1 {
             // User app bundle containers: enumerate real UUID bundles under
@@ -574,11 +583,15 @@ impl ContainerManagerService {
                     )
                 })
                 .collect();
+            for (_, _, _, _, gpath) in &found {
+                out_paths.push(gpath.as_bytes().to_vec());
+            }
             return Self::build_container_set_entries(out, class, &refs);
         }
         if class == 14 {
             return Self::build_container_set_entries(out, class, &[]);
         }
+        out_paths.push(path.to_vec());
         Self::build_container_set_entries(
             out,
             class,
@@ -599,16 +612,17 @@ impl ContainerManagerService {
         let uuid = Self::deterministic_uuid(class, identifier);
         let mut uuid_str = [0u8; 36];
         Self::format_uuid_component(&uuid, &mut uuid_str);
+        let sandbox_token = Self::format_sandbox_token(path);
 
-        let mut meta_dict_buf = [0u8; 512];
+        let mut meta_dict_buf = [0u8; 1024];
         let mut mdict = XpcDictValueBuilder::new(&mut meta_dict_buf)?;
         mdict.put_string(b"ContainerMetadataPath", path)?;
         mdict.put_bool(b"ContainerMetadataExisted", true)?;
         mdict.put_bool(b"ContainerMetadataTransient", false)?;
-        mdict.put_string(b"ContainerMetadataSandboxToken", b"")?;
+        mdict.put_string(b"ContainerMetadataSandboxToken", &sandbox_token)?;
         let mdict_len = mdict.finish();
 
-        let mut container_dict_buf = [0u8; 1536];
+        let mut container_dict_buf = [0u8; 2560];
         let mut cdict = XpcDictValueBuilder::new(&mut container_dict_buf)?;
         cdict.put_uint64(b"ContainerClass", class)?;
         cdict.put_string(b"ContainerIdentifier", identifier)?;
@@ -618,11 +632,11 @@ impl ContainerManagerService {
         cdict.put_string(b"ContainerMetadataPath", path)?;
         cdict.put_bool(b"ContainerMetadataExisted", true)?;
         cdict.put_bool(b"ContainerMetadataTransient", false)?;
-        cdict.put_string(b"ContainerMetadataSandboxToken", b"")?;
+        cdict.put_string(b"ContainerMetadataSandboxToken", &sandbox_token)?;
         cdict.put_raw_value(b"ContainerMetadata", &meta_dict_buf[..mdict_len])?;
         let cdict_len = cdict.finish();
 
-        let mut arr_buf = [0u8; 1600];
+        let mut arr_buf = [0u8; 2688];
         let mut arr = XpcArrayValueBuilder::new(&mut arr_buf)?;
         arr.push_raw_value(&container_dict_buf[..cdict_len])?;
         let arr_len = arr.finish();
@@ -637,12 +651,17 @@ impl ContainerManagerService {
         builder.put_bool(b"ReplyExisted", true)?;
         builder.put_string(b"ReplyPath", path)?;
         builder.put_uuid(b"UUID", &uuid)?;
-        builder.put_string(b"ReplySandboxToken", b"")?;
+        builder.put_string(b"ReplySandboxToken", &sandbox_token)?;
         if cmd == 39 {
             // container_query_execute (Command 39) reads ReplyContainerSet as a
             // packed binary `xpc_data` (`container_object_set_t`), plus
-            // ReplyFlags and ReplyGeneration.
+            // ReplyContainerTokens (array of sandbox extension strings, one per
+            // container entry), ReplyFlags, and ReplyGeneration.
+            // Without ReplyContainerTokens, `container_copy_sandbox_token()`
+            // returns NULL and callers like `SafariCore` (`kbd` / `MobileSafari`)
+            // crash in `sandbox_extension_consume(NULL) -> strcmp(NULL)`.
             let mut set_buf = [0u8; 6144];
+            let mut entry_paths: Vec<Vec<u8>> = Vec::new();
             let set_len = Self::build_container_set_data(
                 &mut set_buf,
                 class,
@@ -651,10 +670,20 @@ impl ContainerManagerService {
                 path,
                 &uuid,
                 &uuid_str,
+                &mut entry_paths,
             )?;
+            let mut tokens_buf = vec![0u8; 16384];
+            let mut tokens_arr = XpcArrayValueBuilder::new(&mut tokens_buf)?;
+            for ep in &entry_paths {
+                let tok = Self::format_sandbox_token(ep);
+                tokens_arr.push_string(&tok)?;
+            }
+            let tokens_len = tokens_arr.finish();
+
             builder.put_uint64(b"ReplyGeneration", 1)?;
             builder.put_uint64(b"ReplyFlags", 0)?;
             builder.put_data(b"ReplyContainerSet", &set_buf[..set_len])?;
+            builder.put_raw_value(b"ReplyContainerTokens", &tokens_buf[..tokens_len])?;
         } else {
             builder.put_raw_value(b"ReplyContainersArray", &arr_buf[..arr_len])?;
         }
@@ -830,7 +859,7 @@ mod tests {
 
     #[test]
     fn containermanager_reply_round_trips_through_xpc_decoder() {
-        let mut buf = [0u8; 1096];
+        let mut buf = [0u8; 4096];
         let len = ContainerManagerService::build_reply(
             &mut buf,
             0x1203,
@@ -872,7 +901,7 @@ mod tests {
 
     #[test]
     fn containermanager_cmd39_query_reply_round_trips_through_xpc_decoder() {
-        let mut buf = [0u8; 1096];
+        let mut buf = [0u8; 4096];
         let len = ContainerManagerService::build_reply(
             &mut buf,
             0x1503,
@@ -891,6 +920,18 @@ mod tests {
         assert_eq!(set.kind, crate::xpc::XPC_TYPE_DATA);
         assert_eq!(word(set.body, 0x08), Some(1));
         assert_eq!(set.body[0x18 + 0x10], 13);
+
+        let tokens = XpcDecoder::dictionary_get(root, b"ReplyContainerTokens")
+            .expect("ReplyContainerTokens");
+        assert_eq!(tokens.kind, XPC_TYPE_ARRAY);
+        assert_eq!(tokens.count, 1);
+        let mut cursor = 0;
+        let mut budget = 64;
+        let tok0 = XpcDecoder::parse_value(tokens.body, &mut cursor, 0, &mut budget).expect("tok0");
+        assert_eq!(tok0.kind, XPC_TYPE_STRING);
+        let tok_str = std::str::from_utf8(tok0.body.strip_suffix(b"\0").unwrap()).unwrap();
+        assert!(tok_str.contains("com.apple.app-sandbox.read-write"));
+        assert!(tok_str.ends_with("/HarmoniosData/SystemGroupContainers/systemgroup.com.apple.lsd.iconscache"));
     }
 
     #[test]
