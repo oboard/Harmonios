@@ -57,6 +57,7 @@ import {
   FALLBACK_IPSW_FIRMWARES,
   FALLBACK_WATCH_FIRMWARES,
   fetchIpswFirmwares,
+  filterSupportedIpswFirmwares,
   formatIpswOsName,
   formatIpswSize,
   formatIpswTitle,
@@ -154,7 +155,7 @@ struct Index {
   @State ipswPickerVisible: boolean = false;
   @State dlSnap: IpswDownloadSnapshot = ipswDownloader.getSnapshot();
   @State ipswDeviceId: string = 'iPhone14,8';
-  @State ipswList: IpswFirmwareItem[] = FALLBACK_IPSW_FIRMWARES;
+  @State ipswList: IpswFirmwareItem[] = filterSupportedIpswFirmwares(FALLBACK_IPSW_FIRMWARES);
   @State ipswLoading: boolean = false;
   @State ipswFromNetwork: boolean = false;
   @State ipswError: string = '';

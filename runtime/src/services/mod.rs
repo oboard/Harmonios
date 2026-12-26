@@ -7,6 +7,7 @@ pub mod locationd;
 pub mod logd;
 pub mod mobilegestalt;
 pub mod notification_center;
+pub mod profile;
 pub mod runningboard;
 pub mod system_service;
 pub mod timed;

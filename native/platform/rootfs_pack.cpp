@@ -342,6 +342,21 @@ std::shared_ptr<MountedErofs> GetMountedErofs(const char *iosRoot) {
     mounted->buildTime = sb.buildTime;
     mounted->totalInos = sb.inos;
 
+    const uint64_t expectedBytes = static_cast<uint64_t>(sb.blocks) * mounted->blkSize;
+    if (mounted->metaBaseOff >= mounted->fileSize ||
+        (expectedBytes > 0 && mounted->fileSize < expectedBytes)) {
+#if defined(__OHOS__)
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosFiles",
+            "Truncated EROFS image: %{public}s size=%{public}llu expected=%{public}llu metaOff=%{public}llu",
+            erofsPath.c_str(),
+            static_cast<unsigned long long>(mounted->fileSize),
+            static_cast<unsigned long long>(expectedBytes),
+            static_cast<unsigned long long>(mounted->metaBaseOff));
+#endif
+        gMissingRoots.insert(root);
+        return nullptr;
+    }
+
     if (mounted->metaBaseOff < mounted->fileSize) {
         const uint64_t pageMask = static_cast<uint64_t>(std::max<long>(4096L, sysconf(_SC_PAGESIZE))) - 1;
         const uint64_t mapOff = mounted->metaBaseOff & ~pageMask;
