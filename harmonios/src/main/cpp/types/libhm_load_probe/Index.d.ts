@@ -115,6 +115,8 @@ export interface RuntimeExports {
   destroyProjectedWindow?: (handle: number) => boolean;
   setActiveProjectedWindow?: (handle: number) => boolean;
   openIosSimulatorApp?: (bundleId: string) => boolean;
+  setIosSimulatorBattery?: (percent: number, charging: boolean, external: boolean) => boolean;
+  setIosSimulatorCellular?: (inService: boolean, bars: number, dataNetworkType: number, carrierName: string) => boolean;
   setIosSimulatorLocation?: (
     lat: number, lon: number, alt: number, accuracy: number, speed: number, course: number,
     timestampMs: number, city: string, state: string, country: string, countryCode: string,

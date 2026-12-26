@@ -927,6 +927,24 @@ extern "C" void hm_hw_log_str(const char *msg)
     }
 }
 
+namespace {
+std::atomic<bool> gHostWifiPowered {true};
+std::atomic<bool> gHostWifiAssociated {false};
+std::atomic<int32_t> gHostWifiRssi {-55};
+
+std::atomic<uint32_t> gHostBatteryPercent {100};
+std::atomic<bool> gHostBatteryCharging {false};
+std::atomic<bool> gHostBatteryExternal {false};
+
+std::mutex gHostCellMutex;
+bool gHostCellInService = false;
+uint32_t gHostCellBars = 0;
+uint32_t gHostCellDataType = 0;
+std::string gHostCellCarrier;
+} // namespace
+
+extern "C" void hm_iokit_set_battery(uint32_t percent, bool charging, bool external);
+
 void hm_vpm_hw_set_wifi_report(
     bool powered,
     bool associated,
@@ -937,6 +955,9 @@ void hm_vpm_hw_set_wifi_report(
     const char *ssid,
     const uint8_t *bssid6)
 {
+    gHostWifiPowered.store(powered, std::memory_order_release);
+    gHostWifiAssociated.store(associated, std::memory_order_release);
+    gHostWifiRssi.store(rssi, std::memory_order_release);
     const size_t ssidLen = ssid ? std::strlen(ssid) : 0;
     hm_wifi_set_report(
         powered,
@@ -948,6 +969,55 @@ void hm_vpm_hw_set_wifi_report(
         reinterpret_cast<const uint8_t *>(ssid),
         ssidLen,
         bssid6);
+}
+
+void hm_vpm_hw_get_wifi_status(bool *outPowered, bool *outAssociated, int32_t *outRssi)
+{
+    if (outPowered) *outPowered = gHostWifiPowered.load(std::memory_order_acquire);
+    if (outAssociated) *outAssociated = gHostWifiAssociated.load(std::memory_order_acquire);
+    if (outRssi) *outRssi = gHostWifiRssi.load(std::memory_order_acquire);
+}
+
+void hm_vpm_hw_set_battery(uint32_t percent, bool charging, bool external)
+{
+    const uint32_t clamped = std::max<uint32_t>(1u, std::min<uint32_t>(100u, percent));
+    gHostBatteryPercent.store(clamped, std::memory_order_release);
+    gHostBatteryCharging.store(charging, std::memory_order_release);
+    gHostBatteryExternal.store(external, std::memory_order_release);
+    hm_iokit_set_battery(clamped, charging, external);
+}
+
+void hm_vpm_hw_get_battery(uint32_t *outPercent, bool *outCharging, bool *outExternal)
+{
+    if (outPercent) *outPercent = gHostBatteryPercent.load(std::memory_order_acquire);
+    if (outCharging) *outCharging = gHostBatteryCharging.load(std::memory_order_acquire);
+    if (outExternal) *outExternal = gHostBatteryExternal.load(std::memory_order_acquire);
+}
+
+void hm_vpm_hw_set_cellular(
+    bool inService,
+    uint32_t bars,
+    uint32_t dataNetworkType,
+    const char *carrierName)
+{
+    std::lock_guard<std::mutex> lock(gHostCellMutex);
+    gHostCellInService = inService;
+    gHostCellBars = std::min<uint32_t>(4u, bars);
+    gHostCellDataType = dataNetworkType;
+    gHostCellCarrier = carrierName ? carrierName : "";
+}
+
+void hm_vpm_hw_get_cellular(
+    bool *outInService,
+    uint32_t *outBars,
+    uint32_t *outDataNetworkType,
+    std::string &outCarrier)
+{
+    std::lock_guard<std::mutex> lock(gHostCellMutex);
+    if (outInService) *outInService = gHostCellInService;
+    if (outBars) *outBars = gHostCellBars;
+    if (outDataNetworkType) *outDataNetworkType = gHostCellDataType;
+    outCarrier = gHostCellCarrier;
 }
 
 void hm_vpm_hw_set_wifi_scan_lines(const char *lines, size_t len)

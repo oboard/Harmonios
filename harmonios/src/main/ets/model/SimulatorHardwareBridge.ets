@@ -1,9 +1,11 @@
 import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
+import { batteryInfo, BusinessError, commonEventManager } from '@kit.BasicServicesKit';
 import { access, ble, connection, wifiManager } from '@kit.ConnectivityKit';
 import { geoLocationManager } from '@kit.LocationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { sensor } from '@kit.SensorServiceKit';
+import { radio } from '@kit.TelephonyKit';
 
 const DOMAIN = 0x484d;
 const TAG = 'HarmoniosHwBridge';
@@ -23,6 +25,19 @@ export interface HardwarePermissionState {
   cameraGranted: boolean;
   bluetoothCbState: number;
   bluetoothPoweredOn: boolean;
+}
+
+export interface HostBatteryState {
+  percent: number;
+  charging: boolean;
+  external: boolean;
+}
+
+export interface HostCellularState {
+  inService: boolean;
+  bars: number;
+  dataNetworkType: number;
+  carrierName: string;
 }
 
 export interface HostLocationFix {
@@ -73,6 +88,11 @@ class SimulatorHardwareBridgeImpl {
   private btCbState: number = CB_STATE_POWERED_ON;
   private btPoweredOn: boolean = true;
   private btListener: BluetoothStateListener | undefined = undefined;
+  private statusTelemetryTimer: number = -1;
+  private statusTelemetryActive: boolean = false;
+  private batteryEventSubscriber: commonEventManager.CommonEventSubscriber | undefined = undefined;
+  private batteryListener: ((state: HostBatteryState) => void) | undefined = undefined;
+  private cellularListener: ((state: HostCellularState) => void) | undefined = undefined;
   private btSubscribed: boolean = false;
   private btLeAdvListener: BtLeAdvListener | undefined = undefined;
   private btClassicListener: BtClassicDeviceListener | undefined = undefined;
@@ -774,6 +794,160 @@ class SimulatorHardwareBridgeImpl {
     this.btCbState = CB_STATE_POWERED_ON;
     this.btPoweredOn = true;
     this.btListener?.(this.btCbState, this.btPoweredOn);
+  }
+
+  startStatusTelemetryObserver(
+    onBattery: (state: HostBatteryState) => void,
+    onCellular: (state: HostCellularState) => void
+  ): void {
+    this.statusTelemetryActive = true;
+    this.batteryListener = onBattery;
+    this.cellularListener = onCellular;
+    this.sampleHostStatusTelemetry();
+    this.startBatteryCommonEventSubscriber();
+    if (this.statusTelemetryTimer === -1) {
+      this.statusTelemetryTimer = setInterval(() => {
+        this.sampleHostStatusTelemetry();
+      }, 3000);
+    }
+  }
+
+  stopStatusTelemetryObserver(): void {
+    this.statusTelemetryActive = false;
+    this.batteryListener = undefined;
+    this.cellularListener = undefined;
+    if (this.statusTelemetryTimer !== -1) {
+      clearInterval(this.statusTelemetryTimer);
+      this.statusTelemetryTimer = -1;
+    }
+    const sub = this.batteryEventSubscriber;
+    this.batteryEventSubscriber = undefined;
+    if (sub) {
+      try {
+        commonEventManager.unsubscribe(sub, (err: BusinessError) => {
+          if (err) {
+            hilog.warn(DOMAIN, TAG, 'commonEventManager.unsubscribe failed: %{public}s',
+              err.message ?? String(err));
+          }
+        });
+      } catch (err) {
+        hilog.warn(DOMAIN, TAG, 'commonEventManager.unsubscribe threw: %{public}s', String(err));
+      }
+    }
+  }
+
+  private startBatteryCommonEventSubscriber(): void {
+    if (this.batteryEventSubscriber) {
+      return;
+    }
+    try {
+      const subscribeInfo: commonEventManager.CommonEventSubscribeInfo = {
+        events: [
+          commonEventManager.Support.COMMON_EVENT_BATTERY_CHANGED,
+          commonEventManager.Support.COMMON_EVENT_POWER_CONNECTED,
+          commonEventManager.Support.COMMON_EVENT_POWER_DISCONNECTED,
+        ],
+      };
+      commonEventManager.createSubscriber(
+        subscribeInfo,
+        (err: BusinessError, subscriber: commonEventManager.CommonEventSubscriber) => {
+          if (err || !subscriber) {
+            hilog.warn(DOMAIN, TAG, 'createSubscriber for battery events failed: %{public}s',
+              err?.message ?? String(err));
+            return;
+          }
+          if (!this.statusTelemetryActive) {
+            return;
+          }
+          this.batteryEventSubscriber = subscriber;
+          try {
+            commonEventManager.subscribe(
+              subscriber,
+              (subErr: BusinessError, _data: commonEventManager.CommonEventData) => {
+                if (subErr) {
+                  hilog.warn(DOMAIN, TAG, 'battery commonEvent callback error: %{public}s',
+                    subErr.message ?? String(subErr));
+                  return;
+                }
+                this.sampleHostStatusTelemetry();
+              }
+            );
+          } catch (subCatchErr) {
+            hilog.warn(DOMAIN, TAG, 'commonEventManager.subscribe failed: %{public}s', String(subCatchErr));
+          }
+        }
+      );
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'startBatteryCommonEventSubscriber failed: %{public}s', String(err));
+    }
+  }
+
+  private sampleHostStatusTelemetry(): void {
+    // 1. Real host battery level & charging status via @kit.BasicServicesKit
+    try {
+      const soc = Math.max(1, Math.min(100, Math.round(batteryInfo.batterySOC)));
+      const chg = batteryInfo.chargingStatus === batteryInfo.BatteryChargeState.ENABLE ||
+        batteryInfo.chargingStatus === batteryInfo.BatteryChargeState.FULL;
+      const ext = batteryInfo.pluggedType !== batteryInfo.BatteryPluggedType.NONE;
+      this.batteryListener?.({ percent: soc, charging: chg, external: ext });
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'batteryInfo sample failed: %{public}s', String(err));
+    }
+
+    // 2. Real host cellular signal bars, network type (5G/4G/3G/2G), and carrier name
+    this.sampleHostCellularAsync().catch(() => {});
+  }
+
+  private async sampleHostCellularAsync(): Promise<void> {
+    if (!this.cellularListener) {
+      return;
+    }
+    try {
+      let slotId = 0;
+      try {
+        slotId = await radio.getPrimarySlotId();
+      } catch (_) {
+        slotId = 0;
+      }
+      const netState = await radio.getNetworkState(slotId);
+      const inService = netState.regState === radio.RegState.REG_STATE_IN_SERVICE;
+      const carrier = (netState.shortOperatorName && netState.shortOperatorName.length > 0)
+        ? netState.shortOperatorName
+        : (netState.longOperatorName ?? '');
+      let bars = 0;
+      let dataType = 0;
+      try {
+        const sigs = await radio.getSignalInformation(slotId);
+        if (sigs && sigs.length > 0) {
+          const sig = sigs[0];
+          bars = Math.max(0, Math.min(4, Math.round(sig.signalLevel ?? 0)));
+          // Map HarmonyOS NetworkType -> Apple STTelephonyStatusDomainDataNetworkType
+          // (6=5G, 5=LTE/4G, 4=3G, 2=2G/EDGE, 0=None)
+          const nt = sig.signalType;
+          if (nt === radio.NetworkType.NETWORK_TYPE_NR) {
+            dataType = 6;
+          } else if (nt === radio.NetworkType.NETWORK_TYPE_LTE) {
+            dataType = 5;
+          } else if (
+            nt === radio.NetworkType.NETWORK_TYPE_WCDMA ||
+            nt === radio.NetworkType.NETWORK_TYPE_TDSCDMA ||
+            nt === radio.NetworkType.NETWORK_TYPE_CDMA
+          ) {
+            dataType = 4;
+          } else if (nt === radio.NetworkType.NETWORK_TYPE_GSM) {
+            dataType = 2;
+          }
+        }
+      } catch (_) {}
+      this.cellularListener?.({
+        inService,
+        bars,
+        dataNetworkType: dataType,
+        carrierName: carrier
+      });
+    } catch (_) {
+      // Gracefully ignore on Wi-Fi-only devices or missing SIM
+    }
   }
 
   private updateBluetoothFromHostState(state: access.BluetoothState): void {

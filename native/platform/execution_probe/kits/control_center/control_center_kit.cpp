@@ -4,6 +4,11 @@
 #include "../../../vpm_hardware_bridge.h"
 #include "hm_log.h"
 
+#include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <vector>
+
 extern "C" {
 float hm_iokit_get_display_brightness();
 void hm_iokit_set_display_brightness(float brightness);
@@ -30,7 +35,14 @@ struct ControlCenterKitState {
     bool mruVolumeCtrlInstalled = false;
     bool mruVolumeVcInstalled = false;
     bool avSysCtrlInstalled = false;
+    bool statusDomainsInstalled = false;
     bool bundleHookInstalled = false;
+    void *origStatusDomainData = nullptr;
+    void *origStatusDomainObserve = nullptr;
+    void *origStatusDomainInvalidate = nullptr;
+    void *clsWifiDomain = nullptr;
+    void *clsBatteryDomain = nullptr;
+    void *clsTelephonyDomain = nullptr;
     void *origDisplaySliderDidChange = nullptr;
     void *origDisplaySetBacklight = nullptr;
     void *origCellularButtonTapped = nullptr;
@@ -40,6 +52,34 @@ struct ControlCenterKitState {
     void *origMruSliderDidChange = nullptr;
     void *origBundleLoad = nullptr;
     void *origBundleLoadError = nullptr;
+
+    struct DomainObserver {
+        void *domain = nullptr;
+        void *block = nullptr;
+    };
+
+    std::atomic<void *> blockCopyFn{nullptr};
+    std::mutex observerMu;
+    std::vector<DomainObserver> wifiObservers;
+    std::vector<DomainObserver> batteryObservers;
+    std::vector<DomainObserver> telephonyObservers;
+    std::atomic<bool> statusTimerInstalled{false};
+
+    bool hasLastWifi = false;
+    bool lastWifiActive = false;
+    uint64_t lastWifiBars = 0;
+
+    bool hasLastBattery = false;
+    uint32_t lastBatteryPercent = 0;
+    bool lastBatteryCharging = false;
+    bool lastBatteryExternal = false;
+
+    bool hasLastTelephony = false;
+    bool lastTelActive = false;
+    bool lastTelAirplane = false;
+    uint32_t lastTelBars = 0;
+    uint32_t lastTelDataType = 0;
+    std::string lastTelCarrier;
 };
 
 PerGuestState<ControlCenterKitState> gCcState;
@@ -48,7 +88,7 @@ bool AllControlCenterHooksInstalled(const ControlCenterKitState &st) {
     return st.wifiMonInstalled && st.radiosInstalled && st.cellularInstalled &&
            st.displayInstalled && st.volumeDsInstalled && st.volumeRouteDsInstalled &&
            st.volumeCtrlInstalled && st.mruVolumeCtrlInstalled &&
-           st.mruVolumeVcInstalled && st.avSysCtrlInstalled;
+           st.mruVolumeVcInstalled && st.avSysCtrlInstalled && st.statusDomainsInstalled;
 }
 
 bool HookReturnTrue(void *, void *) { return true; }
@@ -96,6 +136,462 @@ bool HookBundleLoadError(void *self, void *cmd, void **errOut) {
         InstallBluetoothKit(calls);
     }
     return ok;
+}
+
+// ---- SystemStatus.framework host telemetry passthrough (Status Bar) ----
+void AutoreleaseGuestObj(GuestSceneCalls &calls, void *obj) {
+    if (!obj) return;
+    if (void *arImp = calls.lookup(obj, "autorelease")) {
+        using Msg0 = void *(*)(void *, void *);
+        reinterpret_cast<Msg0>(arImp)(obj, calls.selector("autorelease"));
+    }
+}
+
+void InvokeDataBlock(void *block, void *data) {
+    if (!block || !data) return;
+    InvokeBlockVoidPtr(block, data);
+}
+
+void *BuildHostWifiStatusData(GuestSceneCalls &calls) {
+    void *cls = calls.getClass("STMutableWifiStatusDomainData");
+    if (!cls) return nullptr;
+    using Msg0 = void *(*)(void *, void *);
+    void *allocImp = calls.lookup(cls, "alloc");
+    if (!allocImp) return nullptr;
+    void *obj = reinterpret_cast<Msg0>(allocImp)(cls, calls.selector("alloc"));
+    if (!obj) return nullptr;
+    if (void *initImp = calls.lookup(obj, "init")) {
+        obj = reinterpret_cast<Msg0>(initImp)(obj, calls.selector("init"));
+    }
+    if (!obj) return nullptr;
+
+    bool powered = true, associated = false;
+    int32_t rssi = -55;
+    hm_vpm_hw_get_wifi_status(&powered, &associated, &rssi);
+    const bool active = powered && associated && hm_iokit_get_wifi_enabled() && !hm_iokit_get_airplane_mode();
+    uint64_t bars = 0;
+    if (active) {
+        if (rssi >= -55) bars = 3;
+        else if (rssi >= -70) bars = 2;
+        else bars = 1;
+    }
+    using SetBool = void (*)(void *, void *, bool);
+    using SetU64 = void (*)(void *, void *, uint64_t);
+    if (void *imp = calls.lookup(obj, "setWifiActive:")) {
+        reinterpret_cast<SetBool>(imp)(obj, calls.selector("setWifiActive:"), active);
+    }
+    if (void *imp = calls.lookup(obj, "setSignalStrengthBars:")) {
+        reinterpret_cast<SetU64>(imp)(obj, calls.selector("setSignalStrengthBars:"), bars);
+    }
+    AutoreleaseGuestObj(calls, obj);
+    return obj;
+}
+
+void *BuildHostBatteryStatusData(GuestSceneCalls &calls) {
+    void *cls = calls.getClass("STMutableBatteryStatusDomainData");
+    if (!cls) return nullptr;
+    using Msg0 = void *(*)(void *, void *);
+    void *allocImp = calls.lookup(cls, "alloc");
+    if (!allocImp) return nullptr;
+    void *obj = reinterpret_cast<Msg0>(allocImp)(cls, calls.selector("alloc"));
+    if (!obj) return nullptr;
+    if (void *initImp = calls.lookup(obj, "init")) {
+        obj = reinterpret_cast<Msg0>(initImp)(obj, calls.selector("init"));
+    }
+    if (!obj) return nullptr;
+
+    uint32_t percent = 100;
+    bool charging = false, external = false;
+    hm_vpm_hw_get_battery(&percent, &charging, &external);
+    // STBatteryStatusDomainChargingState: 0=None, 1=Charging, 2=NotCharging(plugged)
+    const uint64_t chgState = charging ? 1u : (external ? 2u : 0u);
+    using SetBool = void (*)(void *, void *, bool);
+    using SetU64 = void (*)(void *, void *, uint64_t);
+    if (void *imp = calls.lookup(obj, "setPercentCharge:")) {
+        reinterpret_cast<SetU64>(imp)(obj, calls.selector("setPercentCharge:"), percent);
+    }
+    if (void *imp = calls.lookup(obj, "setChargingState:")) {
+        reinterpret_cast<SetU64>(imp)(obj, calls.selector("setChargingState:"), chgState);
+    }
+    if (void *imp = calls.lookup(obj, "setBatterySaverModeActive:")) {
+        reinterpret_cast<SetBool>(imp)(obj, calls.selector("setBatterySaverModeActive:"), false);
+    }
+    AutoreleaseGuestObj(calls, obj);
+    return obj;
+}
+
+void *BuildHostTelephonyStatusData(GuestSceneCalls &calls) {
+    void *cls = calls.getClass("STMutableTelephonyStatusDomainData");
+    if (!cls) return nullptr;
+    using Msg0 = void *(*)(void *, void *);
+    void *allocImp = calls.lookup(cls, "alloc");
+    if (!allocImp) return nullptr;
+    void *obj = reinterpret_cast<Msg0>(allocImp)(cls, calls.selector("alloc"));
+    if (!obj) return nullptr;
+    if (void *initImp = calls.lookup(obj, "init")) {
+        obj = reinterpret_cast<Msg0>(initImp)(obj, calls.selector("init"));
+    }
+    if (!obj) return nullptr;
+
+    bool inService = false;
+    uint32_t bars = 0, dataType = 0;
+    std::string carrier;
+    hm_vpm_hw_get_cellular(&inService, &bars, &dataType, carrier);
+    const bool airplane = hm_iokit_get_airplane_mode();
+    const bool active = inService && !airplane && hm_iokit_get_cellular_enabled();
+
+    using SetBool = void (*)(void *, void *, bool);
+    using SetU64 = void (*)(void *, void *, uint64_t);
+    using SetObj = void (*)(void *, void *, void *);
+
+    if (void *imp = calls.lookup(obj, "setCellularRadioCapabilityEnabled:")) {
+        reinterpret_cast<SetBool>(imp)(obj, calls.selector("setCellularRadioCapabilityEnabled:"), !airplane);
+    }
+    if (void *imp = calls.lookup(obj, "setRadioModuleDead:")) {
+        reinterpret_cast<SetBool>(imp)(obj, calls.selector("setRadioModuleDead:"), false);
+    }
+
+    if (void *simCls = calls.getClass("STMutableTelephonyStatusDomainSIMInfo")) {
+        if (void *simAlloc = calls.lookup(simCls, "alloc")) {
+            void *sim = reinterpret_cast<Msg0>(simAlloc)(simCls, calls.selector("alloc"));
+            if (sim) {
+                if (void *simInit = calls.lookup(sim, "init")) {
+                    sim = reinterpret_cast<Msg0>(simInit)(sim, calls.selector("init"));
+                }
+            }
+            if (sim) {
+                if (void *imp = calls.lookup(sim, "setSIMPresent:")) {
+                    reinterpret_cast<SetBool>(imp)(sim, calls.selector("setSIMPresent:"), active);
+                }
+                // STTelephonyStatusDomainServiceState: 2 = InService, 1 = Searching, 0 = NoService
+                const uint64_t svcState = active ? 2u : 0u;
+                if (void *imp = calls.lookup(sim, "setServiceState:")) {
+                    reinterpret_cast<SetU64>(imp)(sim, calls.selector("setServiceState:"), svcState);
+                }
+                if (void *imp = calls.lookup(sim, "setCellularServiceState:")) {
+                    reinterpret_cast<SetU64>(imp)(sim, calls.selector("setCellularServiceState:"), svcState);
+                }
+                if (void *imp = calls.lookup(sim, "setSignalStrengthBars:")) {
+                    reinterpret_cast<SetU64>(imp)(sim, calls.selector("setSignalStrengthBars:"), active ? bars : 0u);
+                }
+                if (void *imp = calls.lookup(sim, "setMaxSignalStrengthBars:")) {
+                    reinterpret_cast<SetU64>(imp)(sim, calls.selector("setMaxSignalStrengthBars:"), 4u);
+                }
+                if (void *imp = calls.lookup(sim, "setDataNetworkType:")) {
+                    reinterpret_cast<SetU64>(imp)(sim, calls.selector("setDataNetworkType:"), active ? dataType : 0u);
+                }
+                if (active && !carrier.empty()) {
+                    if (void *nsCarrier = Utf8ToGuestString(calls, carrier.c_str())) {
+                        if (void *imp = calls.lookup(sim, "setServiceDescription:")) {
+                            reinterpret_cast<SetObj>(imp)(sim, calls.selector("setServiceDescription:"), nsCarrier);
+                        }
+                    }
+                }
+                if (void *imp = calls.lookup(obj, "setSIMOneInfo:")) {
+                    reinterpret_cast<SetObj>(imp)(obj, calls.selector("setSIMOneInfo:"), sim);
+                }
+                AutoreleaseGuestObj(calls, sim);
+            }
+        }
+    }
+    AutoreleaseGuestObj(calls, obj);
+    return obj;
+}
+
+enum class StatusDomainKind {
+    None,
+    Wifi,
+    Battery,
+    Telephony,
+};
+
+StatusDomainKind ClassifyStatusDomain(GuestSceneCalls &calls, void *self) {
+    auto &st = gCcState.current();
+    if (!self) return StatusDomainKind::None;
+    using Msg0 = void *(*)(void *, void *);
+    void *clsImp = calls.lookup(self, "class");
+    if (!clsImp) return StatusDomainKind::None;
+    void *selfCls = reinterpret_cast<Msg0>(clsImp)(self, calls.selector("class"));
+    if (!selfCls) return StatusDomainKind::None;
+    if (st.clsWifiDomain && selfCls == st.clsWifiDomain) {
+        return StatusDomainKind::Wifi;
+    }
+    if (st.clsBatteryDomain && selfCls == st.clsBatteryDomain) {
+        return StatusDomainKind::Battery;
+    }
+    if (st.clsTelephonyDomain && selfCls == st.clsTelephonyDomain) {
+        return StatusDomainKind::Telephony;
+    }
+    return StatusDomainKind::None;
+}
+
+void *CopyObserverBlock(ControlCenterKitState &st, GuestSceneCalls &calls, void *block) {
+    if (!block) return nullptr;
+    void *copyFn = st.blockCopyFn.load(std::memory_order_acquire);
+    if (!copyFn) {
+        uint64_t addr = GuestObjcRuntimeSymbol("__Block_copy");
+        if (!addr) addr = GuestObjcRuntimeSymbol("_Block_copy");
+        if (addr) {
+            copyFn = reinterpret_cast<void *>(
+                hm_pac_sign_pointer(hm_pac_strip_instruction(addr), 0, 0));
+            st.blockCopyFn.store(copyFn, std::memory_order_release);
+        }
+    }
+    if (copyFn) {
+        using CopyFn = void *(*)(const void *);
+        SyncCurrentGuestX18();
+        if (void *copied = reinterpret_cast<CopyFn>(copyFn)(block)) {
+            return copied;
+        }
+    }
+    if (void *copyImp = calls.lookup(block, "copy")) {
+        using Msg0 = void *(*)(void *, void *);
+        if (void *copied = reinterpret_cast<Msg0>(copyImp)(block, calls.selector("copy"))) {
+            return copied;
+        }
+    }
+    return block;
+}
+
+void PollAndPushStatusDomains(GuestSceneCalls &calls) {
+    auto &st = gCcState.current();
+
+    std::vector<void *> wifiObs;
+    std::vector<void *> batteryObs;
+    std::vector<void *> telObs;
+    {
+        std::lock_guard<std::mutex> lock(st.observerMu);
+        wifiObs.reserve(st.wifiObservers.size());
+        for (const auto &o : st.wifiObservers) wifiObs.push_back(o.block);
+        batteryObs.reserve(st.batteryObservers.size());
+        for (const auto &o : st.batteryObservers) batteryObs.push_back(o.block);
+        telObs.reserve(st.telephonyObservers.size());
+        for (const auto &o : st.telephonyObservers) telObs.push_back(o.block);
+    }
+
+    if (!wifiObs.empty()) {
+        bool powered = true, associated = false;
+        int32_t rssi = -55;
+        hm_vpm_hw_get_wifi_status(&powered, &associated, &rssi);
+        const bool active = powered && associated && hm_iokit_get_wifi_enabled() && !hm_iokit_get_airplane_mode();
+        uint64_t bars = 0;
+        if (active) {
+            if (rssi >= -55) bars = 3;
+            else if (rssi >= -70) bars = 2;
+            else bars = 1;
+        }
+        if (!st.hasLastWifi || active != st.lastWifiActive || bars != st.lastWifiBars) {
+            st.hasLastWifi = true;
+            st.lastWifiActive = active;
+            st.lastWifiBars = bars;
+            if (void *data = BuildHostWifiStatusData(calls)) {
+                for (void *blk : wifiObs) {
+                    if (blk) InvokeDataBlock(blk, data);
+                }
+            }
+        }
+    }
+
+    if (!batteryObs.empty()) {
+        uint32_t percent = 100;
+        bool charging = false, external = false;
+        hm_vpm_hw_get_battery(&percent, &charging, &external);
+        if (!st.hasLastBattery || percent != st.lastBatteryPercent ||
+            charging != st.lastBatteryCharging || external != st.lastBatteryExternal) {
+            st.hasLastBattery = true;
+            st.lastBatteryPercent = percent;
+            st.lastBatteryCharging = charging;
+            st.lastBatteryExternal = external;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCC",
+                "Push battery status -> pct=%{public}u chg=%{public}d ext=%{public}d (obs=%{public}zu)",
+                percent, charging ? 1 : 0, external ? 1 : 0, batteryObs.size());
+            if (void *data = BuildHostBatteryStatusData(calls)) {
+                for (void *blk : batteryObs) {
+                    if (blk) InvokeDataBlock(blk, data);
+                }
+            }
+        }
+    }
+
+    if (!telObs.empty()) {
+        bool inService = false;
+        uint32_t bars = 0, dataType = 0;
+        std::string carrier;
+        hm_vpm_hw_get_cellular(&inService, &bars, &dataType, carrier);
+        const bool airplane = hm_iokit_get_airplane_mode();
+        const bool active = inService && !airplane && hm_iokit_get_cellular_enabled();
+        const uint32_t effBars = active ? bars : 0u;
+        const uint32_t effDataType = active ? dataType : 0u;
+        if (!st.hasLastTelephony || active != st.lastTelActive || airplane != st.lastTelAirplane ||
+            effBars != st.lastTelBars || effDataType != st.lastTelDataType || carrier != st.lastTelCarrier) {
+            st.hasLastTelephony = true;
+            st.lastTelActive = active;
+            st.lastTelAirplane = airplane;
+            st.lastTelBars = effBars;
+            st.lastTelDataType = effDataType;
+            st.lastTelCarrier = carrier;
+            if (void *data = BuildHostTelephonyStatusData(calls)) {
+                for (void *blk : telObs) {
+                    if (blk) InvokeDataBlock(blk, data);
+                }
+            }
+        }
+    }
+}
+
+void StatusTelemetryRunLoopTimerCb(void *, void *) {
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    PollAndPushStatusDomains(calls);
+}
+
+void InstallStatusTelemetryTimerIfNeeded() {
+    auto &st = gCcState.current();
+    if (st.statusTimerInstalled.load(std::memory_order_acquire)) {
+        return;
+    }
+    using DlsymFn = void *(*)(void *, const char *);
+    const auto dlsymAddr = hm_pac_strip_instruction(GuestObjcRuntimeSymbol("_dlsym"));
+    if (!dlsymAddr) return;
+    auto dlsymFn = reinterpret_cast<DlsymFn>(hm_pac_sign_pointer(dlsymAddr, 0, 0));
+    void *rtldDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+    auto sym = [&](const char *name) -> void * {
+        SyncCurrentGuestX18();
+        return dlsymFn(rtldDefault, name);
+    };
+    using GetLoopFn = void *(*)();
+    using GetTimeFn = double (*)();
+    using TimerCb = void (*)(void *, void *);
+    using CreateTimerFn = void *(*)(void *, double, double, uint64_t, int64_t, TimerCb, void *);
+    using AddTimerFn = void (*)(void *, void *, void *);
+    const auto getMain = reinterpret_cast<GetLoopFn>(sym("CFRunLoopGetMain"));
+    const auto getTime = reinterpret_cast<GetTimeFn>(sym("CFAbsoluteTimeGetCurrent"));
+    const auto createTimer = reinterpret_cast<CreateTimerFn>(sym("CFRunLoopTimerCreate"));
+    const auto addTimer = reinterpret_cast<AddTimerFn>(sym("CFRunLoopAddTimer"));
+    auto *commonModes = static_cast<void **>(sym("kCFRunLoopCommonModes"));
+    if (!getMain || !getTime || !createTimer || !addTimer || !commonModes || !*commonModes) {
+        return;
+    }
+    if (st.statusTimerInstalled.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    SyncCurrentGuestX18();
+    void *mainLoop = getMain();
+    if (mainLoop) {
+        SyncCurrentGuestX18();
+        const double now = getTime();
+        const auto signedCb = reinterpret_cast<TimerCb>(
+            hm_pac_sign_pointer(reinterpret_cast<uint64_t>(&StatusTelemetryRunLoopTimerCb), 0, 0));
+        SyncCurrentGuestX18();
+        void *timer = createTimer(nullptr, now + 1.5, 1.5, 0, 0, signedCb, nullptr);
+        if (timer) {
+            SyncCurrentGuestX18();
+            addTimer(mainLoop, timer, *commonModes);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCC",
+                "Installed 1.5s CFRunLoopTimer for live Status Bar telemetry");
+            return;
+        }
+    }
+    st.statusTimerInstalled.store(false, std::memory_order_release);
+}
+
+void *BuildHostDomainDataForInstance(GuestSceneCalls &calls, void *self) {
+    switch (ClassifyStatusDomain(calls, self)) {
+        case StatusDomainKind::Wifi:
+            return BuildHostWifiStatusData(calls);
+        case StatusDomainKind::Battery:
+            return BuildHostBatteryStatusData(calls);
+        case StatusDomainKind::Telephony:
+            return BuildHostTelephonyStatusData(calls);
+        case StatusDomainKind::None:
+        default:
+            return nullptr;
+    }
+}
+
+void *HookStStatusDomainData(void *self, void *cmd) {
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    if (void *hostData = BuildHostDomainDataForInstance(calls, self)) {
+        return hostData;
+    }
+    if (void *orig = gCcState.current().origStatusDomainData) {
+        SyncCurrentGuestX18();
+        using OrigFn = void *(*)(void *, void *);
+        return reinterpret_cast<OrigFn>(orig)(self, cmd);
+    }
+    return nullptr;
+}
+
+void HookStStatusDomainObserve(void *self, void *cmd, void *block) {
+    GuestX18Guard guard;
+    if (void *orig = gCcState.current().origStatusDomainObserve) {
+        SyncCurrentGuestX18();
+        using OrigFn = void (*)(void *, void *, void *);
+        reinterpret_cast<OrigFn>(orig)(self, cmd, block);
+    }
+    GuestSceneCalls calls;
+    const StatusDomainKind kind = ClassifyStatusDomain(calls, self);
+    if (kind == StatusDomainKind::None) return;
+
+    auto &st = gCcState.current();
+    if (!block) {
+        std::lock_guard<std::mutex> lock(st.observerMu);
+        auto &vec = (kind == StatusDomainKind::Wifi)
+            ? st.wifiObservers
+            : (kind == StatusDomainKind::Battery ? st.batteryObservers : st.telephonyObservers);
+        vec.erase(
+            std::remove_if(vec.begin(), vec.end(),
+                [self](const ControlCenterKitState::DomainObserver &o) { return o.domain == self; }),
+            vec.end());
+        return;
+    }
+
+    void *copiedBlock = CopyObserverBlock(st, calls, block);
+    if (copiedBlock) {
+        std::lock_guard<std::mutex> lock(st.observerMu);
+        auto &vec = (kind == StatusDomainKind::Wifi)
+            ? st.wifiObservers
+            : (kind == StatusDomainKind::Battery ? st.batteryObservers : st.telephonyObservers);
+        bool updated = false;
+        for (auto &entry : vec) {
+            if (entry.domain == self) {
+                entry.block = copiedBlock;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated && vec.size() < 32) {
+            vec.push_back({self, copiedBlock});
+        }
+    }
+    InstallStatusTelemetryTimerIfNeeded();
+
+    if (void *hostData = BuildHostDomainDataForInstance(calls, self)) {
+        InvokeDataBlock(copiedBlock ? copiedBlock : block, hostData);
+    }
+}
+
+void HookStStatusDomainInvalidate(void *self, void *cmd) {
+    GuestX18Guard guard;
+    auto &st = gCcState.current();
+    if (self) {
+        std::lock_guard<std::mutex> lock(st.observerMu);
+        auto eraseSelf = [self](std::vector<ControlCenterKitState::DomainObserver> &vec) {
+            vec.erase(
+                std::remove_if(vec.begin(), vec.end(),
+                    [self](const ControlCenterKitState::DomainObserver &o) { return o.domain == self; }),
+                vec.end());
+        };
+        eraseSelf(st.wifiObservers);
+        eraseSelf(st.batteryObservers);
+        eraseSelf(st.telephonyObservers);
+    }
+    if (void *orig = st.origStatusDomainInvalidate) {
+        SyncCurrentGuestX18();
+        using OrigFn = void (*)(void *, void *);
+        reinterpret_cast<OrigFn>(orig)(self, cmd);
+    }
 }
 
 // ---- WFControlCenterStateMonitor (Control Center Wi-Fi virtual switch) ----
@@ -324,7 +820,11 @@ bool IsSpringBoardProcess()
     const auto &argv = CurrentSession().customArgv;
     if (argv.empty()) return false;
     const std::string &exe = argv[0];
-    return exe.find("SpringBoard") != std::string::npos;
+    const size_t slash = exe.rfind('/');
+    const std::string_view base = (slash == std::string::npos)
+        ? std::string_view(exe)
+        : std::string_view(exe).substr(slash + 1);
+    return base == "SpringBoard" || base == "Carousel";
 }
 
 bool InstallControlCenterKit(GuestSceneCalls &calls)
@@ -453,6 +953,24 @@ bool InstallControlCenterKit(GuestSceneCalls &calls)
             SwizzleInstanceMethod(calls, cls, "getVolume:forCategory:", reinterpret_cast<void *>(HookAvSysCtrlGetVolume));
             SwizzleInstanceMethod(calls, cls, "setVolumeTo:forCategory:", reinterpret_cast<void *>(HookAvSysCtrlSetVolume));
             st.avSysCtrlInstalled = true;
+            installedAny = true;
+        }
+    }
+    if (!st.statusDomainsInstalled) {
+        if (void *baseCls = calls.getClass("STStatusDomain")) {
+            st.clsWifiDomain = calls.getClass("STWifiStatusDomain");
+            st.clsBatteryDomain = calls.getClass("STBatteryStatusDomain");
+            st.clsTelephonyDomain = calls.getClass("STTelephonyStatusDomain");
+            st.origStatusDomainData = SwizzleInstanceMethod(
+                calls, baseCls, "data", reinterpret_cast<void *>(HookStStatusDomainData));
+            st.origStatusDomainObserve = SwizzleInstanceMethod(
+                calls, baseCls, "observeDataWithBlock:", reinterpret_cast<void *>(HookStStatusDomainObserve));
+            st.origStatusDomainInvalidate = SwizzleInstanceMethod(
+                calls, baseCls, "invalidate", reinterpret_cast<void *>(HookStStatusDomainInvalidate));
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCC",
+                "Hooked STStatusDomain (wifi=%{public}p bat=%{public}p tel=%{public}p)",
+                st.clsWifiDomain, st.clsBatteryDomain, st.clsTelephonyDomain);
+            st.statusDomainsInstalled = true;
             installedAny = true;
         }
     }

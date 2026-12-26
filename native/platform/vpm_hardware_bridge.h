@@ -65,8 +65,23 @@ void hm_vpm_hw_set_wifi_report(
     uint8_t security,
     const char *ssid,
     const uint8_t *bssid6);
+void hm_vpm_hw_get_wifi_status(bool *outPowered, bool *outAssociated, int32_t *outRssi);
 void hm_vpm_hw_set_wifi_scan_lines(const char *lines, size_t len);
 uint64_t hm_vpm_hw_wifi_scan_request_seq();
+
+// ---- Battery & Cellular (host status bar passthrough) ----
+void hm_vpm_hw_set_battery(uint32_t percent, bool charging, bool external);
+void hm_vpm_hw_get_battery(uint32_t *outPercent, bool *outCharging, bool *outExternal);
+void hm_vpm_hw_set_cellular(
+    bool inService,
+    uint32_t bars,
+    uint32_t dataNetworkType,
+    const char *carrierName);
+void hm_vpm_hw_get_cellular(
+    bool *outInService,
+    uint32_t *outBars,
+    uint32_t *outDataNetworkType,
+    std::string &outCarrier);
 
 /// Returns a JSON object fragment describing current hardware bridge state.
 std::string hm_vpm_hw_status_json();

@@ -1806,6 +1806,42 @@ napi_value SetIosSimulatorWifiReport(napi_env env, napi_callback_info info)
     return result;
 }
 
+napi_value SetIosSimulatorBattery(napi_env env, napi_callback_info info)
+{
+    size_t argc = 3;
+    napi_value args[3] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    uint32_t percent = 100;
+    bool charging = false;
+    bool external = false;
+    if (argc >= 1) (void)napi_get_value_uint32(env, args[0], &percent);
+    if (argc >= 2) (void)napi_get_value_bool(env, args[1], &charging);
+    if (argc >= 3) (void)napi_get_value_bool(env, args[2], &external);
+    hm_vpm_hw_set_battery(percent, charging, external);
+    napi_value result;
+    napi_get_boolean(env, true, &result);
+    return result;
+}
+
+napi_value SetIosSimulatorCellular(napi_env env, napi_callback_info info)
+{
+    size_t argc = 4;
+    napi_value args[4] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    bool inService = false;
+    uint32_t bars = 0;
+    uint32_t dataType = 0;
+    std::string carrier;
+    if (argc >= 1) (void)napi_get_value_bool(env, args[0], &inService);
+    if (argc >= 2) (void)napi_get_value_uint32(env, args[1], &bars);
+    if (argc >= 3) (void)napi_get_value_uint32(env, args[2], &dataType);
+    if (argc >= 4) (void)ReadString(env, args[3], carrier);
+    hm_vpm_hw_set_cellular(inService, bars, dataType, carrier.c_str());
+    napi_value result;
+    napi_get_boolean(env, true, &result);
+    return result;
+}
+
 napi_value SetIosSimulatorWifiScanLines(napi_env env, napi_callback_info info)
 {
     size_t argc = 1;
@@ -2092,6 +2128,8 @@ napi_value Init(napi_env env, napi_value exports)
         {"setIosSimulatorCameraPermission",nullptr,SetIosSimulatorCameraPermission,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"setIosSimulatorBluetoothState",nullptr,SetIosSimulatorBluetoothState,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"setIosSimulatorWifiReport",nullptr,SetIosSimulatorWifiReport,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"setIosSimulatorBattery",nullptr,SetIosSimulatorBattery,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"setIosSimulatorCellular",nullptr,SetIosSimulatorCellular,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"setIosSimulatorWifiScanLines",nullptr,SetIosSimulatorWifiScanLines,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"getIosSimulatorWifiScanRequestSeq",nullptr,GetIosSimulatorWifiScanRequestSeq,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"addIosSimulatorBtLeAdv",nullptr,AddIosSimulatorBtLeAdv,nullptr,nullptr,nullptr,napi_default,nullptr},
