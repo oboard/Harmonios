@@ -107,6 +107,39 @@ class SwitchTrace(unittest.TestCase):
         self.invalid("--hilog", str(self.log), "--pid", "142", "--min-median-fps", "5")
         self.invalid("--max-mae", "nan")
 
+    def check_guest(self, *events):
+        self.log.write_text("\n".join(self.logs + [self.prefix + e for e in events]))
+        return self.run_cli("--hilog", str(self.log), "--pid", "42", "--require-guest", "7")
+
+    def test_fault_with_matching_frames(self):
+        status, report = self.check_guest("VPM ready pid=7 exe=/Demo",
+                                          "VPM fault pid=7 exe=/Demo reason=private",
+                                          "VPM exited pid=7 exe=/Demo")
+        self.assertEqual(status, 1)
+        self.assertEqual(report["metrics"]["guest_failure"], "fault")
+        self.assertNotIn("private", json.dumps(report))
+        self.assertTrue(all(not f["failures"] for f in report["frames"]))
+        self.assertEqual(self.run_cli("--hilog", str(self.log), "--pid", "42")[0], 0)
+
+    def test_exit_even_before_ready_fails(self):
+        status, report = self.check_guest("VPM exited pid=7 exe=/Demo")
+        self.assertEqual(status, 1)
+        self.assertEqual(report["metrics"]["guest_failure"], "exited")
+
+    def test_other_guests_and_hosts_are_ignored(self):
+        self.logs.append(self.prefix.replace("42 56", "142 56") + "VPM fault pid=7 exe=/Demo")
+        self.logs.append(self.prefix.replace("HarmoniosSim", "HarmoniosGuest") + "VPM fault pid=7 exe=/Demo")
+        status, report = self.check_guest("VPM ready pid=7 exe=/usr/libexec/xpcproxy",
+                                          "VPM ready pid=7 exe=/Demo", "VPM fault pid=70 exe=/Demo")
+        self.assertEqual(status, 0)
+        self.assertIsNone(report["metrics"]["guest_failure"])
+
+    def test_proxy_alone_is_not_app_startup(self):
+        self.log.write_text("\n".join(self.logs + [self.prefix + "VPM ready pid=7 exe=/usr/libexec/xpcproxy"]))
+        self.invalid("--hilog", str(self.log), "--pid", "42", "--require-guest", "7")
+        self.invalid("--hilog", str(self.log), "--pid", "42", "--require-guest", "0")
+        self.invalid("--require-guest", "7")
+
     def test_mixed_boot_log(self):
         with self.assertRaises(ValueError):
             replay.metrics(self.logs + [self.logs[0]], 42)
