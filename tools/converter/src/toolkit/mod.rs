@@ -679,9 +679,25 @@ fn cache_info_is_watchos(sysroot_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn is_stale_shared_text_cache(sysroot_dir: &Path) -> bool {
+    let Ok(pkg) = std::fs::read_to_string(sysroot_dir.join("package.json")) else {
+        return false;
+    };
+    let Some(idx) = pkg.find("\"sharedTextLayout\"") else {
+        return false;
+    };
+    // Only treat as stale Shared-__TEXT when `package.json` actually has a non-null
+    // `sharedTextLayout` object; ignore leftover `pages-sharedtext-stub-*.bin` files
+    // from older builds when `package.json` has already been rebuilt in standard mode.
+    let rest = pkg[idx + "\"sharedTextLayout\"".len()..].trim_start();
+    let rest = rest.strip_prefix(':').unwrap_or(rest).trim_start();
+    !rest.starts_with("null")
+}
+
 /// Returns `true` if `sysroot_dir` holds an up-to-date `libhm_ioscache.so`:
-/// - v7 stamp: always current (includes watchOS `Carousel`/`ContainerManagerCommon` stubs),
-/// - legacy v6 stamp: current for iOS caches; watchOS caches must rebuild to v7,
+/// - rejects stale Shared-__TEXT AOT caches (removed from `hmruntime`),
+/// - v8 stamp: always current (includes watchOS `Carousel`/`ContainerManagerCommon` stubs),
+/// - legacy v6/v7 stamp: current for iOS caches; watchOS caches must rebuild to v8,
 /// - legacy v5 / complete v4: current only if `cache-info.json` matches the
 ///   reference UUID whose `libdispatch` `TPIDR_EL0` sites were already patched
 ///   via `cache-demand-overrides.json`.
@@ -689,7 +705,7 @@ pub fn is_ioscache_so_current(sysroot_dir: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(sysroot_dir.join("libhm_ioscache.so")) else {
         return false;
     };
-    if !meta.is_file() {
+    if !meta.is_file() || is_stale_shared_text_cache(sysroot_dir) {
         return false;
     }
     if sysroot_dir.join(IOSCACHE_STAMP_NAME).is_file() {
@@ -731,10 +747,12 @@ fn build_ioscache_and_data_pack_from_primary_inner(
     let mut overrides: Value =
         serde_json::from_str(CACHE_DEMAND_OVERRIDES).unwrap_or_else(|_| serde_json::json!({}));
     overrides["primaryUUID"] = serde_json::json!(CACHE_DEMAND_OVERRIDES_UUID);
-    let enable_shared_text = !std::env::var("HM_SHARED_TEXT_CACHE")
+    // Shared-__TEXT AOT mode is deprecated and removed from hmruntime; keep
+    // standard per-process cache layout unless explicitly opted in.
+    let enable_shared_text = std::env::var("HM_SHARED_TEXT_CACHE")
         .ok()
         .as_deref()
-        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     if enable_shared_text {
         overrides["sharedText"] = serde_json::json!(true);
     }

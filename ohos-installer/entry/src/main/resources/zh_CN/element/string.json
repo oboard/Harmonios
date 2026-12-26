@@ -303,7 +303,7 @@
     { "name": "features_widgets_desc", "value": "默认关闭。开启后将启动 chronod 与小组件渲染进程，会增加开机耗时与常驻内存。" },
     { "name": "features_saved_toast", "value": "已保存设置，重启模拟器后生效" },
     { "name": "features_save_failed", "value": "保存特性开关失败：%1$s" },
-    { "name": "features_device_title", "value": "模拟设备机型" },
+    { "name": "features_device_title", "value": "模拟机型" },
     { "name": "features_device_picker_title", "value": "选择模拟设备" },
     { "name": "features_device_host_screen", "value": "本机屏幕：%1$s（%2$s）" },
     { "name": "features_device_filter_all", "value": "全部" },

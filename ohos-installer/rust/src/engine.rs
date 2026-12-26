@@ -86,10 +86,16 @@ pub struct PersistedState {
     pub device_model: String,
     #[serde(default = "default_render_scale")]
     pub render_scale: f32,
+    #[serde(default = "default_assistive_touch_enabled")]
+    pub assistive_touch_enabled: bool,
     #[serde(default)]
     pub active_vm_root_rel: String,
     #[serde(default)]
     pub active_vm_os_type: String,
+}
+
+fn default_assistive_touch_enabled() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -103,6 +109,8 @@ pub struct SimFeatureFlags {
     pub device_model: String,
     #[serde(default = "default_render_scale")]
     pub render_scale: f32,
+    #[serde(default = "default_assistive_touch_enabled")]
+    pub assistive_touch_enabled: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1617,7 +1625,7 @@ impl OhosInstallerEngine {
             })
             .unwrap_or_default();
 
-        let (persisted_sileo, persisted_tweaks, wallpaper_enabled, widgets_enabled, device_model, render_scale) = self
+        let (persisted_sileo, persisted_tweaks, wallpaper_enabled, widgets_enabled, device_model, render_scale, assistive_touch_enabled) = self
             .persisted
             .lock()
             .ok()
@@ -1629,9 +1637,10 @@ impl OhosInstallerEngine {
                     p.widgets_enabled,
                     p.device_model.clone(),
                     normalize_render_scale(p.render_scale),
+                    p.assistive_touch_enabled,
                 )
             })
-            .unwrap_or((false, false, false, false, String::new(), default_render_scale()));
+            .unwrap_or((false, false, false, false, String::new(), default_render_scale(), true));
         let dl_dir = jailbreak::downloads_dir(&self.files_dir);
         let dl_ready = jailbreak::downloads_ready(&dl_dir);
         let local_sileo_deb_ready = jailbreak::local_sileo_deb_path(&dl_dir).is_some();
@@ -1669,6 +1678,7 @@ impl OhosInstallerEngine {
                 widgets_enabled,
                 device_model,
                 render_scale,
+                assistive_touch_enabled,
             },
             job,
         }
@@ -6257,6 +6267,7 @@ impl OhosInstallerEngine {
         widgets_enabled: bool,
         device_model: String,
         render_scale: f32,
+        assistive_touch_enabled: bool,
     ) -> Result<SimFeatureFlags, String> {
         let model = device_model.trim().to_string();
         let scale = normalize_render_scale(render_scale);
@@ -6269,6 +6280,7 @@ impl OhosInstallerEngine {
             p.widgets_enabled = widgets_enabled;
             p.device_model = model.clone();
             p.render_scale = scale;
+            p.assistive_touch_enabled = assistive_touch_enabled;
             if p.target_bundle.is_empty() {
                 DEFAULT_TARGET_BUNDLE.to_string()
             } else {
@@ -6289,6 +6301,7 @@ impl OhosInstallerEngine {
             widgets_enabled,
             device_model: model,
             render_scale: scale,
+            assistive_touch_enabled,
         };
         if connected && !addr.is_empty() {
             self.sync_feature_flags_to_device(&addr, &bundle, &flags)?;

@@ -71,6 +71,7 @@ export interface SimFeatureFlags {
   widgetsEnabled: boolean;
   deviceModel?: string;
   renderScale?: number;
+  assistiveTouchEnabled?: boolean;
 }
 
 export interface InstallerSnapshot {
@@ -303,9 +304,10 @@ export async function setFeatureFlags(
   wallpaperEnabled: boolean,
   widgetsEnabled: boolean,
   deviceModel: string = '',
-  renderScale: number = 0.5
+  renderScale: number = 0.67,
+  assistiveTouchEnabled: boolean = true
 ): Promise<SimFeatureFlags> {
-  const raw = await native.setFeatureFlags(wallpaperEnabled, widgetsEnabled, deviceModel, renderScale);
+  const raw = await native.setFeatureFlags(wallpaperEnabled, widgetsEnabled, deviceModel, renderScale, assistiveTouchEnabled);
   return parseEnvelope<SimFeatureFlags>(raw);
 }
 

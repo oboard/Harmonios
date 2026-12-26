@@ -975,8 +975,7 @@ struct Index {
         return this.snapshot.device.hasLauncher
           && this.snapshot.device.hasRuntime
           && this.snapshot.device.hasIoscache
-          && (this.snapshot.device.hasIossystm ?? false)
-          && this.snapshot.ioscacheSoReady;
+          && (this.snapshot.device.hasIossystm ?? false);
       }
       return vm.installed || (this.snapshot?.ioscacheSoReady === true);
     }
@@ -1706,22 +1705,24 @@ struct Index {
     }
   }
 
-  private async onToggleFeature(kind: 'wallpaper' | 'widgets', enabled: boolean): Promise<void> {
+  private async onToggleFeature(kind: 'wallpaper' | 'widgets' | 'assistive', enabled: boolean): Promise<void> {
     if (!this.snapshot || this.featuresSaving) {
       return;
     }
     const curWallpaper = this.snapshot.features?.wallpaperEnabled ?? false;
     const curWidgets = this.snapshot.features?.widgetsEnabled ?? false;
+    const curAssistive = this.snapshot.features?.assistiveTouchEnabled ?? true;
     const curModel = this.snapshot.features?.deviceModel ?? DEFAULT_DEVICE_MODEL;
     const curScale = this.currentRenderScale();
     const nextWallpaper = kind === 'wallpaper' ? enabled : curWallpaper;
     const nextWidgets = kind === 'widgets' ? enabled : curWidgets;
-    if (nextWallpaper === curWallpaper && nextWidgets === curWidgets) {
+    const nextAssistive = kind === 'assistive' ? enabled : curAssistive;
+    if (nextWallpaper === curWallpaper && nextWidgets === curWidgets && nextAssistive === curAssistive) {
       return;
     }
     this.featuresSaving = true;
     try {
-      await setFeatureFlags(nextWallpaper, nextWidgets, curModel, curScale);
+      await setFeatureFlags(nextWallpaper, nextWidgets, curModel, curScale, nextAssistive);
       await this.refreshSnapshotNow();
       this.showToast(this.tr($r('app.string.features_saved_toast')));
     } catch (err) {
@@ -1769,7 +1770,8 @@ struct Index {
     const curModel = this.snapshot.features?.deviceModel ?? DEFAULT_DEVICE_MODEL;
     this.featuresSaving = true;
     try {
-      await setFeatureFlags(curWallpaper, curWidgets, curModel, scale);
+      const curAssistive = this.snapshot.features?.assistiveTouchEnabled ?? true;
+      await setFeatureFlags(curWallpaper, curWidgets, curModel, scale, curAssistive);
       await this.refreshSnapshotNow();
       this.showToast(this.tr($r('app.string.features_saved_toast')));
     } catch (err) {
@@ -1816,7 +1818,8 @@ struct Index {
     const curScale = this.currentRenderScale();
     this.featuresSaving = true;
     try {
-      await setFeatureFlags(curWallpaper, curWidgets, model, curScale);
+      const curAssistive = this.snapshot.features?.assistiveTouchEnabled ?? true;
+      await setFeatureFlags(curWallpaper, curWidgets, model, curScale, curAssistive);
       this.persistVmRegistry(updateVmDeviceModel(this.vmRegistry, vm.id, model));
       await this.refreshSnapshotNow();
       this.showToast(this.tr($r('app.string.features_saved_toast')));
@@ -2248,7 +2251,8 @@ struct Index {
       if (targetModel.length > 0 && targetModel !== curModel) {
         const curWallpaper = vm.osType === 'watch' ? false : (this.snapshot.features?.wallpaperEnabled ?? false);
         const curWidgets = vm.osType === 'watch' ? false : (this.snapshot.features?.widgetsEnabled ?? false);
-        await setFeatureFlags(curWallpaper, curWidgets, targetModel, this.currentRenderScale());
+        const curAssistive = this.snapshot.features?.assistiveTouchEnabled ?? true;
+        await setFeatureFlags(curWallpaper, curWidgets, targetModel, this.currentRenderScale(), curAssistive);
       }
       await launchApp('harmonios', 'HarmoniosAbility');
     } catch (err) {
@@ -4580,7 +4584,7 @@ struct Index {
                 .layoutWeight(1)
 
               Row({ space: 6 }) {
-                Button('1/4')
+                Button('省电')
                   .height(28)
                   .fontSize(12)
                   .fontWeight(this.isRenderScaleSelected(0.5) ? FontWeight.Bold : FontWeight.Normal)
@@ -4597,13 +4601,13 @@ struct Index {
                     this.onSelectRenderScale(0.5);
                   })
 
-                Button('均衡')
+                Button('2x')
                   .height(28)
                   .fontSize(12)
-                  .fontWeight(this.isRenderScaleSelected(0.75) ? FontWeight.Bold : FontWeight.Normal)
-                  .fontColor(this.isRenderScaleSelected(0.75) ? '#FFFFFF' : $r('app.color.text_primary'))
+                  .fontWeight(this.isRenderScaleSelected(0.67) ? FontWeight.Bold : FontWeight.Normal)
+                  .fontColor(this.isRenderScaleSelected(0.67) ? '#FFFFFF' : $r('app.color.text_primary'))
                   .backgroundColor(
-                    this.isRenderScaleSelected(0.75)
+                    this.isRenderScaleSelected(0.67)
                       ? $r('sys.color.ohos_id_color_emphasize')
                       : $r('app.color.inset_background')
                   )
@@ -4611,7 +4615,7 @@ struct Index {
                   .padding({ left: 10, right: 10 })
                   .enabled(!this.featuresSaving && !this.snapshot.job.running)
                   .onClick(() => {
-                    this.onSelectRenderScale(0.75);
+                    this.onSelectRenderScale(0.67);
                   })
 
                 Button('原生')
@@ -4634,12 +4638,6 @@ struct Index {
             }
             .width('100%')
             .alignItems(VerticalAlign.Center)
-
-            Text(this.renderScaleHint(this.currentRenderScale()))
-              .fontSize(11.5)
-              .fontColor($r('app.color.text_secondary'))
-              .width('100%')
-              .padding({ left: 44 })
           }
           .width('100%')
 
@@ -4705,6 +4703,39 @@ struct Index {
                 .enabled(!this.featuresSaving && !this.snapshot.job.running)
                 .onChange((isOn: boolean) => {
                   this.onToggleFeature('widgets', isOn);
+                })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+
+            Divider().color($r('app.color.border_subtle'))
+
+            Row({ space: 12 }) {
+              Column() {
+                SymbolGlyph($r('sys.symbol.dot_grid_1x2'))
+                  .fontSize(17)
+                  .fontColor(['#2563EB'])
+              }
+              .width(32)
+              .height(32)
+              .borderRadius(9)
+              .backgroundColor('#1A2563EB')
+              .justifyContent(FlexAlign.Center)
+
+              Text('悬浮球')
+                .fontSize(14.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_primary'))
+                .layoutWeight(1)
+
+              Toggle({
+                type: ToggleType.Switch,
+                isOn: this.snapshot.features?.assistiveTouchEnabled ?? true
+              })
+                .selectedColor($r('sys.color.ohos_id_color_emphasize'))
+                .enabled(!this.featuresSaving && !this.snapshot.job.running)
+                .onChange((isOn: boolean) => {
+                  this.onToggleFeature('assistive', isOn);
                 })
             }
             .width('100%')
@@ -5088,7 +5119,7 @@ struct Index {
                     this.renamingVmDraft = vm.name;
                   })
 
-                Button('桌面图标')
+                Button('添加到桌面')
                   .height(30)
                   .fontSize(12)
                   .fontColor($r('sys.color.ohos_id_color_emphasize'))
@@ -5117,7 +5148,26 @@ struct Index {
                     .backgroundColor($r('app.color.card_background'))
                     .borderRadius(9)
                     .padding({ left: 10, right: 10 })
-                    .onClick(() => this.onRemoveVm(vm))
+                    .onClick(() => {
+                      this.getUIContext().showAlertDialog({
+                        title: '删除模拟器实例',
+                        message: `确定要删除“${vm.name}”吗？该实例的数据与已安装应用将被永久移除，且无法恢复。`,
+                        autoCancel: true,
+                        alignment: DialogAlignment.Center,
+                        primaryButton: {
+                          value: '取消',
+                          fontColor: '#666666',
+                          action: () => {}
+                        },
+                        secondaryButton: {
+                          value: '删除',
+                          fontColor: '#DC2626',
+                          action: () => {
+                            this.onRemoveVm(vm);
+                          }
+                        }
+                      });
+                    })
                 }
               }
               .width('100%')
@@ -5216,10 +5266,10 @@ struct Index {
         this.ipswImportCard()
       }
       this.featuresCard()
-      this.componentGridCard()
       if (this.isActiveVmInstalled()) {
         this.ipswImportCard()
       }
+      this.componentGridCard()
       this.factoryResetCard()
     }
     .width('100%')

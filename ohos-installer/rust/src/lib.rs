@@ -270,10 +270,17 @@ pub extern "C" fn hm_ohos_inst_set_feature_flags(
     widgets_enabled: bool,
     device_model: *const c_char,
     render_scale: f32,
+    assistive_touch_enabled: bool,
 ) -> *mut c_char {
     let model = cstr(device_model);
     match OhosInstallerEngine::get().and_then(|eng| {
-        eng.set_feature_flags(wallpaper_enabled, widgets_enabled, model, render_scale)
+        eng.set_feature_flags(
+            wallpaper_enabled,
+            widgets_enabled,
+            model,
+            render_scale,
+            assistive_touch_enabled,
+        )
     }) {
         Ok(flags) => ok_json(serde_json::to_value(flags).unwrap_or_default()),
         Err(e) => err_json(e),
