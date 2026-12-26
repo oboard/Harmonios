@@ -11,6 +11,9 @@ use std::{
     process::Command,
 };
 const PAGE: u64 = 0x4000;
+/// Maximum single ELF `.so` size (3.5 GiB) so every packaged HSP stays safely
+/// below the 4 GiB ZIP32 / HarmonyOS `hapsigner` limit.
+const MAX_CACHE_ELF_BYTES: u64 = 3_584 * 1024 * 1024;
 const FAST_SVC_MAX_BRANCH_DIST: u64 = 120 * 1024 * 1024;
 const FAST_SVC_COMMON_TRAMPOLINE: [u32; 6] = [
     0xa9bf_47f0, // stp  x16, x17, [sp, #-16]!
@@ -850,6 +853,130 @@ fn elf_verify(
     Ok(())
 }
 
+fn parse_uuid_bytes(uuid: &str) -> Result<[u8; 16]> {
+    let clean: String = uuid.chars().filter(|c| *c != '-').collect();
+    if clean.len() != 32 {
+        return Err(format!("invalid cache UUID length: '{uuid}'"));
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16)
+            .map_err(|_| format!("invalid hex in cache UUID: '{uuid}'"))?;
+    }
+    Ok(out)
+}
+
+fn elf_verify_ext(
+    path: &Path,
+    ranges: &[Range],
+    expected_part: u32,
+    expected_uuid: [u8; 16],
+) -> Result<()> {
+    let mut f = File::open(path).map_err(|e| e.to_string())?;
+    let mut h = [0u8; 64];
+    f.read_exact(&mut h).map_err(|e| e.to_string())?;
+    if &h[..6] != b"\x7fELF\x02\x01"
+        || u16::from_le_bytes(h[16..18].try_into().unwrap()) != 3
+        || u16::from_le_bytes(h[18..20].try_into().unwrap()) != 183
+    {
+        return Err("expected ARM64 ELF shared library for overflow cache part".into());
+    }
+    let phoff = cache::u64le(&h, 32)?;
+    let shoff = cache::u64le(&h, 40)?;
+    let phnum = u16::from_le_bytes(h[56..58].try_into().unwrap()) as usize;
+    let shnum = u16::from_le_bytes(h[60..62].try_into().unwrap()) as usize;
+    if u16::from_le_bytes(h[54..56].try_into().unwrap()) != 56 || !(1..=64).contains(&phnum) {
+        return Err("invalid overflow ELF program header table".into());
+    }
+    let mut table = vec![0u8; phnum * 56];
+    f.seek(SeekFrom::Start(phoff))
+        .and_then(|_| f.read_exact(&mut table))
+        .map_err(|e| e.to_string())?;
+    let mut rx_loads = Vec::new();
+    for b in table.as_chunks::<56>().0 {
+        if cache::u32le(b, 0)? != 1 {
+            continue;
+        }
+        let flags = cache::u32le(b, 4)?;
+        let (fo, va, fs, ms, align) = (
+            cache::u64le(b, 8)?,
+            cache::u64le(b, 16)?,
+            cache::u64le(b, 32)?,
+            cache::u64le(b, 40)?,
+            cache::u64le(b, 48)?,
+        );
+        if flags & 3 == 3 || fs > ms || align == 0 || fo % align != va % align {
+            return Err("invalid overflow ELF PT_LOAD".into());
+        }
+        if flags == 5 {
+            rx_loads.push((fo, va, fs, ms));
+        }
+    }
+    if rx_loads.len() != 1 {
+        return Err("overflow cache ELF must contain exactly one RX PT_LOAD".into());
+    }
+    let (rx_fo, rx_va, rx_fs, rx_ms) = rx_loads[0];
+    let expected_total: u64 = ranges.iter().map(|r| r.size).sum();
+    if rx_fo % PAGE != 0 || rx_va % PAGE != 0 || rx_fo != rx_va || rx_fs != expected_total || rx_ms != expected_total {
+        return Err("overflow cache ELF RX PT_LOAD geometry mismatch".into());
+    }
+
+    // Verify .rodata.hm_cache_ext (section 6) matches HmCacheExtHeaderV1 + entries.
+    if shnum < 7 {
+        return Err("overflow cache ELF missing section headers".into());
+    }
+    let mut sh6 = [0u8; 64];
+    f.seek(SeekFrom::Start(shoff + 6 * 64))
+        .and_then(|_| f.read_exact(&mut sh6))
+        .map_err(|e| e.to_string())?;
+    let ext_fo = cache::u64le(&sh6, 24)?;
+    let ext_sz = cache::u64le(&sh6, 32)?;
+    let expected_ext_sz = 40u64 + (ranges.len() as u64) * 24;
+    if ext_sz != expected_ext_sz {
+        return Err("overflow cache ELF ext descriptor size mismatch".into());
+    }
+    let mut ext_buf = vec![0u8; ext_sz as usize];
+    f.seek(SeekFrom::Start(ext_fo))
+        .and_then(|_| f.read_exact(&mut ext_buf))
+        .map_err(|e| e.to_string())?;
+    if cache::u64le(&ext_buf, 0)? != super::elf_builder::HM_CACHE_EXT_MAGIC_V1
+        || cache::u32le(&ext_buf, 8)? != super::elf_builder::HM_CACHE_EXT_VERSION_V1
+        || cache::u32le(&ext_buf, 12)? != expected_part
+        || ext_buf[16..32] != expected_uuid
+        || cache::u64le(&ext_buf, 32)? != ranges.len() as u64
+    {
+        return Err("overflow cache ELF HmCacheExtHeaderV1 mismatch".into());
+    }
+
+    use sha2::{Digest, Sha256};
+    let mut block = vec![0u8; 8 * 1024 * 1024];
+    let mut cursor = rx_fo;
+    for (idx, r) in ranges.iter().enumerate() {
+        let entry_off = 40 + idx * 24;
+        if cache::u64le(&ext_buf, entry_off)? != r.offset
+            || cache::u64le(&ext_buf, entry_off + 8)? != cursor
+            || cache::u64le(&ext_buf, entry_off + 16)? != r.size
+        {
+            return Err("overflow cache ELF entry table mismatch".into());
+        }
+        f.seek(SeekFrom::Start(cursor))
+            .map_err(|e| e.to_string())?;
+        let mut h = Sha256::new();
+        let mut left = r.size;
+        while left > 0 {
+            let n = left.min(block.len() as u64) as usize;
+            f.read_exact(&mut block[..n]).map_err(|e| e.to_string())?;
+            h.update(&block[..n]);
+            left -= n as u64;
+        }
+        if format!("{:x}", h.finalize()) != r.packed_sha256 {
+            return Err("overflow cache ELF bytes changed".into());
+        }
+        cursor += r.size;
+    }
+    Ok(())
+}
+
 pub fn verify_relinked_cache(library: &Path, manifest: &Path, llvm_nm: &Path) -> Result<Value> {
     let plan = json(manifest)?;
     let ranges: Vec<Range> =
@@ -1453,7 +1580,7 @@ pub fn pack(
     let desc = out.join("descriptor.bin");
     write(&desc, &descriptor)?;
     let mut asm=format!(".section .rodata.hm_cache_descriptor,\"a\",%progbits\n.p2align 3\n.global hm_ios_cache_descriptor\nhm_ios_cache_descriptor:\n.incbin \"{}\"\n.global hm_ios_cache_descriptor_end\nhm_ios_cache_descriptor_end:\n.section .rodata.hm_cache_data,\"a\",%progbits\n.p2align 14\n.global hm_ios_cache_data\nhm_ios_cache_data:\n",desc.display());
-    writeln!(asm, ".section .rodata.hm_cache_pac,\"a\",%progbits\n.p2align 3\n.global hm_ios_cache_pac_mode\nhm_ios_cache_pac_mode:\n.quad {}", u64::from(pac_mode == pacstrip::PacMode::Strip)).unwrap();
+    writeln!(asm, ".section .rodata.hm_cache_pac,\"a\",%progbits\n.p2align 3\n.global hm_ios_cache_pac_mode\nhm_ios_cache_pac_mode:\n.quad {}\n.global hm_ios_cache_part_count\nhm_ios_cache_part_count:\n.quad 1", u64::from(pac_mode == pacstrip::PacMode::Strip)).unwrap();
     let mut ph = String::from(
         "PHDRS { metadata PT_LOAD FLAGS(4) FILEHDR PHDRS; dynamic PT_DYNAMIC FLAGS(4);\n",
     );
@@ -1515,25 +1642,86 @@ pub fn pack(
     let start = round(header_bytes + descriptor.len() as u64 + data_size + 65536);
     let ld=format!("{ph}SECTIONS {{ . = SIZEOF_HEADERS;\nHM_CACHE_START = {start};\n{layout} /DISCARD/ : {{ *(.comment) *(.note*) }}\n}}\n");
     let library = out.join(soname);
+    let ext_prefix = soname
+        .strip_suffix(".so")
+        .map(|stem| format!("{stem}_p"))
+        .unwrap_or_else(|| "libhm_ioscache_p".to_string());
+    // Clean up any stale overflow cache parts from a previous build before emitting.
+    if let Ok(rd) = std::fs::read_dir(&out) {
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if name_s.starts_with(&ext_prefix) && name_s.ends_with(".so") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    let mut part_count: u64 = 1;
+    let mut ext_libraries: Vec<PathBuf> = Vec::new();
     let use_pure_rust = clang.as_os_str().is_empty()
         || clang == Path::new("pure-rust")
         || !clang.is_file();
     if use_pure_rust {
         let mut data_blob = Vec::with_capacity(data_size as usize);
-        let mut exec_pieces = Vec::new();
+        let mut exec_items: Vec<(super::elf_builder::CacheElfPiece, Range)> = Vec::new();
+        let mut part1_ranges: Vec<Range> = Vec::new();
         for (r, piece) in ranges.iter().zip(piece_paths.iter()) {
             if r.data_offset.is_some() {
                 let bytes = std::fs::read(piece).map_err(|e| e.to_string())?;
                 data_blob.extend_from_slice(&bytes);
+                part1_ranges.push(r.clone());
             } else {
-                exec_pieces.push(super::elf_builder::CacheElfPiece {
-                    cache_offset: r.offset,
-                    size: r.size,
-                    protection: u64::from(r.protection),
-                    path: piece.clone(),
-                });
+                exec_items.push((
+                    super::elf_builder::CacheElfPiece {
+                        cache_offset: r.offset,
+                        size: r.size,
+                        protection: u64::from(r.protection),
+                        path: piece.clone(),
+                    },
+                    r.clone(),
+                ));
             }
         }
+
+        // Partition executable pieces across Part 1 (<= MAX_CACHE_ELF_BYTES, always
+        // keeping piece 0 / cache_offset == 0) and overflow parts p2, p3, ... so
+        // every resulting HSP stays safely below the 4 GiB ZIP32/hapsigner limit.
+        let part1_overhead =
+            (descriptor.len() as u64) + (data_blob.len() as u64) + (4 * 1024 * 1024);
+        let part1_budget = MAX_CACHE_ELF_BYTES.saturating_sub(part1_overhead);
+        let ext_budget = MAX_CACHE_ELF_BYTES.saturating_sub(4 * 1024 * 1024);
+
+        let mut part1_pieces: Vec<super::elf_builder::CacheElfPiece> = Vec::new();
+        let mut part1_bytes: u64 = 0;
+        let mut overflow_chunks: Vec<(Vec<super::elf_builder::CacheElfPiece>, Vec<Range>, u64)> =
+            Vec::new();
+
+        for (piece, range) in exec_items {
+            let must_keep_in_part1 = piece.cache_offset == 0 || part1_pieces.is_empty();
+            if must_keep_in_part1
+                || (overflow_chunks.is_empty() && part1_bytes.saturating_add(piece.size) <= part1_budget)
+            {
+                part1_bytes = part1_bytes.saturating_add(piece.size);
+                part1_pieces.push(piece);
+                part1_ranges.push(range);
+            } else {
+                let fits_last = overflow_chunks
+                    .last()
+                    .is_some_and(|(_, _, bytes)| bytes.saturating_add(piece.size) <= ext_budget);
+                if fits_last {
+                    let last = overflow_chunks.last_mut().unwrap();
+                    last.2 = last.2.saturating_add(piece.size);
+                    last.0.push(piece);
+                    last.1.push(range);
+                } else {
+                    let sz = piece.size;
+                    overflow_chunks.push((vec![piece], vec![range], sz));
+                }
+            }
+        }
+
+        part_count = 1 + overflow_chunks.len() as u64;
         let summary = super::elf_builder::write_cache_elf(
             &library,
             soname,
@@ -1541,16 +1729,35 @@ pub fn pack(
             &data_blob,
             c.region_size,
             u64::from(pac_mode == pacstrip::PacMode::Strip),
-            &exec_pieces,
+            part_count,
+            &part1_pieces,
         )?;
         elf_verify(
             &library,
-            &ranges,
+            &part1_ranges,
             summary.cache_start,
             c.region_size,
             summary.data_vaddr,
             limit,
         )?;
+
+        if !overflow_chunks.is_empty() {
+            let primary_uuid_bytes = parse_uuid_bytes(&c.files[0].uuid)?;
+            for (idx, (chunk_pieces, chunk_ranges, _)) in overflow_chunks.into_iter().enumerate() {
+                let part_index = (idx + 2) as u32;
+                let ext_soname = format!("{ext_prefix}{part_index}.so");
+                let ext_path = out.join(&ext_soname);
+                super::elf_builder::write_cache_ext_elf(
+                    &ext_path,
+                    &ext_soname,
+                    part_index,
+                    primary_uuid_bytes,
+                    &chunk_pieces,
+                )?;
+                elf_verify_ext(&ext_path, &chunk_ranges, part_index, primary_uuid_bytes)?;
+                ext_libraries.push(ext_path);
+            }
+        }
     } else {
         write(&out.join("cache.S"), asm)?;
         write(&out.join("cache.ld"), ld)?;
@@ -1588,6 +1795,8 @@ pub fn pack(
     let mut manifest = manifest;
     manifest["pacTransformVersion"] = j!(pacstrip::TRANSFORM_VERSION);
     manifest["elfPacModeExport"] = j!(true);
+    manifest["partCount"] = j!(part_count);
+    manifest["extLibraries"] = j!(ext_libraries);
     write_json(&out.join("package.json"), &manifest)?;
     Ok(manifest)
 }
@@ -1744,61 +1953,25 @@ pub const STANDARD_APP_IMAGES: [&str; 21] = [
     "/usr/lib/swift/libswiftsimd.dylib",
 ];
 
-/// Build an App-independent cache demand from [`STANDARD_APP_IMAGES`] plus
-/// the runtime services UIKit opens lazily. `overrides` carries the same
-/// feature switches and optional build-specific extras as [`derive_demand`];
-/// build-specific `pages` / `ranges` / `instructionPatches` / `breakpoints`
-/// are only applied when `overrides.primaryUUID` is absent or matches.
+/// Build an App-independent cache demand containing 100% of all images in the
+/// `dyld_shared_cache` (for both iOS and watchOS). When the resulting ELF
+/// exceeds `MAX_CACHE_ELF_BYTES` (3.5 GiB), `pack()` automatically splits
+/// overflow pieces into `libhm_ioscache_p2.so`, `libhm_ioscache_p3.so`, ...
+/// so every HSP stays safely below the 4 GiB ZIP32 / `hapsigner` limit.
 pub fn derive_standard_demand(primary: &Path, overrides: Option<&Value>) -> Result<Value> {
     let c = cache::load(primary)?;
     if !matches!(c.platform, 2 | 4) || c.os_version < 27 << 16 {
         return Err("expected iOS/watchOS 27+ device cache".into());
     }
-    let mut images: Vec<String> = Vec::new();
-    let mut missing: Vec<String> = Vec::new();
-    for path in STANDARD_APP_IMAGES.iter().chain(RUNTIME_SERVICE_IMAGES.iter()) {
-        if c.images.iter().any(|i| i.path == *path) {
-            if !images.iter().any(|p| p == path) {
-                images.push((*path).to_string());
-            }
-        } else {
-            missing.push((*path).to_string());
+    let mut seen: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(c.images.len());
+    let mut images: Vec<String> = Vec::with_capacity(c.images.len());
+    for img in &c.images {
+        if seen.insert(img.path.as_str()) {
+            images.push(img.path.clone());
         }
     }
-    let is_watch_cache = c
-        .images
-        .iter()
-        .any(|i| i.path == "/System/Library/PrivateFrameworks/Carousel.framework/Carousel");
-    if is_watch_cache {
-        // watchOS's entire dyld_shared_cache text is compact (~1.8-2.0 GiB, smaller
-        // than iOS's 2.7 GiB standard demand). Include every image in the watchOS
-        // cache so lazily dlopen()'d Carousel / NanoTimeKit / AlertProvider bundles
-        // never hit stripped functions or stubs.
-        let mut seen: std::collections::HashSet<String> = images.iter().cloned().collect();
-        for img in &c.images {
-            if seen.insert(img.path.clone()) {
-                images.push(img.path.clone());
-            }
-        }
-    } else {
-        // Include all ControlCenter module bundles (~650 KiB total) so SpringBoard's
-        // ControlCenterUI instantiates real modules without hitting stripped code,
-        // and all PreferenceBundles (e.g. AirPortSettings, BluetoothSettings) so
-        // Settings opens Wi-Fi / Bluetooth plugins without hitting stripped Swift
-        // metadata accessors.
-        for img in &c.images {
-            if (img.path.starts_with("/System/Library/ControlCenter/Bundles/")
-                || img.path.starts_with("/System/Library/PreferenceBundles/")
-                || img.path.starts_with("/System/Library/HIDPlugins/")
-                || img.path.contains("BackBoard")
-                || img.path.contains("DisplayServices")
-                || img.path.contains("CoreDisplay"))
-                && !images.iter().any(|p| p == &img.path)
-            {
-                images.push(img.path.clone());
-            }
-        }
-    }
+    let missing: Vec<String> = Vec::new();
     if images.is_empty() {
         return Err("selected cache carries none of the standard frameworks".into());
     }
@@ -2516,6 +2689,7 @@ mod tests {
             b"HMCACHE1_TEST_DESC",
             b"",
             region_size,
+            1,
             1,
             &pieces,
         )

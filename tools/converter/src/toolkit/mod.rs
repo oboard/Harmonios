@@ -694,8 +694,25 @@ fn is_stale_shared_text_cache(sysroot_dir: &Path) -> bool {
     !rest.starts_with("null")
 }
 
+fn has_all_declared_ioscache_parts(sysroot_dir: &Path) -> bool {
+    let Ok(pkg_raw) = std::fs::read_to_string(sysroot_dir.join("package.json")) else {
+        return true;
+    };
+    let Ok(pkg) = serde_json::from_str::<Value>(&pkg_raw) else {
+        return true;
+    };
+    let part_count = pkg.get("partCount").and_then(Value::as_u64).unwrap_or(1);
+    for k in 2..=part_count {
+        if !sysroot_dir.join(format!("libhm_ioscache_p{k}.so")).is_file() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Returns `true` if `sysroot_dir` holds an up-to-date `libhm_ioscache.so`:
 /// - rejects stale Shared-__TEXT AOT caches (removed from `hmruntime`),
+/// - verifies all declared overflow parts (`libhm_ioscache_p2.so`, ...) exist,
 /// - v8 stamp: always current (includes watchOS `Carousel`/`ContainerManagerCommon` stubs),
 /// - legacy v6/v7 stamp: current for iOS caches; watchOS caches must rebuild to v8,
 /// - legacy v5 / complete v4: current only if `cache-info.json` matches the
@@ -705,7 +722,10 @@ pub fn is_ioscache_so_current(sysroot_dir: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(sysroot_dir.join("libhm_ioscache.so")) else {
         return false;
     };
-    if !meta.is_file() || is_stale_shared_text_cache(sysroot_dir) {
+    if !meta.is_file()
+        || is_stale_shared_text_cache(sysroot_dir)
+        || !has_all_declared_ioscache_parts(sysroot_dir)
+    {
         return false;
     }
     if sysroot_dir.join(IOSCACHE_STAMP_NAME).is_file() {
@@ -845,6 +865,9 @@ pub fn rebuild_ioscache_from_ipsw(ipsw_path: &Path, sysroot_dir: &Path) -> Resul
         build_ioscache_and_data_pack_from_primary_inner(&primary, sysroot_dir, true)?;
         cache::clear_memo();
         ipsw_fs::drop_path_page_cache(&sysroot_dir.join("libhm_ioscache.so"));
+        for (_, ext_path) in hap_repack::discover_ioscache_ext_parts(sysroot_dir) {
+            ipsw_fs::drop_path_page_cache(&ext_path);
+        }
         ipsw_fs::drop_path_page_cache(&sysroot_dir.join("cache-data.pack"));
         let _ = std::fs::remove_dir_all(&cache_dir);
 
@@ -1165,6 +1188,12 @@ mod tests {
         assert!(!is_ioscache_so_current(&dir));
 
         std::fs::write(dir.join(IOSCACHE_STAMP_NAME), b"7").unwrap();
+        assert!(is_ioscache_so_current(&dir));
+
+        // Multi-part cache declaration requires all overflow .so files to be present.
+        std::fs::write(dir.join("package.json"), r#"{"partCount":2}"#).unwrap();
+        assert!(!is_ioscache_so_current(&dir));
+        std::fs::write(dir.join("libhm_ioscache_p2.so"), b"fake-p2").unwrap();
         assert!(is_ioscache_so_current(&dir));
 
         let _ = std::fs::remove_dir_all(&dir);

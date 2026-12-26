@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "signed_guest_view.h"
+#include "ios_boot_loader.h"
 #include "hm_log.h"
 
 namespace {
@@ -467,6 +468,57 @@ std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &alias
     alias.entry=static_cast<char *>(alias.base)+offset;
     alias.originalEntry=original;alias.originalBase=info.dli_fbase;
     complete=true;return {};
+#endif
+}
+
+std::string hm_attach_ios_cache_ext_segments(HmSignedGuestView &cacheView,
+    const HmResolvedIosCache &cacheSyms) {
+#if defined(__APPLE__)
+    (void)cacheView; (void)cacheSyms;
+    return "elf-signed-guest-view-unsupported-on-macos";
+#else
+    if (cacheSyms.extParts.empty()) return {};
+    if (!cacheView.entry || cacheView.base == MAP_FAILED || !cacheView.size) {
+        return "attach-ext-invalid-cache-view";
+    }
+    const uintptr_t entryAddr = reinterpret_cast<uintptr_t>(cacheView.entry);
+    const uintptr_t viewEnd = reinterpret_cast<uintptr_t>(cacheView.base) + cacheView.size;
+    if (entryAddr > viewEnd) {
+        return "attach-ext-invalid-cache-entry";
+    }
+    const uint64_t maxCacheSpan = static_cast<uint64_t>(viewEnd - entryAddr);
+    for (const auto &part : cacheSyms.extParts) {
+        if (!part.header || part.fd < 0) {
+            return "attach-ext-invalid-part";
+        }
+        cacheView.lazyExecSegments.reserve(
+            cacheView.lazyExecSegments.size() + static_cast<size_t>(part.header->count));
+        cacheView.ranges.reserve(
+            cacheView.ranges.size() + static_cast<size_t>(part.header->count));
+        for (uint64_t i = 0; i < part.header->count; ++i) {
+            const auto &entry = part.header->entries[i];
+            if (entry.size == 0) continue;
+            if (entry.cacheOffset > maxCacheSpan || entry.size > maxCacheSpan - entry.cacheOffset) {
+                return "attach-ext-out-of-bounds";
+            }
+            cacheView.lazyExecSegments.push_back({
+                entry.cacheOffset,
+                entry.size,
+                entry.fileOffset,
+                part.fd,
+            });
+            cacheView.ranges.push_back({
+                entryAddr + static_cast<uintptr_t>(entry.cacheOffset),
+                entryAddr + static_cast<uintptr_t>(entry.cacheOffset + entry.size),
+                PF_R | PF_X,
+            });
+        }
+    }
+    std::sort(cacheView.lazyExecSegments.begin(), cacheView.lazyExecSegments.end(),
+        [](const HmLazyExecSegment &a, const HmLazyExecSegment &b) {
+            return a.offset < b.offset;
+        });
+    return {};
 #endif
 }
 

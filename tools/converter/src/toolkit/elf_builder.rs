@@ -1499,6 +1499,9 @@ pub fn build_target_elf(soname: &str, input: &TargetElfInput) -> Result<Vec<u8>>
     Ok(elf)
 }
 
+pub const HM_CACHE_EXT_MAGIC_V1: u64 = 0x0031_5458_4543_4d48; // "HMCEXT1\0"
+pub const HM_CACHE_EXT_VERSION_V1: u32 = 1;
+
 /// Streams a complete AArch64 OHOS `libhm_ioscache.so` directly to `output_path`
 /// without invoking `clang`, `ld.lld`, or creating multi-GB intermediate `.o` files.
 pub fn write_cache_elf(
@@ -1508,6 +1511,7 @@ pub fn write_cache_elf(
     data_blob: &[u8],
     region_size: u64,
     pac_mode: u64,
+    part_count: u64,
     pieces: &[CacheElfPiece],
 ) -> Result<CacheElfSummary> {
     if pieces.is_empty() || pieces[0].cache_offset != 0 {
@@ -1590,6 +1594,7 @@ pub fn write_cache_elf(
         ("hm_ios_cache_descriptor", SHIDX_DESC, descriptor.len() as u64),
         ("hm_ios_cache_descriptor_end", SHIDX_DESC, 0u64),
         ("hm_ios_cache_pac_mode", SHIDX_DESC, 8u64),
+        ("hm_ios_cache_part_count", SHIDX_DESC, 8u64),
         ("hm_ios_cache_data", SHIDX_DATA, data_blob.len() as u64),
         ("hm_ios_cache_data_end", SHIDX_DATA, 0u64),
         ("hm_ios_cache_base", SHIDX_BASE, 0u64),
@@ -1643,6 +1648,8 @@ pub fn write_cache_elf(
     cur = align_up(cur, 8);
     let off_pac_mode = cur;
     cur += 8;
+    let off_part_count = cur;
+    cur += 8;
     cur = align_up(cur, PAGE_16K);
     let off_data = cur;
     cur += data_blob.len() as u64;
@@ -1673,6 +1680,7 @@ pub fn write_cache_elf(
             "hm_ios_cache_descriptor" => off_desc,
             "hm_ios_cache_descriptor_end" => off_desc_end,
             "hm_ios_cache_pac_mode" => off_pac_mode,
+            "hm_ios_cache_part_count" => off_part_count,
             "hm_ios_cache_data" => off_data,
             "hm_ios_cache_data_end" => off_data_end,
             "hm_ios_cache_base" => cache_start,
@@ -2008,6 +2016,8 @@ pub fn write_cache_elf(
     write_slice(&mut w, &mut written, descriptor)?;
     write_zeros(&mut w, &mut written, off_pac_mode)?;
     write_slice(&mut w, &mut written, &pac_mode.to_le_bytes())?;
+    write_zeros(&mut w, &mut written, off_part_count)?;
+    write_slice(&mut w, &mut written, &part_count.max(1).to_le_bytes())?;
     write_zeros(&mut w, &mut written, off_data)?;
     write_slice(&mut w, &mut written, data_blob)?;
     write_zeros(&mut w, &mut written, off_dynamic)?;
@@ -2055,6 +2065,446 @@ pub fn write_cache_elf(
         file_size: final_size,
         program_headers: phdrs.len(),
     })
+}
+
+/// Streams an overflow AArch64 OHOS shared cache part (`libhm_ioscache_p2.so`, ...)
+/// packing all overflow `CacheElfPiece`s contiguously into a single `PF_R | PF_X`
+/// `PT_LOAD` segment at low 16 KiB-aligned `p_vaddr` (`p_offset == p_vaddr`) and
+/// exporting `.rodata` symbol `hm_ios_cache_ext_v1` (`HmCacheExtHeaderV1`).
+pub fn write_cache_ext_elf(
+    output_path: &Path,
+    soname: &str,
+    part_index: u32,
+    primary_uuid: [u8; 16],
+    pieces: &[CacheElfPiece],
+) -> Result<()> {
+    if part_index < 2 {
+        return Err(format!("cache ext ELF requires part_index >= 2, got {part_index}"));
+    }
+    if pieces.is_empty() {
+        return Err("cache ext ELF requires at least one piece".into());
+    }
+    let mut total_payload_size = 0u64;
+    for p in pieces {
+        if p.cache_offset % PAGE_16K != 0 || p.size == 0 || p.size % PAGE_16K != 0 {
+            return Err(format!(
+                "cache ext piece must be 16 KiB aligned: offset={:#x} size={:#x}",
+                p.cache_offset, p.size
+            ));
+        }
+        if p.protection & 6 == 6 {
+            return Err("cache ext ELF rejects writable executable range".into());
+        }
+        total_payload_size = total_payload_size
+            .checked_add(p.size)
+            .ok_or("cache ext payload size overflow")?;
+    }
+
+    // Program headers:
+    // PHDR + LOAD(R header/ext table) + LOAD(RW .dynamic) + LOAD(RX contiguous pieces)
+    // + DYNAMIC + GNU_STACK + NOTE
+    let phnum = 7usize;
+    let phdr_bytes = (phnum * 56) as u64;
+
+    // Section indices:
+    // 0: NULL
+    // 1: .note.ohos.ident
+    // 2: .dynsym
+    // 3: .gnu.hash
+    // 4: .hash
+    // 5: .dynstr
+    // 6: .rodata.hm_cache_ext
+    // 7: .dynamic
+    // 8: .hm_cache_ext_payload
+    // 9: .shstrtab
+    const SHIDX_EXT: u16 = 6;
+    let ext_table_size = 40u64 + (pieces.len() as u64) * 24;
+
+    let mut dynstr = StrTab::new();
+    let str_soname = dynstr.add(soname);
+    let str_ext = dynstr.add("hm_ios_cache_ext_v1");
+
+    let mut dynsyms = vec![
+        DynSym {
+            name: String::new(),
+            name_off: 0,
+            info: 0,
+            shndx: SHN_UNDEF,
+            value: 0,
+            size: 0,
+        },
+        DynSym {
+            name: "hm_ios_cache_ext_v1".into(),
+            name_off: str_ext,
+            info: (STB_GLOBAL << 4) | STT_OBJECT,
+            shndx: SHIDX_EXT,
+            value: 0,
+            size: ext_table_size,
+        },
+    ];
+    let gnu_hash_bytes = build_gnu_hash_table(&dynsyms, 1, 1);
+    let sysv_hash_bytes = build_sysv_hash_table(&dynsyms, 1);
+
+    // Layout LOAD 0 (R)
+    let mut cur = align_up(64 + phdr_bytes, 8);
+    let off_note = cur;
+    cur += OHOS_IDENT_NOTE.len() as u64;
+    cur = align_up(cur, 8);
+    let off_dynsym = cur;
+    let size_dynsym = (dynsyms.len() * 24) as u64;
+    cur += size_dynsym;
+    cur = align_up(cur, 8);
+    let off_gnu_hash = cur;
+    cur += gnu_hash_bytes.len() as u64;
+    cur = align_up(cur, 4);
+    let off_sysv_hash = cur;
+    cur += sysv_hash_bytes.len() as u64;
+    let off_dynstr = cur;
+    cur += dynstr.bytes.len() as u64;
+    cur = align_up(cur, 8);
+    let off_ext = cur;
+    cur += ext_table_size;
+    let load0_end = cur;
+
+    // Layout LOAD 1 (RW .dynamic) — aligned to 16 KiB so LOAD 0 (p_align=16K) never overlaps
+    let off_dynamic = align_up(load0_end, PAGE_16K);
+    let vaddr_dynamic = off_dynamic;
+    let dyn_entries = 9u64;
+    let size_dynamic = dyn_entries * 16;
+
+    // Layout LOAD 2 (RX contiguous payload) — 16 KiB aligned right after .dynamic
+    let payload_start = align_up(off_dynamic + size_dynamic, PAGE_16K);
+
+    // Patch exported symbol value
+    dynsyms[1].value = off_ext;
+
+    // Build HmCacheExtHeaderV1 + HmCacheExtEntryV1[count]
+    let mut ext_table = Vec::with_capacity(ext_table_size as usize);
+    ext_table.extend_from_slice(&HM_CACHE_EXT_MAGIC_V1.to_le_bytes());
+    ext_table.extend_from_slice(&HM_CACHE_EXT_VERSION_V1.to_le_bytes());
+    ext_table.extend_from_slice(&part_index.to_le_bytes());
+    ext_table.extend_from_slice(&primary_uuid);
+    ext_table.extend_from_slice(&(pieces.len() as u64).to_le_bytes());
+    let mut piece_file_cursor = payload_start;
+    for p in pieces {
+        ext_table.extend_from_slice(&p.cache_offset.to_le_bytes());
+        ext_table.extend_from_slice(&piece_file_cursor.to_le_bytes());
+        ext_table.extend_from_slice(&p.size.to_le_bytes());
+        piece_file_cursor += p.size;
+    }
+    assert_eq!(ext_table.len() as u64, ext_table_size);
+    assert_eq!(piece_file_cursor, payload_start + total_payload_size);
+
+    // Build .dynamic
+    let mut dynamic_bytes = Vec::with_capacity(size_dynamic as usize);
+    write_dyn(&mut dynamic_bytes, DT_SONAME, str_soname as u64);
+    write_dyn(&mut dynamic_bytes, DT_HASH, off_sysv_hash);
+    write_dyn(&mut dynamic_bytes, DT_GNU_HASH, off_gnu_hash);
+    write_dyn(&mut dynamic_bytes, DT_STRTAB, off_dynstr);
+    write_dyn(&mut dynamic_bytes, DT_SYMTAB, off_dynsym);
+    write_dyn(&mut dynamic_bytes, DT_STRSZ, dynstr.bytes.len() as u64);
+    write_dyn(&mut dynamic_bytes, DT_SYMENT, 24);
+    write_dyn(&mut dynamic_bytes, DT_FLAGS, DF_BIND_NOW);
+    write_dyn(&mut dynamic_bytes, DT_NULL, 0);
+
+    // Build Program Headers
+    let mut phdrs = Vec::with_capacity(phnum);
+    phdrs.push(Phdr {
+        p_type: PT_PHDR,
+        p_flags: PF_R,
+        p_offset: 64,
+        p_vaddr: 64,
+        p_paddr: 64,
+        p_filesz: phdr_bytes,
+        p_memsz: phdr_bytes,
+        p_align: 8,
+    });
+    phdrs.push(Phdr {
+        p_type: PT_LOAD,
+        p_flags: PF_R,
+        p_offset: 0,
+        p_vaddr: 0,
+        p_paddr: 0,
+        p_filesz: load0_end,
+        p_memsz: load0_end,
+        p_align: PAGE_16K,
+    });
+    phdrs.push(Phdr {
+        p_type: PT_LOAD,
+        p_flags: PF_R | PF_W,
+        p_offset: off_dynamic,
+        p_vaddr: vaddr_dynamic,
+        p_paddr: vaddr_dynamic,
+        p_filesz: size_dynamic,
+        p_memsz: size_dynamic,
+        p_align: PAGE_4K,
+    });
+    phdrs.push(Phdr {
+        p_type: PT_LOAD,
+        p_flags: PF_R | PF_X,
+        p_offset: payload_start,
+        p_vaddr: payload_start,
+        p_paddr: payload_start,
+        p_filesz: total_payload_size,
+        p_memsz: total_payload_size,
+        p_align: PAGE_16K,
+    });
+    phdrs.push(Phdr {
+        p_type: PT_DYNAMIC,
+        p_flags: PF_R | PF_W,
+        p_offset: off_dynamic,
+        p_vaddr: vaddr_dynamic,
+        p_paddr: vaddr_dynamic,
+        p_filesz: size_dynamic,
+        p_memsz: size_dynamic,
+        p_align: 8,
+    });
+    phdrs.push(Phdr {
+        p_type: PT_GNU_STACK,
+        p_flags: PF_R | PF_W,
+        p_offset: 0,
+        p_vaddr: 0,
+        p_paddr: 0,
+        p_filesz: 0,
+        p_memsz: 0,
+        p_align: 16,
+    });
+    phdrs.push(Phdr {
+        p_type: PT_NOTE,
+        p_flags: PF_R,
+        p_offset: off_note,
+        p_vaddr: off_note,
+        p_paddr: off_note,
+        p_filesz: OHOS_IDENT_NOTE.len() as u64,
+        p_memsz: OHOS_IDENT_NOTE.len() as u64,
+        p_align: 8,
+    });
+    assert_eq!(phdrs.len(), phnum);
+
+    // Build Section Headers
+    let mut shstrtab = StrTab::new();
+    let mut shdrs = Vec::new();
+    shdrs.push(Shdr {
+        sh_name: 0,
+        sh_type: SHT_NULL,
+        sh_flags: 0,
+        sh_addr: 0,
+        sh_offset: 0,
+        sh_size: 0,
+        sh_link: 0,
+        sh_info: 0,
+        sh_addralign: 0,
+        sh_entsize: 0,
+    });
+    let n_note = shstrtab.add(".note.ohos.ident");
+    shdrs.push(Shdr {
+        sh_name: n_note,
+        sh_type: SHT_NOTE,
+        sh_flags: SHF_ALLOC,
+        sh_addr: off_note,
+        sh_offset: off_note,
+        sh_size: OHOS_IDENT_NOTE.len() as u64,
+        sh_link: 0,
+        sh_info: 0,
+        sh_addralign: 8,
+        sh_entsize: 0,
+    });
+    let n_dynsym = shstrtab.add(".dynsym");
+    shdrs.push(Shdr {
+        sh_name: n_dynsym,
+        sh_type: SHT_DYNSYM,
+        sh_flags: SHF_ALLOC,
+        sh_addr: off_dynsym,
+        sh_offset: off_dynsym,
+        sh_size: size_dynsym,
+        sh_link: 5,
+        sh_info: 1,
+        sh_addralign: 8,
+        sh_entsize: 24,
+    });
+    let n_gnu = shstrtab.add(".gnu.hash");
+    shdrs.push(Shdr {
+        sh_name: n_gnu,
+        sh_type: SHT_GNU_HASH,
+        sh_flags: SHF_ALLOC,
+        sh_addr: off_gnu_hash,
+        sh_offset: off_gnu_hash,
+        sh_size: gnu_hash_bytes.len() as u64,
+        sh_link: 2,
+        sh_info: 0,
+        sh_addralign: 8,
+        sh_entsize: 0,
+    });
+    let n_hash = shstrtab.add(".hash");
+    shdrs.push(Shdr {
+        sh_name: n_hash,
+        sh_type: SHT_HASH,
+        sh_flags: SHF_ALLOC,
+        sh_addr: off_sysv_hash,
+        sh_offset: off_sysv_hash,
+        sh_size: sysv_hash_bytes.len() as u64,
+        sh_link: 2,
+        sh_info: 0,
+        sh_addralign: 4,
+        sh_entsize: 4,
+    });
+    let n_dynstr = shstrtab.add(".dynstr");
+    shdrs.push(Shdr {
+        sh_name: n_dynstr,
+        sh_type: SHT_STRTAB,
+        sh_flags: SHF_ALLOC,
+        sh_addr: off_dynstr,
+        sh_offset: off_dynstr,
+        sh_size: dynstr.bytes.len() as u64,
+        sh_link: 0,
+        sh_info: 0,
+        sh_addralign: 1,
+        sh_entsize: 0,
+    });
+    let n_ext = shstrtab.add(".rodata.hm_cache_ext");
+    shdrs.push(Shdr {
+        sh_name: n_ext,
+        sh_type: SHT_PROGBITS,
+        sh_flags: SHF_ALLOC,
+        sh_addr: off_ext,
+        sh_offset: off_ext,
+        sh_size: ext_table_size,
+        sh_link: 0,
+        sh_info: 0,
+        sh_addralign: 8,
+        sh_entsize: 0,
+    });
+    let n_dyn = shstrtab.add(".dynamic");
+    shdrs.push(Shdr {
+        sh_name: n_dyn,
+        sh_type: SHT_DYNAMIC,
+        sh_flags: SHF_ALLOC | SHF_WRITE,
+        sh_addr: vaddr_dynamic,
+        sh_offset: off_dynamic,
+        sh_size: size_dynamic,
+        sh_link: 5,
+        sh_info: 0,
+        sh_addralign: 8,
+        sh_entsize: 16,
+    });
+    let n_payload = shstrtab.add(".hm_cache_ext_payload");
+    shdrs.push(Shdr {
+        sh_name: n_payload,
+        sh_type: SHT_PROGBITS,
+        sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+        sh_addr: payload_start,
+        sh_offset: payload_start,
+        sh_size: total_payload_size,
+        sh_link: 0,
+        sh_info: 0,
+        sh_addralign: PAGE_16K,
+        sh_entsize: 0,
+    });
+    let off_shstrtab = payload_start + total_payload_size;
+    let n_shstrtab = shstrtab.add(".shstrtab");
+    let shstrndx = shdrs.len() as u16;
+    shdrs.push(Shdr {
+        sh_name: n_shstrtab,
+        sh_type: SHT_STRTAB,
+        sh_flags: 0,
+        sh_addr: 0,
+        sh_offset: off_shstrtab,
+        sh_size: shstrtab.bytes.len() as u64,
+        sh_link: 0,
+        sh_info: 0,
+        sh_addralign: 1,
+        sh_entsize: 0,
+    });
+    let off_shdrs = align_up(off_shstrtab + shstrtab.bytes.len() as u64, 8);
+    let final_size = off_shdrs + (shdrs.len() * 64) as u64;
+
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let file = File::create(output_path)
+        .map_err(|e| format!("create {}: {e}", output_path.display()))?;
+    let mut w = BufWriter::with_capacity(4 * 1024 * 1024, file);
+    let mut written = 0u64;
+
+    let write_zeros = |w: &mut BufWriter<File>, written: &mut u64, target: u64| -> Result<()> {
+        if target < *written {
+            return Err("internal ELF stream cursor moved backwards".into());
+        }
+        let mut rem = target - *written;
+        let zeros = [0u8; 65536];
+        while rem > 0 {
+            let chunk = (rem as usize).min(zeros.len());
+            w.write_all(&zeros[..chunk]).map_err(|e| e.to_string())?;
+            rem -= chunk as u64;
+            *written += chunk as u64;
+        }
+        Ok(())
+    };
+    let write_slice = |w: &mut BufWriter<File>, written: &mut u64, bytes: &[u8]| -> Result<()> {
+        w.write_all(bytes).map_err(|e| e.to_string())?;
+        *written += bytes.len() as u64;
+        Ok(())
+    };
+
+    let mut prefix = Vec::with_capacity(off_ext as usize);
+    write_ehdr(&mut prefix, 64, off_shdrs, phdrs.len() as u16, shdrs.len() as u16, shstrndx);
+    for p in &phdrs {
+        p.write_to(&mut prefix);
+    }
+    pad_to(&mut prefix, off_note as usize);
+    prefix.extend_from_slice(&OHOS_IDENT_NOTE);
+    pad_to(&mut prefix, off_dynsym as usize);
+    for sym in &dynsyms {
+        write_sym(&mut prefix, sym);
+    }
+    pad_to(&mut prefix, off_gnu_hash as usize);
+    prefix.extend_from_slice(&gnu_hash_bytes);
+    pad_to(&mut prefix, off_sysv_hash as usize);
+    prefix.extend_from_slice(&sysv_hash_bytes);
+    pad_to(&mut prefix, off_dynstr as usize);
+    prefix.extend_from_slice(&dynstr.bytes);
+    pad_to(&mut prefix, off_ext as usize);
+
+    write_slice(&mut w, &mut written, &prefix)?;
+    write_slice(&mut w, &mut written, &ext_table)?;
+    write_zeros(&mut w, &mut written, off_dynamic)?;
+    write_slice(&mut w, &mut written, &dynamic_bytes)?;
+    write_zeros(&mut w, &mut written, payload_start)?;
+
+    let mut io_buf = vec![0u8; 2 * 1024 * 1024];
+    for p in pieces {
+        let mut src = File::open(&p.path)
+            .map_err(|e| format!("open cache ext piece {}: {e}", p.path.display()))?;
+        let mut copied = 0u64;
+        loop {
+            let n = src.read(&mut io_buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            write_slice(&mut w, &mut written, &io_buf[..n])?;
+            copied += n as u64;
+        }
+        if copied != p.size {
+            return Err(format!(
+                "cache ext piece {} size mismatch: expected {}, got {}",
+                p.path.display(),
+                p.size,
+                copied
+            ));
+        }
+    }
+
+    write_zeros(&mut w, &mut written, off_shstrtab)?;
+    write_slice(&mut w, &mut written, &shstrtab.bytes)?;
+    write_zeros(&mut w, &mut written, off_shdrs)?;
+    let mut sh_bytes = Vec::with_capacity(shdrs.len() * 64);
+    for sh in &shdrs {
+        sh.write_to(&mut sh_bytes);
+    }
+    write_slice(&mut w, &mut written, &sh_bytes)?;
+    w.flush().map_err(|e| e.to_string())?;
+    assert_eq!(written, final_size);
+    Ok(())
 }
 
 /// Emits a standalone zero-relocation HarmonyOS AArch64 ELF64 (`libhm_iosboot.so`)
@@ -2830,6 +3280,7 @@ mod tests {
             b"DATA",
             0x20000,
             1,
+            2,
             &[
                 CacheElfPiece {
                     cache_offset: 0,
@@ -2853,6 +3304,152 @@ mod tests {
         assert_eq!(u16le(&elf, 16), ET_DYN);
         assert_eq!(u16le(&elf, 18), EM_AARCH64);
         assert!(summary.cache_start.is_multiple_of(PAGE_16K));
+
+        // Verify hm_ios_cache_part_count symbol is exported and equals 2.
+        let shoff = u64le(&elf, 40) as usize;
+        let dynsym_off = u64le(&elf, shoff + 2 * 64 + 24) as usize;
+        let dynsym_sz = u64le(&elf, shoff + 2 * 64 + 32) as usize;
+        let dynstr_off = u64le(&elf, shoff + 5 * 64 + 24) as usize;
+        let dynstr_sz = u64le(&elf, shoff + 5 * 64 + 32) as usize;
+        let dynstr_bytes = &elf[dynstr_off..dynstr_off + dynstr_sz];
+        let mut part_count_val = None;
+        for sym_i in 0..(dynsym_sz / 24) {
+            let s = dynsym_off + sym_i * 24;
+            let st_name = u32le(&elf, s) as usize;
+            let st_value = u64le(&elf, s + 8) as usize;
+            let end = dynstr_bytes[st_name..]
+                .iter()
+                .position(|&c| c == 0)
+                .map(|p| st_name + p)
+                .unwrap();
+            if &dynstr_bytes[st_name..end] == b"hm_ios_cache_part_count" {
+                part_count_val = Some(u64le(&elf, st_value));
+            }
+        }
+        assert_eq!(part_count_val, Some(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streams_valid_ohos_cache_ext_elf64_with_16k_alignment() {
+        let dir = std::env::temp_dir().join(format!("hm-elf-cache-ext-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p0 = dir.join("ext0.bin");
+        let p1 = dir.join("ext1.bin");
+        std::fs::write(&p0, vec![0xaau8; PAGE_16K as usize]).unwrap();
+        std::fs::write(&p1, vec![0xbbu8; (PAGE_16K * 2) as usize]).unwrap();
+        let out = dir.join("libhm_ioscache_p2.so");
+        let uuid: [u8; 16] = [
+            0x55, 0xc7, 0x2a, 0x0a, 0x0b, 0xfa, 0x3c, 0xd1, 0xb1, 0x8c, 0xa8, 0x3f, 0xf3, 0x41,
+            0x1a, 0xc3,
+        ];
+
+        write_cache_ext_elf(
+            &out,
+            "libhm_ioscache_p2.so",
+            2,
+            uuid,
+            &[
+                CacheElfPiece {
+                    cache_offset: 0x0010_0000,
+                    size: PAGE_16K,
+                    protection: 5,
+                    path: p0,
+                },
+                CacheElfPiece {
+                    cache_offset: 0x0050_0000,
+                    size: PAGE_16K * 2,
+                    protection: 5,
+                    path: p1,
+                },
+            ],
+        )
+        .unwrap();
+
+        let elf = std::fs::read(&out).unwrap();
+        assert_eq!(&elf[0..4], b"\x7fELF");
+        assert_eq!(u16le(&elf, 16), ET_DYN);
+        assert_eq!(u16le(&elf, 18), EM_AARCH64);
+
+        let phoff = u64le(&elf, 32) as usize;
+        let phnum = u16le(&elf, 56) as usize;
+        let mut rx_loads = Vec::new();
+        for i in 0..phnum {
+            let p = phoff + i * 56;
+            if u32le(&elf, p) == PT_LOAD {
+                let p_flags = u32le(&elf, p + 4);
+                let p_offset = u64le(&elf, p + 8);
+                let p_vaddr = u64le(&elf, p + 16);
+                let p_filesz = u64le(&elf, p + 32);
+                let p_memsz = u64le(&elf, p + 40);
+                let p_align = u64le(&elf, p + 48);
+                assert_ne!(p_flags & (PF_W | PF_X), PF_W | PF_X);
+                assert_eq!(p_offset % p_align, p_vaddr % p_align);
+                if p_flags == (PF_R | PF_X) {
+                    rx_loads.push((p_offset, p_vaddr, p_filesz, p_memsz, p_align));
+                }
+            }
+        }
+        assert_eq!(rx_loads.len(), 1, "overflow ELF must have a single RX PT_LOAD");
+        let (rx_off, rx_va, rx_fs, rx_ms, rx_align) = rx_loads[0];
+        assert_eq!(rx_off % PAGE_16K, 0);
+        assert_eq!(rx_va % PAGE_16K, 0);
+        assert_eq!(rx_off, rx_va);
+        assert_eq!(rx_fs, PAGE_16K * 3);
+        assert_eq!(rx_ms, PAGE_16K * 3);
+        assert_eq!(rx_align, PAGE_16K);
+
+        // Locate hm_ios_cache_ext_v1 symbol and verify HmCacheExtHeaderV1 + entries
+        let shoff = u64le(&elf, 40) as usize;
+        let dynsym_off = u64le(&elf, shoff + 2 * 64 + 24) as usize;
+        let dynsym_sz = u64le(&elf, shoff + 2 * 64 + 32) as usize;
+        let dynstr_off = u64le(&elf, shoff + 5 * 64 + 24) as usize;
+        let dynstr_sz = u64le(&elf, shoff + 5 * 64 + 32) as usize;
+        let dynstr_bytes = &elf[dynstr_off..dynstr_off + dynstr_sz];
+        let mut ext_off = None;
+        for sym_i in 0..(dynsym_sz / 24) {
+            let s = dynsym_off + sym_i * 24;
+            let st_name = u32le(&elf, s) as usize;
+            let st_shndx = u16le(&elf, s + 6);
+            let st_value = u64le(&elf, s + 8) as usize;
+            let end = dynstr_bytes[st_name..]
+                .iter()
+                .position(|&c| c == 0)
+                .map(|p| st_name + p)
+                .unwrap();
+            if &dynstr_bytes[st_name..end] == b"hm_ios_cache_ext_v1" {
+                assert_ne!(st_shndx, 0);
+                ext_off = Some(st_value);
+            }
+        }
+        let h = ext_off.expect("hm_ios_cache_ext_v1 symbol missing");
+        assert_eq!(u64le(&elf, h), HM_CACHE_EXT_MAGIC_V1);
+        assert_eq!(u32le(&elf, h + 8), HM_CACHE_EXT_VERSION_V1);
+        assert_eq!(u32le(&elf, h + 12), 2);
+        assert_eq!(&elf[h + 16..h + 32], &uuid);
+        assert_eq!(u64le(&elf, h + 32), 2);
+
+        // Entry 0
+        let e0 = h + 40;
+        assert_eq!(u64le(&elf, e0), 0x0010_0000);
+        assert_eq!(u64le(&elf, e0 + 8), rx_off);
+        assert_eq!(u64le(&elf, e0 + 16), PAGE_16K);
+        assert!(elf[rx_off as usize..(rx_off + PAGE_16K) as usize]
+            .iter()
+            .all(|&b| b == 0xaa));
+
+        // Entry 1
+        let e1 = e0 + 24;
+        assert_eq!(u64le(&elf, e1), 0x0050_0000);
+        assert_eq!(u64le(&elf, e1 + 8), rx_off + PAGE_16K);
+        assert_eq!(u64le(&elf, e1 + 16), PAGE_16K * 2);
+        assert!(
+            elf[(rx_off + PAGE_16K) as usize..(rx_off + PAGE_16K * 3) as usize]
+                .iter()
+                .all(|&b| b == 0xbb)
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2883,6 +3480,7 @@ mod tests {
             b"HMCACHE3descriptor",
             b"DATA",
             0x20000,
+            1,
             1,
             &[
                 CacheElfPiece {

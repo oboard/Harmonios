@@ -71,8 +71,12 @@ struct HmSharedTextGlobalView {
     std::vector<HmLazyExecSegment> lazyExecSegments;
 };
 
+struct HmResolvedIosCache;
+
 std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &,
     uint64_t anchorAddend=0,HmSignedGuestLimits limits={});
+std::string hm_attach_ios_cache_ext_segments(HmSignedGuestView &cacheView,
+    const HmResolvedIosCache &cacheSyms);
 // Maps ONE global immutable shared __TEXT (+ shareable read-only segments) view
 // once per host process, and acquires a compact per-process private __DATA slot
 // from SharedTextPrivateDataArena instead of consuming a 6.6 GiB CacheVaArena slot.

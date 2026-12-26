@@ -537,6 +537,29 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
         if (gap < span && mprotect(base + gap, span - gap, PROT_NONE)) {
             image.error = "cache-gap-protection-failed"; return image;
         }
+#if !defined(__ANDROID__)
+        HmResolvedIosCache iosCache {};
+        std::string extErr;
+        if (hm_resolve_ios_cache(iosCache, extErr)) {
+            for (const auto &part : iosCache.extParts) {
+                if (!part.header || part.fd < 0) {
+                    image.error = "cache-ext-invalid-part"; return image;
+                }
+                for (uint64_t i = 0; i < part.header->count; ++i) {
+                    const auto &e = part.header->entries[i];
+                    if (e.size == 0) continue;
+                    if (e.cacheOffset >= span || e.size > span - e.cacheOffset) {
+                        image.error = "cache-ext-out-of-bounds"; return image;
+                    }
+                    if (mmap(base + e.cacheOffset, static_cast<size_t>(e.size),
+                            PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED,
+                            part.fd, static_cast<off_t>(e.fileOffset)) == MAP_FAILED) {
+                        image.error = "cache-ext-mmap-failed"; return image;
+                    }
+                }
+            }
+        }
+#endif
     }
 #if defined(__ANDROID__)
     hm_android_fault_wx_cache(reinterpret_cast<uint64_t>(base + header));

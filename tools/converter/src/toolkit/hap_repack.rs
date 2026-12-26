@@ -1781,6 +1781,255 @@ pub fn vm_slot_hsp_modules(root_rel: &str) -> (String, String) {
     (format!("hmc_{slot}"), format!("hms_{slot}"))
 }
 
+/// Derive the 8-byte HarmonyOS HSP module name for an overflow `ioscache` part
+/// (`part_index >= 2`):
+/// - Primary VM (`cache_mod == "ioscache"`): `"ioscach2"`, `"ioscach3"`, ...
+/// - Secondary VM (`cache_mod == "hmc_<4hex>"`): `"hm2_<4hex>"`, `"hm3_<4hex>"`, ...
+pub fn vm_slot_cache_ext_module(cache_mod: &str, part_index: usize) -> String {
+    let part_ch = if (2..=9).contains(&part_index) {
+        (b'0' + part_index as u8) as char
+    } else if (10..=35).contains(&part_index) {
+        (b'a' + (part_index - 10) as u8) as char
+    } else {
+        '2'
+    };
+    if let Some(slot) = cache_mod.strip_prefix("hmc_") {
+        format!("hm{part_ch}_{slot}")
+    } else {
+        format!("ioscach{part_ch}")
+    }
+}
+
+/// Discover all overflow `libhm_ioscache_p{k}.so` (`k >= 2`) files in `sysroot`,
+/// sorted by ascending part index.
+pub fn discover_ioscache_ext_parts(sysroot: &Path) -> Vec<(usize, PathBuf)> {
+    let mut parts = Vec::new();
+    let Ok(rd) = fs::read_dir(sysroot) else {
+        return parts;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(num_str) = name
+            .strip_prefix("libhm_ioscache_p")
+            .and_then(|s| s.strip_suffix(".so"))
+        else {
+            continue;
+        };
+        if let Ok(part_idx) = num_str.parse::<usize>() {
+            if part_idx >= 2 {
+                parts.push((part_idx, path));
+            }
+        }
+    }
+    parts.sort_by_key(|(idx, _)| *idx);
+    parts
+}
+
+/// Repack a prebuilt `ioscache-shell-unsigned.hsp` template into an overflow
+/// `ioscache` HSP module (`ioscach2`, `ioscach3`, ... for primary VM or
+/// `hm2_<4hex>`, `hm3_<4hex>`, ... for secondary VMs) carrying `ext_so`
+/// as `libhm_ioscache_p{k}.so` (or `libhm_ioscache_<4hex>_p{k}.so`).
+pub fn repack_ioscache_ext_hsp_for_module(
+    template_hsp: &Path,
+    ext_so: &Path,
+    host_bundle_name: &str,
+    version_code: u32,
+    cache_mod: &str,
+    part_index: usize,
+    output_unsigned_hsp: &Path,
+) -> Result<()> {
+    const OLD_MOD: &str = "ioscache";
+    if part_index < 2 {
+        return Err(format!(
+            "overflow ioscache part_index must be >= 2, got {part_index}"
+        ));
+    }
+    let ext_module = vm_slot_cache_ext_module(cache_mod, part_index);
+    validate_8byte_hsp_module_name(&ext_module)?;
+    let ext_soname = if let Some(slot) = cache_mod.strip_prefix("hmc_") {
+        format!("libhm_ioscache_{slot}_p{part_index}.so")
+    } else {
+        format!("libhm_ioscache_p{part_index}.so")
+    };
+
+    let ext_fp = fast_file_fingerprint(ext_so)?;
+    let tmpl_file = File::open(template_hsp)
+        .map_err(|e| format!("open template HSP {}: {e}", template_hsp.display()))?;
+    let mut tmpl_zip = ZipArchive::new(tmpl_file).map_err(|e| e.to_string())?;
+    if let Some(parent) = output_unsigned_hsp.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let out_file = File::create(output_unsigned_hsp).map_err(|e| e.to_string())?;
+    let mut out_zip = ZipWriter::new(out_file);
+
+    let mut old_bundle = String::from("fun.oboard.harmonios");
+    if let Ok(mut mf) = tmpl_zip.by_name("module.json") {
+        let mut s = String::new();
+        if mf.read_to_string(&mut s).is_ok() {
+            if let Ok(mj) = serde_json::from_str::<Value>(&s) {
+                if let Some(b) = mj["app"]["bundleName"].as_str() {
+                    old_bundle = b.to_string();
+                }
+            }
+        }
+    }
+
+    for i in 0..tmpl_zip.len() {
+        let mut entry = tmpl_zip.by_index(i).map_err(|e| e.to_string())?;
+        let name = entry.name().to_string();
+        if entry.is_dir() || name.starts_with("libs/") {
+            continue;
+        }
+        let orig_compression = entry.compression();
+        let mut raw = Vec::new();
+        entry.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+        if name == "module.json" {
+            let mut mj: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            let version_name = mj["app"]["versionName"]
+                .as_str()
+                .unwrap_or("1.0.0")
+                .to_string();
+            mj["app"]["bundleName"] = json!(host_bundle_name);
+            mj["app"]["versionCode"] = json!(version_code);
+            mj["module"]["name"] = json!(ext_module);
+            mj["module"]["packageName"] = json!(ext_module);
+            if let Some(devs) = mj["module"]["deviceTypes"].as_array_mut() {
+                devs.retain(|d| d.as_str() != Some("2in1"));
+            }
+            upsert_build_metadata(
+                &mut mj,
+                &ModuleBuildInfo {
+                    module: ext_module.clone(),
+                    version_code,
+                    version_name,
+                    payload_sha256: ext_fp.clone(),
+                },
+            );
+            let bytes = serde_json::to_vec(&mj).map_err(|e| e.to_string())?;
+            out_zip
+                .start_file(&name, FileOptions::default().compression_method(CompressionMethod::Stored))
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&bytes).map_err(|e| e.to_string())?;
+        } else if name == "pack.info" {
+            let mut pi: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            pi["summary"]["app"]["bundleName"] = json!(host_bundle_name);
+            pi["summary"]["app"]["version"]["code"] = json!(version_code);
+            if let Some(mods) = pi["summary"]["modules"].as_array_mut() {
+                for m in mods {
+                    m["distro"]["moduleName"] = json!(ext_module);
+                    if let Some(devs) = m["deviceType"].as_array_mut() {
+                        devs.retain(|d| d.as_str() != Some("2in1"));
+                    }
+                }
+            }
+            if let Some(pkgs) = pi["packages"].as_array_mut() {
+                for p in pkgs {
+                    p["name"] = json!(format!("{ext_module}-default"));
+                    if let Some(devs) = p["deviceType"].as_array_mut() {
+                        devs.retain(|d| d.as_str() != Some("2in1"));
+                    }
+                }
+            }
+            let bytes = serde_json::to_vec(&pi).map_err(|e| e.to_string())?;
+            out_zip
+                .start_file(&name, FileOptions::default().compression_method(orig_compression))
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&bytes).map_err(|e| e.to_string())?;
+        } else if name == "pkgContextInfo.json" {
+            let mut ctx_obj: serde_json::Map<String, Value> =
+                serde_json::from_slice(&raw).unwrap_or_default();
+            ctx_obj.remove(OLD_MOD);
+            ctx_obj.remove("libhm_ioscache.so");
+            ctx_obj.remove("libhm_iosboot.so");
+            ctx_obj.insert(
+                ext_module.clone(),
+                json!({
+                    "isSO": false,
+                    "moduleName": "",
+                    "bundleName": "",
+                    "dependencyAlias": "",
+                    "packageName": ext_module,
+                    "entryPath": "",
+                    "version": ""
+                }),
+            );
+            ctx_obj.insert(
+                ext_soname.clone(),
+                json!({
+                    "isSO": true,
+                    "moduleName": "",
+                    "bundleName": "",
+                    "dependencyAlias": "",
+                    "packageName": ext_soname,
+                    "entryPath": "",
+                    "version": ""
+                }),
+            );
+            let bytes = serde_json::to_vec(&Value::Object(ctx_obj)).map_err(|e| e.to_string())?;
+            out_zip
+                .start_file(&name, FileOptions::default().compression_method(orig_compression))
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&bytes).map_err(|e| e.to_string())?;
+        } else if name == "ets/modules.abc" {
+            let bundle_pair = if old_bundle.len() == host_bundle_name.len() && old_bundle != host_bundle_name {
+                (Some(old_bundle.as_str()), Some(host_bundle_name))
+            } else {
+                (None, None)
+            };
+            let patched = patch_abc_bytes(&raw, OLD_MOD, &ext_module, bundle_pair.0, bundle_pair.1)
+                .unwrap_or(raw);
+            out_zip
+                .start_file(&name, FileOptions::default().compression_method(CompressionMethod::Stored))
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&patched).map_err(|e| e.to_string())?;
+        } else if name == "resources.index" {
+            let _ = replace_exact_bytes(&mut raw, OLD_MOD.as_bytes(), ext_module.as_bytes());
+            out_zip
+                .start_file(&name, FileOptions::default().compression_method(CompressionMethod::Stored))
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&raw).map_err(|e| e.to_string())?;
+        } else {
+            let method = if name.starts_with("resources/base/media/")
+                || name.ends_with(".abc")
+                || name.ends_with(".png")
+            {
+                CompressionMethod::Stored
+            } else {
+                orig_compression
+            };
+            out_zip
+                .start_file(&name, FileOptions::default().compression_method(method))
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&raw).map_err(|e| e.to_string())?;
+        }
+    }
+
+    let so_len = fs::metadata(ext_so).map_err(|e| e.to_string())?.len();
+    let opts = FileOptions::default()
+        .compression_method(CompressionMethod::Stored)
+        .large_file(so_len > 0xffff_ffff);
+    out_zip
+        .start_file(format!("libs/arm64-v8a/{ext_soname}"), opts)
+        .map_err(|e| e.to_string())?;
+    let mut src = File::open(ext_so).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    loop {
+        let n = src.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        out_zip.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+    }
+    out_zip.finish().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Repack a prebuilt `ioscache-shell-unsigned.hsp` template into the `iossystm`
 /// shared HSP (`moduleName: "iossystm"`, 8-byte exact parity with `"ioscache"`
 /// so `ets/modules.abc` + `resources.index` patch cleanly with zero `hvigorw`),
@@ -3123,6 +3372,60 @@ mod tests {
         assert!(!res_idx.windows(8).any(|w| w == b"ioscache"));
         assert!(zr.by_name(&format!("libs/arm64-v8a/{expected_cache_so}")).is_ok());
         assert!(zr.by_name(&format!("libs/arm64-v8a/{expected_boot_so}")).is_ok());
+
+        // Verify overflow part module naming, discovery, and repacking
+        assert_eq!(vm_slot_cache_ext_module("ioscache", 2), "ioscach2");
+        assert_eq!(vm_slot_cache_ext_module("ioscache", 3), "ioscach3");
+        let ext_mod_sec = vm_slot_cache_ext_module(&c1, 2);
+        assert_eq!(ext_mod_sec, format!("hm2_{}", &c1[4..]));
+        validate_8byte_hsp_module_name("ioscach2").unwrap();
+        validate_8byte_hsp_module_name(&ext_mod_sec).unwrap();
+
+        let ext_so_p2 = dir.join("libhm_ioscache_p2.so");
+        let ext_so_p3 = dir.join("libhm_ioscache_p3.so");
+        fs::write(&ext_so_p2, b"\x7fELFfake-p2").unwrap();
+        fs::write(&ext_so_p3, b"\x7fELFfake-p3").unwrap();
+        let discovered = discover_ioscache_ext_parts(&dir);
+        assert_eq!(discovered.len(), 2);
+        assert_eq!(discovered[0].0, 2);
+        assert_eq!(discovered[1].0, 3);
+
+        let ext_hsp_primary = dir.join("ioscach2.hsp");
+        repack_ioscache_ext_hsp_for_module(
+            &tmpl,
+            &ext_so_p2,
+            "fun.oboard.harmonios",
+            1001281,
+            "ioscache",
+            2,
+            &ext_hsp_primary,
+        )
+        .unwrap();
+        let mut zr_p2 = ZipArchive::new(File::open(&ext_hsp_primary).unwrap()).unwrap();
+        let mut mj_p2 = String::new();
+        zr_p2.by_name("module.json").unwrap().read_to_string(&mut mj_p2).unwrap();
+        let mj_p2: Value = serde_json::from_str(&mj_p2).unwrap();
+        assert_eq!(mj_p2["module"]["name"], "ioscach2");
+        assert!(zr_p2.by_name("libs/arm64-v8a/libhm_ioscache_p2.so").is_ok());
+
+        let ext_hsp_sec = dir.join("sec-ext.hsp");
+        repack_ioscache_ext_hsp_for_module(
+            &tmpl,
+            &ext_so_p2,
+            "fun.oboard.harmonios",
+            1001281,
+            &c1,
+            2,
+            &ext_hsp_sec,
+        )
+        .unwrap();
+        let mut zr_sec = ZipArchive::new(File::open(&ext_hsp_sec).unwrap()).unwrap();
+        let mut mj_sec = String::new();
+        zr_sec.by_name("module.json").unwrap().read_to_string(&mut mj_sec).unwrap();
+        let mj_sec: Value = serde_json::from_str(&mj_sec).unwrap();
+        assert_eq!(mj_sec["module"]["name"], ext_mod_sec);
+        let expected_ext_sec_so = format!("libs/arm64-v8a/libhm_ioscache_{}_p2.so", &c1[4..]);
+        assert!(zr_sec.by_name(&expected_ext_sec_so).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
     }

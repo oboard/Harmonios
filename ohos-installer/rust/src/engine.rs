@@ -12,10 +12,11 @@ use harmonios_installer_core::huawei_sign::{self, HuaweiAuthStatus, HuaweiEndpoi
 use harmonios_installer_core::native_sign::{generate_keystore_and_csr, sign_hap_native};
 use harmonios_converter::toolkit::apps::FACTORY_RESET_SANDBOX_SCRIPT;
 use harmonios_converter::toolkit::hap_repack::{
-    fast_file_fingerprint, inspect_p7b_profile, read_guest_hap_identity,
-    read_package_version_code, repack_base_hap_or_hsp, repack_base_hap_with_label, repack_guest_hap,
-    repack_ioscache_hsp_for_module, repack_ioscache_hsp_with_boot, vm_slot_hsp_modules,
-    SigningMaterial,
+    discover_ioscache_ext_parts, fast_file_fingerprint, inspect_p7b_profile,
+    read_guest_hap_identity, read_package_version_code, repack_base_hap_or_hsp,
+    repack_base_hap_with_label, repack_guest_hap, repack_ioscache_ext_hsp_for_module,
+    repack_ioscache_hsp_for_module, repack_ioscache_hsp_with_boot, vm_slot_cache_ext_module,
+    vm_slot_hsp_modules, SigningMaterial,
 };
 use harmonios_converter::toolkit::ipsw_fs::SYSTEM_APP_CATALOG;
 use harmonios_converter::toolkit::ios_system_prep::{
@@ -482,7 +483,11 @@ impl OhosInstallerEngine {
         if connected && !addr.is_empty() {
             let bundle = self.target_bundle();
             self.force_stop_target_bundle(&addr);
-            for mod_name in [&cache_mod, &systm_mod] {
+            let mut uninstall_mods = vec![cache_mod.clone(), systm_mod.clone()];
+            for part_idx in 2..=4 {
+                uninstall_mods.push(vm_slot_cache_ext_module(&cache_mod, part_idx));
+            }
+            for mod_name in &uninstall_mods {
                 let out = self
                     .run_hdc(
                         Some(&addr),
@@ -2157,6 +2162,82 @@ impl OhosInstallerEngine {
         );
     }
 
+    fn uninstall_stale_ioscache_ext_hsps(
+        &self,
+        addr: &str,
+        bundle: &str,
+        cache_mod: &str,
+        max_kept_part: usize,
+    ) {
+        let start_part = max_kept_part.max(1) + 1;
+        for part_idx in start_part..=4 {
+            let ext_mod = vm_slot_cache_ext_module(cache_mod, part_idx);
+            let _ = self.run_hdc(
+                Some(addr),
+                &["shell", "bm", "uninstall", "-n", bundle, "-m", &ext_mod],
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_ioscache_ext_hsps(
+        &self,
+        addr: &str,
+        sysroot: &Path,
+        work: &Path,
+        tmpl_ioscache: &Path,
+        signing: &SigningMaterial,
+        bundle: &str,
+        version_code: u32,
+        cache_mod: &str,
+        base_progress: u8,
+    ) -> Result<(), String> {
+        let ext_parts = discover_ioscache_ext_parts(sysroot);
+        let mut max_part = 1usize;
+        for (part_idx, ext_so) in &ext_parts {
+            max_part = max_part.max(*part_idx);
+            let ext_mod = vm_slot_cache_ext_module(cache_mod, *part_idx);
+            let unsigned_hsp = work.join(format!("{ext_mod}-unsigned.hsp"));
+            let signed_hsp = work.join(format!("{ext_mod}-signed.hsp"));
+            self.check_job_cancelled()?;
+            self.set_progress(
+                base_progress,
+                format!("正在打包扩展缓存 ({ext_mod}.hsp)..."),
+            );
+            repack_ioscache_ext_hsp_for_module(
+                tmpl_ioscache,
+                ext_so,
+                bundle,
+                version_code,
+                cache_mod,
+                *part_idx,
+                &unsigned_hsp,
+            )?;
+            self.set_progress(
+                base_progress.saturating_add(1),
+                format!("正在签名扩展缓存 ({ext_mod}.hsp)..."),
+            );
+            sign_hap_native(signing, &unsigned_hsp, &signed_hsp)?;
+            let _ = fs::remove_file(&unsigned_hsp);
+            self.check_job_cancelled().inspect_err(|_| {
+                let _ = fs::remove_file(&signed_hsp);
+            })?;
+            self.set_progress(
+                base_progress.saturating_add(2),
+                format!("正在安装扩展缓存 ({ext_mod}.hsp)..."),
+            );
+            let pstr = signed_hsp.to_string_lossy().to_string();
+            let out = self.run_hdc(Some(addr), &["install", "-r", &pstr])?;
+            let _ = fs::remove_file(&signed_hsp);
+            self.push_log(format!("install {ext_mod}.hsp: {}", out.trim()));
+            if !out.to_ascii_lowercase().contains("install bundle successfully") {
+                return Err(format!("安装 {ext_mod}.hsp 失败: {}", out.trim()));
+            }
+        }
+        self.uninstall_stale_ioscache_ext_hsps(addr, bundle, cache_mod, max_part);
+        Ok(())
+    }
+
     fn update_runtime_inner(&self, dev: &DeviceStatus) -> Result<String, String> {
         let signing = self.signing_material()?;
         let bundle = self.target_bundle();
@@ -2259,6 +2340,17 @@ impl OhosInstallerEngine {
             }
             if label == "ioscache.hsp" {
                 let _ = fs::write(sysroot.join(".ioscache_has_fast_svc_v1"), b"1");
+                self.sync_ioscache_ext_hsps(
+                    &dev.addr,
+                    &sysroot,
+                    &work,
+                    &tmpl_ioscache,
+                    &signing,
+                    &bundle,
+                    target_bms_vc,
+                    "ioscache",
+                    63,
+                )?;
             }
         }
         let _ = fs::remove_file(work.join("ioscache-signed.hsp"));
@@ -2496,6 +2588,17 @@ impl OhosInstallerEngine {
             return Err(format!("安装 {cache_mod}.hsp 失败: {}", out.trim()));
         }
         let _ = fs::write(sysroot.join(".ioscache_has_fast_svc_v1"), b"1");
+        self.sync_ioscache_ext_hsps(
+            &dev.addr,
+            &sysroot,
+            &work,
+            &tmpl_ioscache,
+            &signing,
+            &bundle,
+            target_bms_vc,
+            &cache_mod,
+            90,
+        )?;
 
         self.set_progress(94, "正在同步 cache-data.pack 与缓存元数据至果易通沙箱...");
         self.ensure_target_sandbox_dir(&dev.addr, &bundle);
@@ -3230,11 +3333,26 @@ impl OhosInstallerEngine {
                 let pstr = ioscache_signed.to_string_lossy().to_string();
                 let out = self.run_hdc(Some(addr), &["install", "-r", &pstr])?;
                 let _ = fs::remove_file(&ioscache_signed);
-                let _ = fs::remove_dir_all(&sim_work);
                 if !out.to_ascii_lowercase().contains("install bundle successfully") {
+                    let _ = fs::remove_dir_all(&sim_work);
                     return Err(format!("安装 ioscache.hsp 失败: {}", out.trim()));
                 }
                 let _ = fs::write(sysroot.join(".ioscache_has_fast_svc_v1"), b"1");
+                if let Err(e) = self.sync_ioscache_ext_hsps(
+                    addr,
+                    &sysroot,
+                    &work,
+                    &tmpl_ioscache,
+                    &signing,
+                    &bundle,
+                    target_version_code,
+                    &cache_mod,
+                    91,
+                ) {
+                    let _ = fs::remove_dir_all(&sim_work);
+                    return Err(e);
+                }
+                let _ = fs::remove_dir_all(&sim_work);
                 let _ = self.sync_sysroot_to_sandbox(addr, &bundle, &sysroot, target_root_rel);
                 let msg = "已快速重建并安装 fast_svc 版 ioscache.hsp（跳过重复 RootFS 解压与拷贝），可直接启动模拟器。".to_string();
                 self.set_progress(100, msg.clone());
@@ -3650,6 +3768,24 @@ impl OhosInstallerEngine {
         };
         if let Err(e) = sign_systm_res.and(cache_inst_res) {
             let _ = fs::remove_file(&ioscache_signed);
+            let _ = fs::remove_file(&iossystm_signed);
+            if let Some(h) = pusher_handle.take() {
+                let _ = h.join();
+            }
+            let _ = fs::remove_dir_all(&sim_work);
+            return Err(e);
+        }
+        if let Err(e) = self.sync_ioscache_ext_hsps(
+            addr,
+            &sysroot,
+            &work,
+            &tmpl_ioscache,
+            &signing,
+            &bundle,
+            target_version_code,
+            &cache_mod,
+            71,
+        ) {
             let _ = fs::remove_file(&iossystm_signed);
             if let Some(h) = pusher_handle.take() {
                 let _ = h.join();

@@ -4,6 +4,29 @@
 #include <string>
 #include <vector>
 
+constexpr uint64_t kHmCacheExtMagicV1 = 0x0031545845434d48ULL; // "HMCEXT1\0"
+
+struct HmCacheExtEntryV1 {
+    uint64_t cacheOffset;
+    uint64_t fileOffset;
+    uint64_t size;
+};
+
+struct HmCacheExtHeaderV1 {
+    uint64_t magic;            // 0x0031545845434d48ULL ("HMCEXT1\0")
+    uint32_t version;          // 1
+    uint32_t partIndex;        // 2, 3, ...
+    uint8_t  primaryUuid[16];  // must match primary dyld_shared_cache UUID at base + 88
+    uint64_t count;
+    HmCacheExtEntryV1 entries[];
+};
+
+struct HmIosCacheExtPart {
+    std::string filePath;
+    int fd = -1;
+    const HmCacheExtHeaderV1 *header = nullptr;
+};
+
 struct HmResolvedIosCache {
     const uint8_t *base = nullptr;
     const uint8_t *descriptor = nullptr;
@@ -11,6 +34,8 @@ struct HmResolvedIosCache {
     const uint8_t *data = nullptr;
     const uint8_t *dataEnd = nullptr;
     uint64_t pacMode = 0;
+    uint64_t partCount = 1;
+    std::vector<HmIosCacheExtPart> extParts;
 };
 
 struct HmResolvedIosBoot {

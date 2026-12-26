@@ -135,10 +135,20 @@ std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const 
                     // Fallback to full map if incremental reset fails for any reason.
                     cacheView.Clear();
                     error = hm_map_signed_guest_view(cacheAnchor, cacheView, 0, {8ULL << 30, 1024, true, foregroundPriority});
+#if !defined(__ANDROID__)
+                    if (error.empty()) {
+                        error = hm_attach_ios_cache_ext_segments(cacheView, cacheSyms);
+                    }
+#endif
                 }
             }
         } else {
             error = hm_map_signed_guest_view(cacheAnchor, cacheView, 0, {8ULL << 30, 1024, true, foregroundPriority});
+#if !defined(__ANDROID__)
+            if (error.empty()) {
+                error = hm_attach_ios_cache_ext_segments(cacheView, cacheSyms);
+            }
+#endif
         }
         if(!error.empty())return "private-cache-"+error;
         // Detect whether ControlCenter/Bundles (e.g. AirPlayMirroringModule at

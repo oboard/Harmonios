@@ -1421,8 +1421,11 @@ void PrewarmSlotPoolLoop(std::string iosRoot, std::string hotClustersPath) {
             // (and reclaimed on demand if Prepare() ever hits alias exhaustion), so
             // always permit foreground-reserved VA slots.
             const bool allowFgReserve = true;
-            const std::string mapErr = hm_map_signed_guest_view(
+            std::string mapErr = hm_map_signed_guest_view(
                 cacheSyms.base, slot.cacheView, 0, {8ULL << 30, 1024, true, allowFgReserve});
+            if (mapErr.empty()) {
+                mapErr = hm_attach_ios_cache_ext_segments(slot.cacheView, cacheSyms);
+            }
             if (mapErr.empty() && slot.cacheView.entry) {
                 auto pager = hm_build_prewarmed_pager(
                     static_cast<uint8_t *>(slot.cacheView.entry),
@@ -3279,19 +3282,22 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
         }
         bool wallpaperEnabled = false;
         bool widgetsEnabled = false;
-        float renderScale = 0.5f;
+        // Default render scale: step @3x panels (>=1080px short side) down to exact
+        // @2x (2/3 per axis -> -56% pixel area) so logical points stay 1:1 intact
+        // (e.g. 1272x2860 @3x -> 848x1906 @2x = 424x953 pt) without oversized/clipped UI.
+        // Keep 1.0x on Apple Watch (<=512) and native @2x panels.
+        const float defaultRenderScale =
+            (std::min(panelW, panelH) >= 1080u) ? (2.0f / 3.0f) : 1.0f;
+        float renderScale = defaultRenderScale;
         {
             std::ifstream featCfg(cfg.iosRoot + "/System/Library/Caches/harmonios/features.json");
             if (featCfg.is_open()) {
                 std::string raw((std::istreambuf_iterator<char>(featCfg)), std::istreambuf_iterator<char>());
                 wallpaperEnabled = ParseJsonBoolField(raw, "wallpaperEnabled", false);
                 widgetsEnabled = ParseJsonBoolField(raw, "widgetsEnabled", false);
-                renderScale = ParseJsonFloatField(raw, "renderScale", 0.5f);
+                renderScale = ParseJsonFloatField(raw, "renderScale", defaultRenderScale);
             }
         }
-        // Apple Watch panels (352x430 .. 410x502) are already tiny (<0.21 MP);
-        // downscaling to 0.5x clamps both axes to 320x320 (square!), breaking
-        // aspect ratio and shifting the boot Apple logo to the top-left corner.
         if (panelW <= 512 && panelH <= 512) {
             renderScale = 1.0f;
         }
@@ -3727,6 +3733,9 @@ void hm_ios_simulator_button(uint32_t usagePage, uint32_t usage, bool down, uint
     if (ts == 0) {
         hm_guest_clock(nullptr, 0, &ts);
     }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                 "SimHidButton page=0x%{public}x usage=0x%{public}x down=%{public}d",
+                 usagePage, usage, down ? 1 : 0);
     hm_iokit_hid_button(usagePage, usage, down, ts);
 }
 
