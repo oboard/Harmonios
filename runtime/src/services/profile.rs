@@ -86,7 +86,7 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         id: "logd",
         tier: 1,
         env_var: "HM_NATIVE_LOGD",
-        default_enabled: false,
+        default_enabled: true,
         route: NativeServiceRoute::Logd,
         canonical_service: "com.apple.logd",
         mach_services: &[
