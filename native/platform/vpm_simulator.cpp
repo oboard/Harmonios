@@ -2844,6 +2844,7 @@ bool IsHostFilesystemNoopBootTool(const std::string &exe)
 }
 
 extern "C" void hm_sim_set_display_render_scale(float scale_factor);
+extern "C" float hm_sim_get_display_render_scale();
 
 bool ParseJsonBoolField(const std::string &raw, const char *key, bool defaultVal)
 {
@@ -3279,14 +3280,16 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
         }
         bool wallpaperEnabled = false;
         bool widgetsEnabled = false;
-        float renderScale = 0.5f;
+        // Older profiles omit renderScale. Zero restores the runtime default
+        // for this machine (native for Duo), even after a previous override.
+        float renderScale = 0.0f;
         {
             std::ifstream featCfg(cfg.iosRoot + "/System/Library/Caches/harmonios/features.json");
             if (featCfg.is_open()) {
                 std::string raw((std::istreambuf_iterator<char>(featCfg)), std::istreambuf_iterator<char>());
                 wallpaperEnabled = ParseJsonBoolField(raw, "wallpaperEnabled", false);
                 widgetsEnabled = ParseJsonBoolField(raw, "widgetsEnabled", false);
-                renderScale = ParseJsonFloatField(raw, "renderScale", 0.5f);
+                renderScale = ParseJsonFloatField(raw, "renderScale", 0.0f);
             }
         }
         // Apple Watch panels (352x430 .. 410x502) are already tiny (<0.21 MP);
@@ -3295,8 +3298,8 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
         if (panelW <= 512 && panelH <= 512) {
             renderScale = 1.0f;
         }
-        renderScale = std::max(0.40f, std::min(1.0f, renderScale));
         hm_sim_set_display_render_scale(renderScale);
+        renderScale = hm_sim_get_display_render_scale();
         sim.wallpaperEnabled = wallpaperEnabled;
         sim.widgetsEnabled = widgetsEnabled;
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
