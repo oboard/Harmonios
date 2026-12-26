@@ -1,4 +1,6 @@
 import { common, Want } from '@kit.AbilityKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
+import { computeDuoViewport, DuoViewportRect, fitDuoWindow, fitsBootPanel } from '../model/DuoViewport';
 import { webview } from '@kit.ArkWeb';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -18,9 +20,8 @@ import {
   DuoDisplayConfig,
   DuoHostBridge,
   DuoHostClass,
-  DuoViewportRect,
   classifyHostDisplay,
-  computeDuoViewport,
+  isFoldableDevice,
   defaultAngleForPosture,
   postureFromAngle,
   queryCreaseRectsGuestPt,
@@ -164,6 +165,7 @@ function injectSimShimIntoHtml(html: string, handlers: string[], userScripts: st
 @Component
 struct SimWebViewItem {
   @ObjectLink item: SimWebViewOverlay;
+  @Prop viewportScale: number = 1;
   onPostEvent: (type: string, webViewId: number, evalId: number, arg1: string, arg2: string, arg3: string, flags: number) => void =
     () => {};
   onExecuteCommand: (item: SimWebViewOverlay, cmd: SimWebViewCommand) => void = () => {};
@@ -201,9 +203,9 @@ struct SimWebViewItem {
       .mixedMode(MixedMode.All)
       .cacheMode(CacheMode.Default)
       .backgroundColor('#FFFFFF')
-      .position({ x: this.item.x, y: this.item.y })
-      .width(Math.max(1, this.item.w))
-      .height(Math.max(1, this.item.h))
+      .position({ x: this.item.x * this.viewportScale, y: this.item.y * this.viewportScale })
+      .width(Math.max(1, this.item.w * this.viewportScale))
+      .height(Math.max(1, this.item.h * this.viewportScale))
       .visibility(this.item.visible ? Visibility.Visible : Visibility.None)
       .hitTestBehavior(this.item.visible ? HitTestMode.Default : HitTestMode.None)
       .onControllerAttached(() => {
@@ -355,6 +357,8 @@ struct SimulatorRunner {
   @State duoContainerHeightVp: number = 926;
 
   private readonly duoBridge: DuoHostBridge = new DuoHostBridge();
+  @State fitBootPanel: boolean = false;
+  @State duoFrameLandscape: boolean = false;
   private duoDetentBucket: number = 3;
   private duoCommittedPosture: number = DUO_POSTURE_FOLDED;
   private duoAnimTimer: number = -1;
@@ -433,7 +437,7 @@ struct SimulatorRunner {
     this.duoContainerWidthVp = Math.max(1, this.surfaceWidthPx / Math.max(1, this.pixelRatio));
     this.duoContainerHeightVp = Math.max(1, this.surfaceHeightPx / Math.max(1, this.pixelRatio));
     this.detectWatchModeFromActiveVm();
-    if (this.isDuoMode) {
+    if (this.isDuoMode && !this.fitBootPanel) {
       this.startDuoHostBridge();
     }
     this.capturePendingOpenAppFromWant();
@@ -465,9 +469,15 @@ struct SimulatorRunner {
     if (this.isDuoMode) {
       return;
     }
+    this.fitBootPanel = fitsBootPanel(deviceInfo.productModel, isFoldableDevice());
     this.isDuoMode = true;
-    this.duoHostClass = classifyHostDisplay(this.surfaceWidthPx, this.surfaceHeightPx);
-    const posture = queryCurrentPosture();
+    this.duoHostClass = this.fitBootPanel ? 'native-wide-fold' :
+      classifyHostDisplay(this.surfaceWidthPx, this.surfaceHeightPx);
+    // Booting the landscape Duo panel on HOP-AL00 crops and inverts the
+    // home screen. Keep one portrait guest panel even on an expanded boot.
+    const posture = this.fitBootPanel ? DUO_POSTURE_FOLDED : queryCurrentPosture();
+    const panel = resolveDuoDisplayForPosture(posture);
+    this.duoFrameLandscape = panel.width > panel.height;
     this.duoPosture = posture;
     this.duoHingeAngle = defaultAngleForPosture(posture);
     this.duoDetentBucket = this.duoDetentBucketForAngle(this.duoHingeAngle);
@@ -1305,6 +1315,10 @@ struct SimulatorRunner {
             simulatorHardwareBridge.applyGuestBrightness(br.brightness, br.seq);
           }
           const guestLandscape = Boolean(br && br.landscape);
+          if (this.fitBootPanel && br?.landscape !== undefined && this.firstFramePresented &&
+            this.duoFrameLandscape !== guestLandscape) {
+            this.duoFrameLandscape = guestLandscape;
+          }
           if (guestLandscape !== this.lastLandscape) {
             this.lastLandscape = guestLandscape;
             const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
@@ -2698,6 +2712,32 @@ struct SimulatorRunner {
       [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
   }
 
+  private duoWindowViewport(): DuoViewportRect {
+    const panel = resolveDuoDisplayForPosture(this.duoPosture);
+    return fitDuoWindow(this.duoContainerWidthVp, this.duoContainerHeightVp,
+      panel.width, panel.height, this.duoFrameLandscape);
+  }
+
+  @Builder
+  private simulatorLayers() {
+    this.simulatorSurface()
+
+    ForEach(this.webViews, (wv: SimWebViewOverlay) => {
+      SimWebViewItem({
+        item: wv,
+        viewportScale: this.fitBootPanel ? this.duoWindowViewport().scale : 1,
+        onPostEvent: (type: string, webViewId: number, evalId: number, arg1: string, arg2: string, arg3: string, flags: number) => {
+          try {
+            this.runtime?.postGuestSessionWebViewEvent?.(0, type, webViewId, evalId, arg1, arg2, arg3, flags);
+          } catch (_) {}
+        },
+        onExecuteCommand: (item: SimWebViewOverlay, cmd: SimWebViewCommand) => {
+          this.executeSimWebViewCommand(item, cmd);
+        }
+      })
+    }, (wv: SimWebViewOverlay) => `${wv.id}`)
+  }
+
   build() {
     if (this.isWatchMode) {
       this.watchCaseView()
@@ -2705,21 +2745,16 @@ struct SimulatorRunner {
       this.duoCaseView()
     } else {
       Stack({ alignContent: Alignment.Center }) {
-        this.simulatorSurface()
-
-        ForEach(this.webViews, (wv: SimWebViewOverlay) => {
-          SimWebViewItem({
-            item: wv,
-            onPostEvent: (type: string, webViewId: number, evalId: number, arg1: string, arg2: string, arg3: string, flags: number) => {
-              try {
-                this.runtime?.postGuestSessionWebViewEvent?.(0, type, webViewId, evalId, arg1, arg2, arg3, flags);
-              } catch (_) {}
-            },
-            onExecuteCommand: (item: SimWebViewOverlay, cmd: SimWebViewCommand) => {
-              this.executeSimWebViewCommand(item, cmd);
-            }
-          })
-        }, (wv: SimWebViewOverlay) => `${wv.id}`)
+        if (this.fitBootPanel) {
+          Stack({ alignContent: Alignment.Center }) {
+            this.simulatorLayers()
+          }
+          .width(this.duoWindowViewport().width)
+          .height(this.duoWindowViewport().height)
+          .clip(true)
+        } else {
+          this.simulatorLayers()
+        }
 
         if (!this.firstFramePresented) {
           Column({ space: 14 }) {
@@ -2760,6 +2795,16 @@ struct SimulatorRunner {
       .width('100%')
       .height('100%')
       .backgroundColor('#000000')
+      .onAreaChange((_old: Area, area: Area) => {
+        if (this.fitBootPanel) {
+          const w = Number(area.width);
+          const h = Number(area.height);
+          if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+            this.duoContainerWidthVp = w;
+            this.duoContainerHeightVp = h;
+          }
+        }
+      })
       .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
         [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
     }
