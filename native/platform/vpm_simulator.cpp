@@ -2848,6 +2848,7 @@ bool IsHostFilesystemNoopBootTool(const std::string &exe)
 }
 
 extern "C" void hm_sim_set_display_render_scale(float scale_factor);
+extern "C" float hm_sim_get_display_render_scale();
 
 bool ParseJsonBoolField(const std::string &raw, const char *key, bool defaultVal)
 {
@@ -3283,27 +3284,24 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
         }
         bool wallpaperEnabled = false;
         bool widgetsEnabled = false;
-        // Default render scale: step @3x panels (>=1080px short side) down to exact
-        // @2x (2/3 per axis -> -56% pixel area) so logical points stay 1:1 intact
-        // (e.g. 1272x2860 @3x -> 848x1906 @2x = 424x953 pt) without oversized/clipped UI.
-        // Keep 1.0x on Apple Watch (<=512) and native @2x panels.
-        const float defaultRenderScale =
-            (std::min(panelW, panelH) >= 1080u) ? (2.0f / 3.0f) : 1.0f;
-        float renderScale = defaultRenderScale;
+        // Older profiles omit renderScale. Zero restores the runtime default
+        // for this machine (native 1.0x for Duo / Watch, exact @2x 2/3 for
+        // >=1080px phones), even after a previous override.
+        float renderScale = 0.0f;
         {
             std::ifstream featCfg(cfg.iosRoot + "/System/Library/Caches/harmonios/features.json");
             if (featCfg.is_open()) {
                 std::string raw((std::istreambuf_iterator<char>(featCfg)), std::istreambuf_iterator<char>());
                 wallpaperEnabled = ParseJsonBoolField(raw, "wallpaperEnabled", false);
                 widgetsEnabled = ParseJsonBoolField(raw, "widgetsEnabled", false);
-                renderScale = ParseJsonFloatField(raw, "renderScale", defaultRenderScale);
+                renderScale = ParseJsonFloatField(raw, "renderScale", 0.0f);
             }
         }
         if (panelW <= 512 && panelH <= 512) {
             renderScale = 1.0f;
         }
-        renderScale = std::max(0.40f, std::min(1.0f, renderScale));
         hm_sim_set_display_render_scale(renderScale);
+        renderScale = hm_sim_get_display_render_scale();
         sim.wallpaperEnabled = wallpaperEnabled;
         sim.widgetsEnabled = widgetsEnabled;
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
