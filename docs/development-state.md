@@ -15,6 +15,14 @@
   - Shared-TEXT 启动期 `memfd` 簇大小从 `16` 页放大到 `64` 页会令 `rebased` 膨胀并把单次 `Fault()` 从 `1.4 ms` 拖慢到 `13.6 ms`，已回退为 `16` 页。
   - 用户已暂停本轮 `/goal` 调整战略方向；待续项包括主模拟器 `ioscache` 重建后图标/文件夹/帧率复测、watchOS `Carousel` `libobjc` `cache+0x40dcd4` `brk #1` 及 iPhone Duo（`vms/ios-mxzx1hqb/ios-root`）完整复测。
 
+### 2026-12-26 Pura X Max 切换应用时 XR 画面停在旧帧
+
+- **现象**：Duo 桌面和系统应用之间切换时，画面可能停在旧内容或交替显示两张旧图。`IOSurface` 的登记纹理和实际写入的同尺寸 XR 目标可能不同。
+- **处理**：底图呈现跟踪 `BGR10XR` 和 `RGB10A82PXR10`。使用现有 `add_submission_handler` 按提交顺序切换，丢弃未提交的写入；登记被移除或替换时，旧回调不能更新新登记。尺寸不匹配的写入不改变选择，同尺寸普通写入恢复原始纹理。叠加层、视图和读回仍沿用原始纹理。
+- **边界**：没有启用新 Vulkan 扩展。首次 XR 写入才分配跟踪槽，每个相关写入增加一次回调，可能保留一个额外的纹理引用。
+- **验证**：`cargo test --manifest-path runtime/Cargo.toml --lib --locked -- ohos_swapchain volume_texture_tests gpu::bridge iosurface::tests --test-threads=1` 通过 20 项，3 项依赖 Vulkan 环境而忽略。全量运行时 466 项通过、92 项失败、5 项忽略，失败用例名和上游 `dc824ea` 相同。
+- **本机集成**：HOP-AL00、OpenHarmony 7.0.0.130、Maleoon 935，Duo 外屏。独立 `hmruntime` 构建通过。保留本地其他兼容性修复的集成版使用同样的两个图形源文件，实测桌面 → 设置 → 通用 → 桌面 → 恢复通用并滚动 → 设置 → 桌面。核对截图未见画面冻结。未验证其他 GPU、持续折叠切换或长时运行。
+
 ### 2026-12-26 Shared-`__TEXT` **515 并发真实 iOS 进程**突破、90% `SIGSEGV` 与全缓存 ARMv8.9 CSSC `SIGILL` 清零、实时 `hilog` Hook 与 `60.4 fps` 恢复（`MRT-AL10` / iOS 27.3 `24C69` / `v1001472`–`v1001483`）
 
 - **真机验证环境**：`MRT-AL10`（`10.0.0.140:37269`，Kirin 9020 / Huawei Maleoon `HM_GPU`），iOS 27.3 `24C69`（`iPhone19,4`）主模拟器：

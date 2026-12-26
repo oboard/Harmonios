@@ -42,7 +42,7 @@ use std::ffi::{CString, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::Duration;
 
 /// C layout shared with ca_renderer_probe.cpp. All fields use Metal's raw
@@ -970,11 +970,58 @@ struct SharedPipelineCacheState {
 static SHARED_DEVICE: Mutex<Option<Device>> = Mutex::new(None);
 static SHARED_QUEUE: Mutex<Option<CommandQueue>> = Mutex::new(None);
 static SHARED_PIPELINE_CACHE: Mutex<Option<SharedPipelineCacheState>> = Mutex::new(None);
-static IOSURFACE_TEXTURES: OnceLock<Mutex<HashMap<u32, Texture>>> = OnceLock::new();
+
+// Packed and two-plane XR targets can coexist for one IOSurface. Keep the
+// canonical backing for views and readback. Only base scanout follows writes.
+struct SurfaceTextures<T = Texture> {
+    canonical: T,
+    // Allocate only when an XR target is observed. A late callback for a
+    // released/replaced surface can never write into its new registration.
+    scanout: Option<Arc<Mutex<Option<T>>>>,
+}
+
+impl<T: Clone> SurfaceTextures<T> {
+    fn new(canonical: T) -> Self {
+        Self { canonical, scanout: None }
+    }
+
+    fn displayed(&self) -> T {
+        self.scanout
+            .as_ref()
+            .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .unwrap_or_else(|| self.canonical.clone())
+    }
+
+    fn pending_write(
+        &mut self,
+        target: &T,
+        format: PixelFormat,
+        size: (u64, u64),
+        extent: (u64, u64),
+    ) -> Option<impl FnOnce() + use<T>> {
+        if size != extent {
+            return None;
+        }
+        let xr = matches!(format, PixelFormat::RGB10A82PXR10 | PixelFormat::BGR10XR);
+        if !xr && self.scanout.is_none() {
+            return None;
+        }
+        let slot = Arc::downgrade(self.scanout.get_or_insert_with(Default::default));
+        let next = xr.then(|| target.clone());
+        Some(move || {
+            if let Some(slot) = slot.upgrade() {
+                let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), next);
+                drop(old);
+            }
+        })
+    }
+}
+
+static IOSURFACE_TEXTURES: OnceLock<Mutex<HashMap<u32, SurfaceTextures>>> = OnceLock::new();
 static IOSURFACE_CPU_SEEDS: OnceLock<Mutex<HashMap<u32, u32>>> = OnceLock::new();
 static IOSURFACE_RELEASE_HOOK_ONCE: Once = Once::new();
 
-fn iosurface_textures() -> &'static Mutex<HashMap<u32, Texture>> {
+fn iosurface_textures() -> &'static Mutex<HashMap<u32, SurfaceTextures>> {
     IOSURFACE_TEXTURES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -999,7 +1046,7 @@ extern "C" fn iosurface_gpu_release_cb(
             true
         } else {
             map.get(&surface_id).is_some_and(|t| {
-                unsafe { t.vk_image() }.map(|i| i.as_raw()).unwrap_or(0) == expected_vk_image
+                unsafe { t.canonical.vk_image() }.map(|i| i.as_raw()).unwrap_or(0) == expected_vk_image
             })
         };
         if should_remove {
@@ -1194,20 +1241,33 @@ fn ensure_iosurface_release_hook() {
 
 /// Look up the retained shared `metal2vulkan_runtime::Texture` for `IOSurface` `surface_id`.
 pub(crate) fn lookup_iosurface_texture(surface_id: u32) -> Option<Texture> {
-    let map = iosurface_textures()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    map.get(&surface_id).cloned()
+    let map = iosurface_textures().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&surface_id).map(|entry| entry.canonical.clone())
 }
 
-fn mark_tex_iosurface_gpu_dirty(tex_handle: u64) {
-    if tex_handle == 0 {
+pub(crate) fn scanout_texture(id: u32) -> Option<Texture> {
+    let map = iosurface_textures().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&id).map(SurfaceTextures::displayed)
+}
+
+fn mark_tex_iosurface_gpu_dirty(tex_handle: u64, tex: &Texture, command: &CommandBuffer) {
+    let sid = crate::gpu::bridge::hm_gpu_texture_get_iosurface_id(tex_handle);
+    if sid == 0 {
         return;
     }
-    let sid = crate::gpu::bridge::hm_gpu_texture_get_iosurface_id(tex_handle);
-    if sid != 0 {
-        crate::iosurface::table().mark_gpu_dirty(sid);
+    let publish = {
+        let mut map = iosurface_textures().lock().unwrap_or_else(|e| e.into_inner());
+        map.get_mut(&sid).and_then(|entry| {
+            let extent = (entry.canonical.width(), entry.canonical.height());
+            entry.pending_write(tex, tex.pixel_format(), (tex.width(), tex.height()), extent)
+        })
+    };
+    if let Some(publish) = publish {
+        // Publish in queue order. If the command is abandoned or registration
+        // fails, the previous submitted image remains visible.
+        let _ = command.add_submission_handler(Box::new(move |_| publish()));
     }
+    crate::iosurface::table().mark_gpu_dirty(sid);
 }
 
 /// Synchronize a GPU-rendered `IOSurface` back into its CPU shared-memory pixel
@@ -1783,6 +1843,7 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&surface_id)
+            .map(|entry| &entry.canonical)
             .filter(|t| t.width() == width && t.height() == height)
             .cloned()
         {
@@ -1804,6 +1865,7 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(winner) = map
                 .get(&surface_id)
+                .map(|entry| &entry.canonical)
                 .filter(|t| t.width() == width && t.height() == height)
                 .cloned()
             {
@@ -1814,7 +1876,7 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
                     return Ok(owned_handle(view));
                 }
             }
-            let old = map.insert(surface_id, texture.clone());
+            let old = map.insert(surface_id, SurfaceTextures::new(texture.clone()));
             // Use the raw VkImage as canonical identifier; `IOSURFACE_TEXTURES` owns the Texture lifetime.
             (raw_vk_image, old)
         };
@@ -1859,7 +1921,7 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
                 .unwrap_or_else(|e| e.into_inner());
             if map
                 .get(&surface_id)
-                .is_some_and(|t| unsafe { t.vk_image() }.map(|i| i.as_raw()).unwrap_or(0) == raw_vk_image)
+                .is_some_and(|t| unsafe { t.canonical.vk_image() }.map(|i| i.as_raw()).unwrap_or(0) == raw_vk_image)
             {
                 map.remove(&surface_id);
             }
@@ -3942,9 +4004,8 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_render_encoder(
             if slot.texture == 0 {
                 continue;
             }
-            color.texture =
-                Some(unsafe { handle_ref::<Texture>(slot.texture, "texture")? }.clone());
-            mark_tex_iosurface_gpu_dirty(slot.texture);
+            let tex = unsafe { handle_ref::<Texture>(slot.texture, "texture")? };
+            color.texture = Some(tex.clone());
             color.level = slot.level;
             color.slice = slot.slice;
             color.depth_plane = slot.depth_plane;
@@ -3965,9 +4026,15 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_render_encoder(
         pass.render_target_width = info.render_target_width;
         pass.render_target_height = info.render_target_height;
         pass.default_raster_sample_count = info.default_raster_sample_count;
-        let encoder = unsafe { handle_ref::<CommandBuffer>(command_buffer, "command buffer")? }
-            .render_command_encoder(&pass)
-            .map_err(|e| e.to_string())?;
+        let command = unsafe { handle_ref::<CommandBuffer>(command_buffer, "command buffer")? };
+        let encoder = command.render_command_encoder(&pass).map_err(|e| e.to_string())?;
+        for (color, slot) in pass.color_attachments.iter().zip(&info.colors) {
+            if let Some(tex) = &color.texture {
+                if tex.storage_mode() != StorageMode::Memoryless {
+                    mark_tex_iosurface_gpu_dirty(slot.texture, tex, command);
+                }
+            }
+        }
         Ok(owned_handle(encoder))
     })
 }
@@ -4910,19 +4977,13 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_render_encoder_ex(
             }
             let tex = unsafe { handle_ref::<Texture>(slot.base.texture, "texture")? }.clone();
             let is_memoryless = tex.storage_mode() == StorageMode::Memoryless;
-            if !is_memoryless {
-                mark_tex_iosurface_gpu_dirty(slot.base.texture);
-            }
             color.texture = Some(tex);
             color.level = slot.base.level;
             color.slice = slot.base.slice;
             color.depth_plane = slot.base.depth_plane;
             if slot.resolve_texture != 0 {
-                mark_tex_iosurface_gpu_dirty(slot.resolve_texture);
-                color.resolve_texture = Some(
-                    unsafe { handle_ref::<Texture>(slot.resolve_texture, "resolve texture")? }
-                        .clone(),
-                );
+                let resolve = unsafe { handle_ref::<Texture>(slot.resolve_texture, "resolve texture")? };
+                color.resolve_texture = Some(resolve.clone());
                 color.resolve_level = slot.resolve_level;
                 color.resolve_slice = slot.resolve_slice;
                 color.resolve_depth_plane = slot.resolve_depth_plane;
@@ -5015,9 +5076,18 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_render_encoder_ex(
         pass.render_target_width = info.render_target_width;
         pass.render_target_height = info.render_target_height;
         pass.default_raster_sample_count = info.default_raster_sample_count;
-        let encoder = unsafe { handle_ref::<CommandBuffer>(command_buffer, "command buffer")? }
-            .render_command_encoder(&pass)
-            .map_err(|e| e.to_string())?;
+        let command = unsafe { handle_ref::<CommandBuffer>(command_buffer, "command buffer")? };
+        let encoder = command.render_command_encoder(&pass).map_err(|e| e.to_string())?;
+        for (color, slot) in pass.color_attachments.iter().zip(&info.colors) {
+            if let Some(tex) = &color.texture {
+                if tex.storage_mode() != StorageMode::Memoryless {
+                    mark_tex_iosurface_gpu_dirty(slot.base.texture, tex, command);
+                }
+            }
+            if let Some(resolve) = &color.resolve_texture {
+                mark_tex_iosurface_gpu_dirty(slot.resolve_texture, resolve, command);
+            }
+        }
         Ok(owned_handle(encoder))
     })
 }
@@ -5214,20 +5284,24 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_blend_color(
     })
 }
 
+struct BlitHandle {
+    encoder: BlitCommandEncoder,
+    command: CommandBuffer,
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_command_buffer_blit_encoder(command_buffer: u64) -> u64 {
     protect(0, || {
-        let encoder = unsafe { handle_ref::<CommandBuffer>(command_buffer, "command buffer")? }
-            .blit_command_encoder()
-            .map_err(|e| e.to_string())?;
-        Ok(owned_handle(encoder))
+        let command = unsafe { handle_ref::<CommandBuffer>(command_buffer, "command buffer")? };
+        let encoder = command.blit_command_encoder().map_err(|e| e.to_string())?;
+        Ok(owned_handle(BlitHandle { encoder, command: command.clone() }))
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_blit_release(encoder: u64) {
     protect((), || {
-        unsafe { release_handle::<BlitCommandEncoder>(encoder) };
+        unsafe { release_handle::<BlitHandle>(encoder) };
         Ok(())
     });
 }
@@ -5238,8 +5312,8 @@ pub unsafe extern "C" fn hm_metal_objc_blit_end(encoder: u64) -> i32 {
         if encoder == 0 || encoder > usize::MAX as u64 {
             return Err(format!("invalid blit encoder handle {encoder:#x}"));
         }
-        let encoder = unsafe { Box::from_raw(encoder as usize as *mut BlitCommandEncoder) };
-        (*encoder).end_encoding().map_err(|e| e.to_string())?;
+        let encoder = unsafe { Box::from_raw(encoder as usize as *mut BlitHandle) };
+        encoder.encoder.end_encoding().map_err(|e| e.to_string())?;
         Ok(0)
     })
 }
@@ -5256,7 +5330,7 @@ pub unsafe extern "C" fn hm_metal_objc_blit_copy_buffer_to_buffer(
     protect(1, || {
         let src = unsafe { handle_ref::<Buffer>(src_buffer, "source buffer")? };
         let dst = unsafe { handle_ref::<Buffer>(dst_buffer, "destination buffer")? };
-        unsafe { handle_mut::<BlitCommandEncoder>(encoder, "blit encoder")? }
+        unsafe { handle_mut::<BlitHandle>(encoder, "blit encoder")? }.encoder
             .copy_from_buffer_to_buffer(src, src_offset, dst, dst_offset, size)
             .map_err(|e| e.to_string())?;
         Ok(0)
@@ -5283,7 +5357,8 @@ pub unsafe extern "C" fn hm_metal_objc_blit_copy_buffer_to_texture(
     protect(1, || {
         let src = unsafe { handle_ref::<Buffer>(src_buffer, "source buffer")? };
         let dst = unsafe { handle_ref::<Texture>(dst_texture, "destination texture")? };
-        unsafe { handle_mut::<BlitCommandEncoder>(encoder, "blit encoder")? }
+        let blit = unsafe { handle_mut::<BlitHandle>(encoder, "blit encoder")? };
+        blit.encoder
             .copy_from_buffer_to_texture(
                 src,
                 src_offset,
@@ -5297,6 +5372,7 @@ pub unsafe extern "C" fn hm_metal_objc_blit_copy_buffer_to_texture(
                 BlitOption::None,
             )
             .map_err(|e| e.to_string())?;
+        mark_tex_iosurface_gpu_dirty(dst_texture, dst, &blit.command);
         Ok(0)
     })
 }
@@ -5321,7 +5397,7 @@ pub unsafe extern "C" fn hm_metal_objc_blit_copy_texture_to_buffer(
     protect(1, || {
         let src = unsafe { handle_ref::<Texture>(src_texture, "source texture")? };
         let dst = unsafe { handle_ref::<Buffer>(dst_buffer, "destination buffer")? };
-        unsafe { handle_mut::<BlitCommandEncoder>(encoder, "blit encoder")? }
+        unsafe { handle_mut::<BlitHandle>(encoder, "blit encoder")? }.encoder
             .copy_from_texture_to_buffer(
                 src,
                 src_slice,
@@ -5361,7 +5437,8 @@ pub unsafe extern "C" fn hm_metal_objc_blit_copy_texture_to_texture(
     protect(1, || {
         let src = unsafe { handle_ref::<Texture>(src_texture, "source texture")? };
         let dst = unsafe { handle_ref::<Texture>(dst_texture, "destination texture")? };
-        unsafe { handle_mut::<BlitCommandEncoder>(encoder, "blit encoder")? }
+        let blit = unsafe { handle_mut::<BlitHandle>(encoder, "blit encoder")? };
+        blit.encoder
             .copy_from_texture_to_texture(
                 src,
                 src_slice,
@@ -5374,7 +5451,7 @@ pub unsafe extern "C" fn hm_metal_objc_blit_copy_texture_to_texture(
                 Origin::new(dst_x, dst_y, dst_z),
             )
             .map_err(|e| e.to_string())?;
-        mark_tex_iosurface_gpu_dirty(dst_texture);
+        mark_tex_iosurface_gpu_dirty(dst_texture, dst, &blit.command);
         Ok(0)
     })
 }
@@ -5386,7 +5463,7 @@ pub unsafe extern "C" fn hm_metal_objc_blit_generate_mipmaps(
 ) -> i32 {
     protect(1, || {
         let tex = unsafe { handle_ref::<Texture>(texture, "texture")? };
-        unsafe { handle_mut::<BlitCommandEncoder>(encoder, "blit encoder")? }
+        unsafe { handle_mut::<BlitHandle>(encoder, "blit encoder")? }.encoder
             .generate_mipmaps(tex)
             .map_err(|e| e.to_string())?;
         Ok(0)
@@ -5635,7 +5712,7 @@ pub unsafe extern "C" fn hm_metal_objc_blit_fill_buffer(
     protect(1, || {
         let buf = unsafe { handle_ref::<Buffer>(buffer, "fill buffer")? };
         let end = location.saturating_add(length);
-        unsafe { handle_mut::<BlitCommandEncoder>(encoder, "blit encoder")? }
+        unsafe { handle_mut::<BlitHandle>(encoder, "blit encoder")? }.encoder
             .fill_buffer(buf, location..end, value)
             .map_err(|e| e.to_string())?;
         Ok(0)
@@ -5851,6 +5928,46 @@ pub unsafe extern "C" fn hm_metal_objc_work_counts_delta(
 #[cfg(test)]
 mod volume_texture_tests {
     use super::*;
+
+    #[test]
+    fn xr_scanout_follows_submission_order_and_drops_abandoned_frames() {
+        let panel = (1398, 2034);
+        let mut surface = SurfaceTextures::new(0);
+        let packed = surface.pending_write(&1, PixelFormat::BGR10XR, panel, panel).unwrap();
+        let planar = surface.pending_write(&2, PixelFormat::RGB10A82PXR10, panel, panel).unwrap();
+        assert_eq!(surface.displayed(), 0);
+        planar();
+        assert_eq!(surface.displayed(), 2);
+        packed();
+        assert_eq!(surface.displayed(), 1);
+        drop(surface.pending_write(&3, PixelFormat::BGR10XR, panel, panel));
+        assert_eq!(surface.displayed(), 1);
+        assert_eq!(surface.canonical, 0);
+    }
+
+    #[test]
+    fn xr_scanout_ignores_smaller_planes_and_restores_canonical_on_ordinary_writes() {
+        let panel = (1398, 2034);
+        let mut surface = SurfaceTextures::new(0);
+        assert!(surface.pending_write(&0, PixelFormat::BGRA8Unorm, panel, panel).is_none());
+        surface.pending_write(&1, PixelFormat::BGR10XR, panel, panel).unwrap()();
+        assert!(surface.pending_write(&2, PixelFormat::BGR10XR, (699, 1017), panel).is_none());
+        assert_eq!(surface.displayed(), 1);
+        surface.pending_write(&0, PixelFormat::BGRA8Unorm, panel, panel).unwrap()();
+        assert_eq!(surface.displayed(), 0);
+    }
+
+    #[test]
+    fn xr_scanout_does_not_publish_into_a_reused_surface_id() {
+        let panel = (1398, 2034);
+        let mut surface = SurfaceTextures::new(0);
+        let late = surface.pending_write(&1, PixelFormat::BGR10XR, panel, panel).unwrap();
+        let old_slot = Arc::downgrade(surface.scanout.as_ref().unwrap());
+        surface = SurfaceTextures::new(2);
+        assert!(old_slot.upgrade().is_none());
+        late();
+        assert_eq!(surface.displayed(), 2);
+    }
 
     #[test]
     #[ignore = "requires a real Vulkan ICD; run explicitly with the host GPU"]
