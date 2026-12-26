@@ -142,6 +142,14 @@
   - **启动速度（`252–278s` vs `31s`）**：`SpringBoard` 仍触发 `4.3M–10.1M` 次 `SharedTextNominalRedirect`（主要集中在 `libswiftCore` `0x6101c7009c..0x6101c793bc` 读取名义 Swift 元数据指针），需在 AOT 改写阶段将 `__swift5_types`/`__swift5_proto` 相对指针解析路径纳入优化，才能将冷/热启压缩至 `< 45s`。
   - **桌面首帧渲染与 100+ 实测**：`SpringBoard` 已稳定到达 `BOOT_READY` 且突破 `Swift null-VWT` (`0x618286ebd0`)，但 `0x618286ebd0` 跳过 `initWithCopy` 后约 53s 调用方解引用未初始化输出缓冲触发 `pc=0x0` 导致 `SpringBoard` 重启，桌面尚未出现首帧图标，需根治 `0x618286ebb4` 元数据访问器返回非对齐地址 `0x62611e459c` 的原因后，再补测桌面滑动 `SimFps1s` 与 100+ 真机并发 App 压测。
 
+### 2026-12-26 应用切换截图和性能日志离线回归
+
+- 准备两组同机型、方向、主题、语言和缩放的 JPEG 或 PNG 截图，按操作顺序以相同文件名编号（例如 `01.png`、`02.png`），每步等待动画结束。使用独立采集的基准和待测画面，避免只用计数器判断页面已更新。
+- 使用 Pillow 9.1 及以上版本，基准序列至少要有一次可见的页面变化。运行 `python3 tools/verify_app_switch.py expected/ actual/ --max-mae 10`。跳过顶部 5%，将内容缩放为 128×128，计算 RGB 平均绝对偏差。阈值应按场景校准。黑屏、尺寸不符、与上一预期页更接近的旧画面也可触发失败。动态内容或小区域变化需另行人工复核。
+- 可选 `--hilog run.log --pid 1234 --max-boot-ms 35000 --max-rss-mb 4200`，按本次进程检查日志。`--min-median-fps` 衡量所给时间段内 `SimFps1s` 窗口中位数，含静止窗口。只提供同一轮的日志。进程退出码 0 表示通过，1 表示回归，2 表示输入无效或缺少指定指标。
+- 如果应用退出后屏幕仍停留在最后一帧，可追加 `--require-guest 42`。此处 `42` 是需要持续运行的来宾应用 PID，`--pid` 仍是宿主 PID。使用覆盖应用启动至最后一次截图的完整日志。指定进程的 `VPM fault` 或 `VPM exited` 会令检查失败，只有启动代理记录或缺少应用启动证据时按无效输入处理。检查只反映日志覆盖期间的事件，不能证明应用一直响应。
+- Pura X Max 的桌面、设置、通用、退回桌面、恢复、滚动及返回共 8 帧跨轮次对照通过。替换一帧为前页、插入黑屏、收紧启动上限均触发回归；错误 PID 被拒绝。`python3 tests/verify_app_switch_test.py` 运行合成用例。截图和原始日志仅留本地。
+
 ### 2026-12-25 Shared-`__TEXT` + Private-`__DATA` AOT 改写引擎主模拟器真机突破与性能对比实测（`MRT-AL10` / iOS 27.3 `24C69` / `v1001437`）
 
 - **真机验证环境**：`MRT-AL10`（`10.0.0.140:37269`），`vCode 1001437`，`ioscache`（Shared-`__TEXT` AOT，`payloadSha256=6ff577e0f905b472+59e6f22f619b6a4e`）、`hmruntime`（`v1001437`，`runtime hash=9bac40f3124e`）、`iossystm`（`payloadSha256=ab03618f3b8798f1`）。
