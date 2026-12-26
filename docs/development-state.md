@@ -1,3 +1,11 @@
+### 2026-12-26 Pura X Max 启动时重复读取布局索引
+
+- `hm_try_load_shared_text_layout` 在多个来宾进程启动时探测同一份 `package.json`。旧布局缺少 `sharedTextLayout`，每次探测仍要完整读取并扫描文件。
+- `native/platform/data_pager.cpp` 只缓存最近一个文件的解析结果，也记录缺少布局的结果。通过已打开文件的设备、inode、长度和纳秒级修改及状态变更时间判断是否复用。冷读串行，完整读取后再次核对文件信息，不保留原始文本。
+- **合成对照**：Mac arm64、Apple Clang 21、`-O2`，64,617,022 字节 JSON，填充字段在前，分别省略布局或在末尾添加有效布局。每轮用新进程先读一次，再连续探测十次。五轮的十次合计耗时中位数，旧布局从 1672.091 ms 降至 0.175 ms，共享布局从 1682.020 ms 降至 0.173 ms。数据仅覆盖布局探测。
+- **真机集成**：HOP-AL00、OpenHarmony 7.0.0.130、Maleoon 935，沿用本机 iPhone Duo 兼容配置。包含相同索引实现的本机集成版记录 `FIRST_FRAME` 9.482 s、`BOOT_READY` 22.511 s，并确认设置列表可见。该包还含本机其他适配，未在手机上做单补丁计时对照。
+- **回归**：`tests/native_vthread_pool.cpp` 覆盖旧布局、原地更新、同长度替换、并发副本隔离及删除。`tests/native_shared_text.cpp` 和 `hmruntime` 的 `PackageHsp` 构建通过。
+
 ### 2026-12-26 watchOS Shared-`__TEXT` 提速与崩溃定位、安装器 `no stub gap` 兜底及 1× 缩放修复（`v1001487`–`v1001492`）
 
 - **部署与验证状态（`MRT-AL10` `10.0.0.140:37269`）**：

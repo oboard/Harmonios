@@ -2843,16 +2843,8 @@ void ParseRangeArray(const std::string &obj, const char *key, std::vector<HmShar
         cursor = elemEnd + 1;
     }
 }
-} // namespace
 
-bool hm_load_shared_text_layout_json(const std::string &packageJsonPath,
-    HmSharedTextLayout &out) {
-    out = {};
-    if (packageJsonPath.empty()) return false;
-    std::ifstream ifs(packageJsonPath);
-    if (!ifs.is_open()) return false;
-    std::string content((std::istreambuf_iterator<char>(ifs)),
-                        std::istreambuf_iterator<char>());
+bool ParseSharedTextLayout(const std::string &content, HmSharedTextLayout &out) {
     const std::string key = "\"sharedTextLayout\"";
     size_t pos = content.find(key);
     if (pos == std::string::npos) return false;
@@ -2887,4 +2879,55 @@ bool hm_load_shared_text_layout_json(const std::string &packageJsonPath,
     }
     out.enabled = true;
     return true;
+}
+} // namespace
+
+bool hm_load_shared_text_layout_json(const std::string &packageJsonPath,
+    HmSharedTextLayout &out) {
+    out = {};
+    if (packageJsonPath.empty()) return false;
+
+    // Guest processes probe the same large manifest, even on legacy caches
+    // without sharedTextLayout. Keep one parsed result, never the file bytes.
+    static std::mutex mutex;
+    static struct stat cachedInfo {};
+    static HmSharedTextLayout cachedLayout;
+    const auto same = [](const struct stat &a, const struct stat &b) {
+#if defined(__APPLE__)
+        const auto &ac = a.st_ctimespec, &bc = b.st_ctimespec;
+#else
+        const auto &ac = a.st_ctim, &bc = b.st_ctim;
+#endif
+        return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_size == b.st_size &&
+            ModifiedNs(a) == ModifiedNs(b) && ac.tv_sec == bc.tv_sec && ac.tv_nsec == bc.tv_nsec;
+    };
+
+    // Serialize cold reads and bind the key to the opened file, not a path
+    // which an installer may have replaced between stat and open.
+    std::lock_guard<std::mutex> lock(mutex);
+    struct ManifestFd {
+        int fd;
+        ~ManifestFd() { if (fd >= 0) close(fd); }
+    } file {open(packageJsonPath.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK)};
+    const int fd = file.fd;
+    if (fd < 0) return false;
+    struct stat info {};
+    if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_size <= 0 ||
+        static_cast<uint64_t>(info.st_size) > std::string().max_size()) {
+        return false;
+    }
+    if (same(info, cachedInfo)) {
+        out = cachedLayout;
+        return out.enabled;
+    }
+
+    std::string content(static_cast<size_t>(info.st_size), 0);
+    struct stat after {};
+    const bool complete = Read(fd, 0, content.data(), content.size()) &&
+        fstat(fd, &after) == 0 && same(info, after);
+    if (!complete) return false;
+    const bool enabled = ParseSharedTextLayout(content, out);
+    cachedInfo = after;
+    cachedLayout = out;
+    return enabled;
 }
