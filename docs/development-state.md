@@ -160,6 +160,13 @@
   - **真机实测**：点击「展开」成功触发 `backboardd` + `SpringBoard` 热重启并切至原生 **`2853×2007 @3x`**（`stride=11520`，[duo_v1415_unfolded.jpeg](file:///Users/oboard/.gemini/antigravity/brain/c06f7962-1324-40d1-8f20-8c66ee96c5a7/scratch/duo_v1415_unfolded.jpeg)）。
   - **待续项**：① Shared-`__TEXT` `libswiftCore` 指针同一性攻关以真正解锁 `100+` 并发进程；② 原生状态栏 Wi-Fi 图标（`SBWiFiManager` → `systemstatusd`）；③ Duo 热重启 `backboardd` 后 HID 队列重绑与 AssistiveTouch 菜单响应。
 
+### 2026-12-27 指南针的反向地理编码请求
+
+- 在 Pura X Max（HOP-AL00、Maleoon 935、OpenHarmony 7.0.0.130）运行 iOS 27.3 时，指南针显示表盘后四次出现同一 `NSInvalidArgumentException`。`HMGeoTicket` 只有 `submitWithHandler:queue:networkActivity:`，缺少指南针请求的 `submitWithHandler:networkActivity:queue:`。
+- 为这两个选择器复用 `TicketSubmitQueue3`。首参都是回调，沿用现有同步交付方式，未增加异步排队、网络访问或权限。
+- 在 macOS 的 Objective-C 运行时对照方法注册，模拟来宾符号接口和回调接收端。上游缺少该方法，修复后两种顺序的处理函数各接收一次正确的回调。独立 `hmruntime` 构建通过。
+- 同一生产源码的本机集成包验证：指南针冷启动后收到 `GEOMapItem` 回调；切到计算器再返回，超过一分钟仍是原进程且表盘可见。保留本机其他适配，未验证磁力计、航向精度或队列调度语义。
+
 ### 2026-12-25 PR #21 Shared-`__TEXT` 真机实测（`MRT-AL10` / iPhone Duo iOS 27.3 `24C69` / `v1001431`）：`launchd` 完整启动并拉起子进程（`VmSize 431GB → 67GB`、`PSS 58MB`），定位 `libobjc` / `libswiftCore` 指针同一性边界
 
 - **已完成并真机验证（`10.0.0.140:37269` `MRT-AL10`，`vCode 1001431`，Shared-`__TEXT` `hmc_9096.hsp`）**：
