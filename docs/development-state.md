@@ -1,3 +1,32 @@
+### 2026-12-27 iOS 宿主状态栏全量透传、精确 `@2x` 缩放、鸿蒙原生 AssistiveTouch 与安装器细节优化（`MRT-AL10` / `v1001528`）
+
+- **已验证成果（`MRT-AL10` `10.0.0.140:37269`，iOS 27.3 `24C69` + watchOS 27.2 `24S118`）**：
+  1. **iOS 宿主状态栏全量透传**（[SimulatorHardwareBridge.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/model/SimulatorHardwareBridge.ets)、[vpm_hardware_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_hardware_bridge.cpp)、[control_center_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/control_center/control_center_kit.cpp)）：
+     - 宿主机实时采样 `@kit.BasicServicesKit` `batteryInfo`（电量/充电/外接电源）、`@kit.TelephonyKit` `radio`（蜂窝信号格数/5G·4G 制式/运营商名）及已有 Wi-Fi RSSI/连接态与蓝牙状态；
+     - 在 `SpringBoard` 基类 `STStatusDomain` 统一按运行期类精确分派 `STWifiStatusDomain` / `STBatteryStatusDomain` / `STTelephonyStatusDomain`（避免父类 swizzle 污染 `STMediaStatusDomain` 等其余域），真机截屏确认左上角 `00:13` 与右上角 **4 格蜂窝信号 + 3 格 Wi-Fi + 77% 绿色充电闪电电量**完整显示（零额外守护进程槽位）。
+  2. **精确 `@2x` 缩放（`2/3`）与 Apple Watch 原生 `1.0x` 居中修复**（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)、[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)）：
+     - iPhone `@3x` 屏（`1272×2860`）默认以 `2/3` 渲染为 `848×1906 @2x`，保持 `424×953 pt` 逻辑布局 1:1 不变形，像素填充量减少 56%，实测桌面 **`120.0 fps`**（`p50=602us`）；
+     - Apple Watch（`≤512×512`）强制保持原生 `1.0x`（`352×430`），修复开机白苹果偏移左上角问题。
+  3. **关闭 iOS 默认辅助触控 + 鸿蒙原生 ArkUI AssistiveTouch**（[vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs)、[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)、[SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)）：
+     - 自动关闭旧自动注入的 `AssistiveTouchEnabled` 并移除 `com.apple.assistivetouchd` 预拉起，省出 1 个 VA 槽位；
+     - 新增仿 iOS 同心圆悬浮球与 `BlurStyle.COMPONENT_ULTRA_THICK` 鸿蒙原生高斯模糊 + `SymbolGlyph` 3×3 菜单（主屏幕双通道稳退全屏 App、多任务、控制中心、通知中心、锁屏、静音、聚焦搜索、果易通安装器、导出日志）；
+     - 启动超时弹窗改为受 `@State` 控制的顶层浮层，`BOOT_READY`（含 watchOS `ClockFace` 就绪判定）触发后立即自动 dismiss。
+  4. **安装器 UI 细节调整**（[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)、[string.json](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/resources/zh_CN/element/string.json)）：
+     - 移除渲染分辨率下方冗余描述，改为 `省电 / 2x / 原生`；「模拟设备机型」改为「模拟机型」；「系统固件」卡片移至「运行环境组件」上方；实例 Sheet「桌面图标」改为「添加到桌面」，「删除」增加二次确认弹窗。
+
+### 2026-12-26 Apple Watch（watchOS 27.2 `24S118` / `Watch7,1`）启动修复与表盘真机验证（`MRT-AL10` / `v1001523`）
+
+- **问题根因（两层叠加）**：
+  1. **残留 Shared-`__TEXT` 缓存不兼容**：真机 watchOS 缓存模块 `hmc_e663`（`sysroot-hmc_e663/package.json`）仍保留早期 Shared-`__TEXT` AOT 构建产物（`sharedTextLayout.enabled: true`，1,565 万条重写 `ADRP` 跳转桩）；在 `hmruntime` 回归标准模式后，`/sbin/launchd` 在首条重写桩处以 `x18=0` 访问 32 MiB 未映射空洞（`0x70699d0948`）立即触发 `SIGSEGV`（`dyld-execution-fault/11`），进程数为 `0`。同时 `tools/converter/src/toolkit/mod.rs` 的 `enable_shared_text` 默认仍为 `true` 且 `is_ioscache_so_current` 未拒绝旧 Shared-`__TEXT` 缓存。
+  2. **`nanoregistry` 跨 OS 误裁剪导致 `Carousel` 死锁**：重建标准模式 `hmc_e663` 后 `launchd` 与 30 个进程正常拉起，但 `Carousel` 主线程卡死在 `BulletinDistributorGizmo -> NanoRegistry -> dispatch_semaphore_wait`（`sys=515 ulock_wait`）。原因是 [profile.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/profile.rs) 全局将 `nanoregistry` 置为 `Parked`，在 iPhone 上安全省槽位，但 Apple Watch `Carousel` 主线程同步强依赖真实 `nanoregistryd`。
+- **修复内容**：
+  1. [mod.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/mod.rs)：将 `enable_shared_text` 改为默认关闭（仅显式 `HM_SHARED_TEXT_CACHE=1/true` 开启），并在 `is_ioscache_so_current` 中新增 `is_stale_shared_text_cache` 检测（存在 `pages-sharedtext-stub-00.bin` 或 `package.json` 含 `"sharedTextLayout"` 时自动判定失效并触发标准模式重建）。
+  2. [profile.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/profile.rs)：在 `is_spec_enabled` 中为 `nanoregistry` 增加 `crate::darwin::sysctl::is_watchos()` 放行门控，仅 watchOS 放行真实 `nanoregistryd`/`nanoregistrylaunchd`，保留 iOS 的省槽位收益。
+  3. 在真机 `MRT-AL10`（`10.0.0.140:37269`）从本机 `Watch7,1_27.2_24S118_Restore.ipsw` 以标准模式重建并重装 `hmc_e663.hsp` + `cache-data.pack`（`sharedTextLayout` 计数 `0`），更新 `hmruntime` 至 `v1001523`（`payloadSha256=47eb86505729bdf4`）。
+- **真机验证证据（`MRT-AL10` / watchOS 27.2 `24S118` / `Watch7,1`）**：
+  - 冷启动成功拉起 `Carousel`、`backboardd`、`nanoregistryd`、`nanoregistrylaunchd`、`ClockFace.app`、`nanotimekitd`、`gizmoappd`、`photosfaced` 等 40 个进程（`PSS=1743MB`, `MemAvail=3296MB`, `vmas=20644`），`backboardd scanout` 正常呈现（`320x320 ok=1 status=frame-presented`）。
+  - `snapshot_display` 截屏视觉确认 Apple Watch Series 9 · 41mm 完整显示表盘界面（时间 `23:26` 与底部运动/表盘/音乐复杂功能图标清晰渲染）。
+
 ### 2026-12-26 剥离 Shared-`__TEXT` 回归标准模式、集中式 Rust 守护进程 Profile 与 **23 进程 / 15.4s 启动 / 33 空闲 VA 槽位**达成（`MRT-AL10` / iOS 27.3 `24C69` / `v1001512`–`v1001518`）
 
 - **战略收口与环境基线（`MRT-AL10` `10.0.0.140:37269`，iOS 27.3 `24C69`）**：
