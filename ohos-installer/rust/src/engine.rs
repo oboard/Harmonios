@@ -47,7 +47,7 @@ const DEFAULT_VERSION_CODE: u32 = 1000041;
 const MAX_LOGS: usize = 300;
 
 fn default_render_scale() -> f32 {
-    0.5
+    0.67
 }
 
 fn normalize_render_scale(scale: f32) -> f32 {
@@ -89,6 +89,8 @@ pub struct PersistedState {
     #[serde(default = "default_assistive_touch_enabled")]
     pub assistive_touch_enabled: bool,
     #[serde(default)]
+    pub reduce_transparency: bool,
+    #[serde(default)]
     pub active_vm_root_rel: String,
     #[serde(default)]
     pub active_vm_os_type: String,
@@ -111,6 +113,8 @@ pub struct SimFeatureFlags {
     pub render_scale: f32,
     #[serde(default = "default_assistive_touch_enabled")]
     pub assistive_touch_enabled: bool,
+    #[serde(default)]
+    pub reduce_transparency: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -543,28 +547,93 @@ impl OhosInstallerEngine {
             .unwrap_or_else(|_| DEFAULT_TARGET_BUNDLE.to_string())
     }
 
+    fn device_model_display_name(model: &str) -> Option<String> {
+        let m = model.trim();
+        if m.is_empty() {
+            return None;
+        }
+        let label = match m {
+            "iPhone19,4" => "iPhone Duo",
+            "iPhone18,2" => "iPhone 17 Pro Max",
+            "iPhone18,1" => "iPhone 17 Pro",
+            "iPhone17,2" => "iPhone 16 Pro Max",
+            "iPhone17,1" => "iPhone 16 Pro",
+            "iPhone17,4" => "iPhone 16 Plus",
+            "iPhone17,3" => "iPhone 16",
+            "iPhone16,2" => "iPhone 15 Pro Max",
+            "iPhone16,1" => "iPhone 15 Pro",
+            "iPhone15,5" => "iPhone 15 Plus",
+            "iPhone15,4" => "iPhone 15",
+            "iPhone15,3" => "iPhone 14 Pro Max",
+            "iPhone15,2" => "iPhone 14 Pro",
+            "iPhone14,8" => "iPhone 14 Plus",
+            "iPhone14,7" => "iPhone 14",
+            "iPhone14,3" => "iPhone 13 Pro Max",
+            "iPhone14,2" => "iPhone 13 Pro",
+            "iPhone14,5" => "iPhone 13",
+            "iPhone14,4" => "iPhone 13 mini",
+            "iPhone14,6" => "iPhone SE (3rd gen)",
+            "iPhone13,4" => "iPhone 12 Pro Max",
+            "iPhone13,2" => "iPhone 12",
+            "iPhone12,5" => "iPhone 11 Pro Max",
+            "iPhone12,1" => "iPhone 11",
+            "iPad16,5" => "iPad Pro 13\" (M4)",
+            "iPad16,3" => "iPad Pro 11\" (M4)",
+            "iPad14,10" => "iPad Air 13\" (M2)",
+            "iPad14,8" => "iPad Air 11\" (M2)",
+            "iPad16,1" => "iPad mini (A17 Pro)",
+            "iPad13,18" => "iPad (10th gen)",
+            "Watch7,5" => "Apple Watch Ultra 2",
+            "Watch7,2" => "Apple Watch Series 9",
+            "Watch7,1" => "Apple Watch Series 9",
+            _ => m,
+        };
+        Some(label.to_string())
+    }
+
     /// Read the primary VM's custom display name from `vm_instances.json` so
     /// `fun.oboard.harmonios`'s HarmonyOS desktop icon label matches the primary device name.
+    /// Falls back to the human-readable device model name if the VM name is empty or a generic placeholder.
     fn primary_vm_display_name(&self) -> Option<String> {
-        let raw = fs::read_to_string(self.files_dir.join("vm_instances.json")).ok()?;
-        let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-        let primary_id = val.get("primaryId").and_then(|v| v.as_str()).unwrap_or("");
-        let instances = val.get("instances")?.as_array()?;
-        let found = instances
-            .iter()
-            .find(|it| it.get("isPrimary").and_then(|v| v.as_bool()) == Some(true))
-            .or_else(|| {
-                instances
-                    .iter()
-                    .find(|it| it.get("id").and_then(|v| v.as_str()) == Some(primary_id))
-            })
-            .or_else(|| instances.first())?;
-        let name = found.get("name")?.as_str()?.trim();
-        if name.is_empty() {
-            None
-        } else {
-            Some(name.to_string())
+        if let Ok(raw) = fs::read_to_string(self.files_dir.join("vm_instances.json")) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let primary_id = val.get("primaryId").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(instances) = val.get("instances").and_then(|v| v.as_array()) {
+                    if let Some(found) = instances
+                        .iter()
+                        .find(|it| it.get("isPrimary").and_then(|v| v.as_bool()) == Some(true))
+                        .or_else(|| {
+                            instances
+                                .iter()
+                                .find(|it| it.get("id").and_then(|v| v.as_str()) == Some(primary_id))
+                        })
+                        .or_else(|| instances.first())
+                    {
+                        let name = found
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        if !name.is_empty() && name != "主模拟器" && name != "果易通" {
+                            return Some(name.to_string());
+                        }
+                        if let Some(vm_model) = found.get("deviceModel").and_then(|v| v.as_str()) {
+                            if let Some(label) = Self::device_model_display_name(vm_model) {
+                                return Some(label);
+                            }
+                        }
+                    }
+                }
+            }
         }
+        let persisted_model = self
+            .persisted
+            .lock()
+            .ok()
+            .map(|p| p.device_model.clone())
+            .unwrap_or_default();
+        Self::device_model_display_name(&persisted_model)
+            .or_else(|| Self::device_model_display_name("iPhone15,3"))
     }
 
     fn signing_material(&self) -> Result<SigningMaterial, String> {
@@ -1044,6 +1113,20 @@ impl OhosInstallerEngine {
         } else {
             (String::new(), String::new())
         };
+        if has_launcher {
+            if let Some(rt) = self.probe_reduce_transparency(addr, &bundle) {
+                let mut changed = false;
+                if let Ok(mut p) = self.persisted.lock() {
+                    if p.reduce_transparency != rt {
+                        p.reduce_transparency = rt;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.save_persisted();
+                }
+            }
+        }
 
         let status = DeviceStatus {
             connected: true,
@@ -1625,7 +1708,16 @@ impl OhosInstallerEngine {
             })
             .unwrap_or_default();
 
-        let (persisted_sileo, persisted_tweaks, wallpaper_enabled, widgets_enabled, device_model, render_scale, assistive_touch_enabled) = self
+        let (
+            persisted_sileo,
+            persisted_tweaks,
+            wallpaper_enabled,
+            widgets_enabled,
+            device_model,
+            render_scale,
+            assistive_touch_enabled,
+            reduce_transparency,
+        ) = self
             .persisted
             .lock()
             .ok()
@@ -1638,9 +1730,19 @@ impl OhosInstallerEngine {
                     p.device_model.clone(),
                     normalize_render_scale(p.render_scale),
                     p.assistive_touch_enabled,
+                    p.reduce_transparency,
                 )
             })
-            .unwrap_or((false, false, false, false, String::new(), default_render_scale(), true));
+            .unwrap_or((
+                false,
+                false,
+                false,
+                false,
+                String::new(),
+                default_render_scale(),
+                true,
+                false,
+            ));
         let dl_dir = jailbreak::downloads_dir(&self.files_dir);
         let dl_ready = jailbreak::downloads_ready(&dl_dir);
         let local_sileo_deb_ready = jailbreak::local_sileo_deb_path(&dl_dir).is_some();
@@ -1679,6 +1781,7 @@ impl OhosInstallerEngine {
                 device_model,
                 render_scale,
                 assistive_touch_enabled,
+                reduce_transparency,
             },
             job,
         }
@@ -2122,8 +2225,11 @@ impl OhosInstallerEngine {
         let _ = fs::remove_file(&runtime_unsigned);
 
         self.set_progress(58, "正在准备并签名新版果易通主程序 (harmonios.hap)...");
-        let entry_src = if target_bms_vc != bundled_vc {
-            let primary_label = self.primary_vm_display_name();
+        let primary_label = self.primary_vm_display_name();
+        let entry_src = if target_bms_vc != bundled_vc
+            || bundle != "fun.oboard.harmonios"
+            || primary_label.is_some()
+        {
             repack_base_hap_with_label(
                 &tmpl_entry,
                 &bundle,
@@ -2188,8 +2294,11 @@ impl OhosInstallerEngine {
         let entry_signed = work.join("harmonios-only-signed.hap");
 
         self.set_progress(25, "正在准备果易通主程序 (harmonios.hap)...");
-        let entry_src = if target_bms_vc != bundled_vc {
-            let primary_label = self.primary_vm_display_name();
+        let primary_label = self.primary_vm_display_name();
+        let entry_src = if target_bms_vc != bundled_vc
+            || bundle != "fun.oboard.harmonios"
+            || primary_label.is_some()
+        {
             repack_base_hap_with_label(
                 &tmpl_entry,
                 &bundle,
@@ -3562,8 +3671,11 @@ impl OhosInstallerEngine {
             } else {
                 tmpl_runtime.as_path()
             };
-            let entry_src = if target_version_code != bundled_version_code {
-                let primary_label = self.primary_vm_display_name();
+            let primary_label = self.primary_vm_display_name();
+            let entry_src = if target_version_code != bundled_version_code
+                || bundle != "fun.oboard.harmonios"
+                || primary_label.is_some()
+            {
                 repack_base_hap_with_label(
                     &tmpl_entry,
                     &bundle,
@@ -6268,6 +6380,7 @@ impl OhosInstallerEngine {
         device_model: String,
         render_scale: f32,
         assistive_touch_enabled: bool,
+        reduce_transparency: bool,
     ) -> Result<SimFeatureFlags, String> {
         let model = device_model.trim().to_string();
         let scale = normalize_render_scale(render_scale);
@@ -6281,6 +6394,7 @@ impl OhosInstallerEngine {
             p.device_model = model.clone();
             p.render_scale = scale;
             p.assistive_touch_enabled = assistive_touch_enabled;
+            p.reduce_transparency = reduce_transparency;
             if p.target_bundle.is_empty() {
                 DEFAULT_TARGET_BUNDLE.to_string()
             } else {
@@ -6302,11 +6416,103 @@ impl OhosInstallerEngine {
             device_model: model,
             render_scale: scale,
             assistive_touch_enabled,
+            reduce_transparency,
         };
         if connected && !addr.is_empty() {
             self.sync_feature_flags_to_device(&addr, &bundle, &flags)?;
+            self.sync_reduce_transparency_to_device(&addr, &bundle, reduce_transparency)?;
         }
         Ok(flags)
+    }
+
+    fn probe_reduce_transparency(&self, addr: &str, bundle: &str) -> Option<bool> {
+        let feat_dir = self.work_dir().join("features");
+        let _ = fs::create_dir_all(&feat_dir);
+        let local_plist = feat_dir.join("probe_com.apple.Accessibility.plist");
+        let _ = fs::remove_file(&local_plist);
+        let local_str = local_plist.to_string_lossy().to_string();
+        let active_root_dev = Self::device_root_path(&self.active_vm_root_rel());
+        let candidates = [
+            format!("{active_root_dev}/private/var/mobile/Library/Preferences/com.apple.Accessibility.plist"),
+            format!("{active_root_dev}/var/mobile/Library/Preferences/com.apple.Accessibility.plist"),
+        ];
+        let mut fetched = false;
+        for remote in &candidates {
+            if let Ok(out) = self.run_hdc(
+                Some(addr),
+                &["file", "recv", "-b", bundle, remote, &local_str],
+            ) {
+                if !out.contains("[Fail]") && local_plist.is_file() {
+                    fetched = true;
+                    break;
+                }
+            }
+        }
+        if !fetched {
+            let _ = fs::remove_file(&local_plist);
+            return None;
+        }
+        let val = plist::Value::from_file(&local_plist).ok();
+        let _ = fs::remove_file(&local_plist);
+        let dict = val.as_ref().and_then(|v| v.as_dictionary())?;
+        dict.get("EnhancedBackgroundContrastEnabled").and_then(|v| {
+            v.as_boolean()
+                .or_else(|| v.as_unsigned_integer().map(|n| n != 0))
+                .or_else(|| v.as_signed_integer().map(|n| n != 0))
+        })
+    }
+
+    fn sync_reduce_transparency_to_device(
+        &self,
+        addr: &str,
+        bundle: &str,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let feat_dir = self.work_dir().join("features");
+        fs::create_dir_all(&feat_dir).map_err(|e| e.to_string())?;
+        let local_plist = feat_dir.join("com.apple.Accessibility.plist");
+        let _ = fs::remove_file(&local_plist);
+        let local_str = local_plist.to_string_lossy().to_string();
+        let active_root_dev = Self::device_root_path(&self.active_vm_root_rel());
+        let pref_dir_remote = format!("{active_root_dev}/private/var/mobile/Library/Preferences");
+        let remote_plist = format!("{pref_dir_remote}/com.apple.Accessibility.plist");
+        let _ = self.run_hdc(
+            Some(addr),
+            &["shell", "-b", bundle, &format!("mkdir -p '{pref_dir_remote}'")],
+        );
+
+        let mut dict = match self.run_hdc(
+            Some(addr),
+            &["file", "recv", "-b", bundle, &remote_plist, &local_str],
+        ) {
+            Ok(out) if !out.contains("[Fail]") && local_plist.is_file() => {
+                plist::Value::from_file(&local_plist)
+                    .ok()
+                    .and_then(|v| v.into_dictionary())
+                    .unwrap_or_default()
+            }
+            _ => plist::Dictionary::new(),
+        };
+        dict.insert(
+            "EnhancedBackgroundContrastEnabled".to_string(),
+            plist::Value::Boolean(enabled),
+        );
+        plist::Value::Dictionary(dict)
+            .to_file_binary(&local_plist)
+            .map_err(|e| format!("序列化 com.apple.Accessibility.plist 失败: {e}"))?;
+
+        let send_out = self.run_hdc(
+            Some(addr),
+            &["file", "send", "-b", bundle, &local_str, &remote_plist],
+        )?;
+        let _ = fs::remove_file(&local_plist);
+        if send_out.contains("[Fail]") {
+            return Err(format!(
+                "写入 com.apple.Accessibility.plist 失败: {}",
+                send_out.trim()
+            ));
+        }
+        Ok(())
     }
 
     fn sync_feature_flags_to_device(

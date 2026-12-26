@@ -311,6 +311,13 @@
     { "name": "features_device_tag_island", "value": "Dynamic Island" },
     { "name": "features_device_tag_notch", "value": "Notch" },
     { "name": "features_device_tag_home", "value": "Home Button" },
-    { "name": "features_device_tag_pad", "value": "iPad" }
+    { "name": "features_device_tag_pad", "value": "iPad" },
+    { "name": "features_display_title", "value": "Display" },
+    { "name": "features_display_sheet_title", "value": "Display Settings" },
+    { "name": "features_display_scaling_title", "value": "Enable Scaling" },
+    { "name": "features_display_scaling_desc", "value": "Lowers render resolution proportionally to improve frame rate and battery life; when off, renders natively at 1.0×." },
+    { "name": "features_display_scale_ratio_title", "value": "Scale Ratio" },
+    { "name": "features_display_resolution_title", "value": "Resolution" },
+    { "name": "features_reduce_transparency_title", "value": "Reduce Transparency" }
   ]
 }

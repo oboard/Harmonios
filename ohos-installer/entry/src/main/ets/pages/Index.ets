@@ -144,6 +144,8 @@ struct Index {
   @State exportingLogs: boolean = false;
   @State featuresSaving: boolean = false;
   @State devicePickerVisible: boolean = false;
+  @State displaySettingsVisible: boolean = false;
+  @State lastNonNativeScale: number = 0.67;
   private navStack: NavPathStack = new NavPathStack();
   @State deviceCategoryFilter: 'all' | DeviceCategory = 'all';
   @State hostScreenW: number = 1272;
@@ -1705,24 +1707,41 @@ struct Index {
     }
   }
 
-  private async onToggleFeature(kind: 'wallpaper' | 'widgets' | 'assistive', enabled: boolean): Promise<void> {
+  private async onToggleFeature(
+    kind: 'wallpaper' | 'widgets' | 'assistive' | 'reduceTransparency',
+    enabled: boolean
+  ): Promise<void> {
     if (!this.snapshot || this.featuresSaving) {
       return;
     }
     const curWallpaper = this.snapshot.features?.wallpaperEnabled ?? false;
     const curWidgets = this.snapshot.features?.widgetsEnabled ?? false;
     const curAssistive = this.snapshot.features?.assistiveTouchEnabled ?? true;
+    const curReduceTransparency = this.snapshot.features?.reduceTransparency ?? false;
     const curModel = this.snapshot.features?.deviceModel ?? DEFAULT_DEVICE_MODEL;
     const curScale = this.currentRenderScale();
     const nextWallpaper = kind === 'wallpaper' ? enabled : curWallpaper;
     const nextWidgets = kind === 'widgets' ? enabled : curWidgets;
     const nextAssistive = kind === 'assistive' ? enabled : curAssistive;
-    if (nextWallpaper === curWallpaper && nextWidgets === curWidgets && nextAssistive === curAssistive) {
+    const nextReduceTransparency = kind === 'reduceTransparency' ? enabled : curReduceTransparency;
+    if (
+      nextWallpaper === curWallpaper &&
+      nextWidgets === curWidgets &&
+      nextAssistive === curAssistive &&
+      nextReduceTransparency === curReduceTransparency
+    ) {
       return;
     }
     this.featuresSaving = true;
     try {
-      await setFeatureFlags(nextWallpaper, nextWidgets, curModel, curScale, nextAssistive);
+      await setFeatureFlags(
+        nextWallpaper,
+        nextWidgets,
+        curModel,
+        curScale,
+        nextAssistive,
+        nextReduceTransparency
+      );
       await this.refreshSnapshotNow();
       this.showToast(this.tr($r('app.string.features_saved_toast')));
     } catch (err) {
@@ -1736,7 +1755,7 @@ struct Index {
   private currentRenderScale(): number {
     const raw = this.snapshot?.features?.renderScale;
     if (raw === undefined || !Number.isFinite(raw) || raw <= 0) {
-      return 0.5;
+      return 0.67;
     }
     return raw;
   }
@@ -1745,15 +1764,91 @@ struct Index {
     return Math.abs(this.currentRenderScale() - target) < 0.05;
   }
 
+  private isScalingEnabled(): boolean {
+    return this.currentRenderScale() < 0.99;
+  }
+
+  private hostFollowRenderScale(): number {
+    const preset = findDevicePreset(this.activeVmDeviceModel());
+    const devW = Math.max(1, preset.width);
+    const ratio = Math.max(0.5, Math.min(1.0, this.hostScreenW / devW));
+    if (ratio >= 0.95) {
+      return 1.0;
+    }
+    if (Math.abs(ratio - 0.67) < 0.05) {
+      return 0.67;
+    }
+    if (ratio <= 0.54) {
+      return 0.5;
+    }
+    return Math.round(ratio * 100) / 100;
+  }
+
+  private displaySettingsSummary(): string {
+    const scale = this.currentRenderScale();
+    let scaleLabel: string;
+    if (scale >= 0.99) {
+      scaleLabel = '原生';
+    } else if (Math.abs(scale - 0.67) < 0.05) {
+      scaleLabel = '缩放 2x';
+    } else if (Math.abs(scale - 0.5) < 0.05) {
+      scaleLabel = '省电 0.5x';
+    } else {
+      scaleLabel = `缩放 ${scale.toFixed(2)}x`;
+    }
+    if (this.snapshot?.features?.reduceTransparency) {
+      return `${scaleLabel} · 降透`;
+    }
+    return scaleLabel;
+  }
+
+  private activeTargetResolutionSummary(): string {
+    const preset = findDevicePreset(this.activeVmDeviceModel());
+    const scale = this.currentRenderScale();
+    const outW = Math.round(preset.width * scale);
+    const outH = Math.round(preset.height * scale);
+    let tier = `自定义 ${scale.toFixed(2)}x`;
+    if (scale >= 0.99) {
+      tier = preset.ppi >= 400 ? '原生 @3x' : '原生 @2x';
+    } else if (Math.abs(scale - 0.67) < 0.05) {
+      tier = '标准 @2x';
+    } else if (Math.abs(scale - 0.5) < 0.05) {
+      tier = '省电 0.5x';
+    }
+    return `${outW} × ${outH} px（${tier}）`;
+  }
+
+  private openDisplaySettings(): void {
+    this.captureHostScreenSize();
+    const cur = this.currentRenderScale();
+    if (cur < 0.99) {
+      this.lastNonNativeScale = cur;
+    }
+    this.navStack.pushPathByName('display', null);
+  }
+
+  private onToggleScalingEnabled(enabled: boolean): void {
+    if (!this.snapshot || this.featuresSaving) {
+      return;
+    }
+    if (enabled && !this.isScalingEnabled()) {
+      const target = this.lastNonNativeScale < 0.99 ? this.lastNonNativeScale : 0.67;
+      this.onSelectRenderScale(target);
+    } else if (!enabled && this.isScalingEnabled()) {
+      this.lastNonNativeScale = this.currentRenderScale();
+      this.onSelectRenderScale(1.0);
+    }
+  }
+
   private renderScaleHint(scale: number): string {
     if (Math.abs(scale - 0.5) < 0.05) {
-      return '宽高各 0.5×（约 1/4 像素）· 重启模拟器后生效';
+      return '宽高各 0.5×（约 1/4 像素，省电优先）· 重启模拟器后生效';
     }
-    if (Math.abs(scale - 0.75) < 0.05) {
-      return '宽高各 0.75×（均衡画质）· 重启模拟器后生效';
+    if (Math.abs(scale - 0.67) < 0.05) {
+      return '宽高各 0.67×（标准 @2x，清晰流畅推荐）· 重启模拟器后生效';
     }
     if (scale >= 0.99) {
-      return '原生 1.0× 分辨率（GPU 负载最高）· 重启模拟器后生效';
+      return '原生 1.0× 分辨率（画质最高，GPU 负载最高）· 重启模拟器后生效';
     }
     return `宽高各 ${scale.toFixed(2)}× · 重启模拟器后生效`;
   }
@@ -1765,13 +1860,24 @@ struct Index {
     if (this.isRenderScaleSelected(scale)) {
       return;
     }
+    if (scale < 0.99) {
+      this.lastNonNativeScale = scale;
+    }
     const curWallpaper = this.snapshot.features?.wallpaperEnabled ?? false;
     const curWidgets = this.snapshot.features?.widgetsEnabled ?? false;
     const curModel = this.snapshot.features?.deviceModel ?? DEFAULT_DEVICE_MODEL;
+    const curAssistive = this.snapshot.features?.assistiveTouchEnabled ?? true;
+    const curReduceTransparency = this.snapshot.features?.reduceTransparency ?? false;
     this.featuresSaving = true;
     try {
-      const curAssistive = this.snapshot.features?.assistiveTouchEnabled ?? true;
-      await setFeatureFlags(curWallpaper, curWidgets, curModel, scale, curAssistive);
+      await setFeatureFlags(
+        curWallpaper,
+        curWidgets,
+        curModel,
+        scale,
+        curAssistive,
+        curReduceTransparency
+      );
       await this.refreshSnapshotNow();
       this.showToast(this.tr($r('app.string.features_saved_toast')));
     } catch (err) {
@@ -1796,7 +1902,7 @@ struct Index {
     this.captureHostScreenSize();
     const vm = this.activeVm();
     this.deviceCategoryFilter = vm.osType === 'watch' ? 'watch' : (vm.osType === 'ipados' ? 'ipad' : 'iphone');
-    this.devicePickerVisible = true;
+    this.navStack.pushPathByName('deviceModel', null);
   }
 
   private async onSelectDeviceModel(model: string): Promise<void> {
@@ -1804,7 +1910,7 @@ struct Index {
       return;
     }
     const vm = this.activeVm();
-    this.devicePickerVisible = false;
+    this.navStack.pop();
     if (!vm.isPrimary) {
       this.persistVmRegistry(updateVmDeviceModel(this.vmRegistry, vm.id, model));
       this.showToast(this.tr($r('app.string.features_saved_toast')));
@@ -1819,7 +1925,8 @@ struct Index {
     this.featuresSaving = true;
     try {
       const curAssistive = this.snapshot.features?.assistiveTouchEnabled ?? true;
-      await setFeatureFlags(curWallpaper, curWidgets, model, curScale, curAssistive);
+      const curReduceTransparency = this.snapshot.features?.reduceTransparency ?? false;
+      await setFeatureFlags(curWallpaper, curWidgets, model, curScale, curAssistive, curReduceTransparency);
       this.persistVmRegistry(updateVmDeviceModel(this.vmRegistry, vm.id, model));
       await this.refreshSnapshotNow();
       this.showToast(this.tr($r('app.string.features_saved_toast')));
@@ -1840,29 +1947,226 @@ struct Index {
     return $r('app.string.features_device_tag_pad');
   }
 
+  private activeDeviceNativeResolutionLabel(): string {
+    const preset = findDevicePreset(this.activeVmDeviceModel());
+    return `${preset.name} (${preset.width} × ${preset.height}) · 本机 ${this.hostScreenW} × ${this.hostScreenH}`;
+  }
+
   @Builder
-  private devicePickerSheet() {
-    Column({ space: 12 }) {
-      Row() {
-        Text($r('app.string.features_device_picker_title'))
-          .fontSize(18)
-          .fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.text_primary'))
-        Blank()
-        Button() {
-          SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(16)
-            .fontColor([$r('app.color.text_secondary')])
+  private displaySubpage() {
+    NavDestination() {
+      Column({ space: 0 }) {
+        Row({ space: 8 }) {
+          Button({ type: ButtonType.Circle, stateEffect: true }) {
+            SymbolGlyph($r('sys.symbol.chevron_backward'))
+              .fontSize(20)
+              .fontColor([$r('app.color.text_primary')])
+          }
+          .width(38)
+          .height(38)
+          .backgroundColor($r('app.color.inset_background'))
+          .onClick(() => {
+            this.navStack.pop();
+          })
+
+          Text($r('app.string.features_display_sheet_title'))
+            .fontSize(20)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.text_primary'))
+            .layoutWeight(1)
         }
-        .type(ButtonType.Circle)
-        .width(32)
-        .height(32)
-        .backgroundColor($r('app.color.inset_background'))
-        .onClick(() => {
-          this.devicePickerVisible = false;
-        })
+        .width('100%')
+        .height(56)
+        .padding({ left: 16, right: 16 })
+        .alignItems(VerticalAlign.Center)
+
+        Scroll() {
+          Column({ space: 12 }) {
+          // 1 & 2. 启用缩放 + 缩放比例
+          Column({ space: 12 }) {
+            Row({ space: 12 }) {
+              Column({ space: 3 }) {
+                Text($r('app.string.features_display_scaling_title'))
+                  .fontSize(15)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.text_primary'))
+                Text($r('app.string.features_display_scaling_desc'))
+                  .fontSize(12)
+                  .fontColor($r('app.color.text_secondary'))
+                  .lineHeight(17)
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              Toggle({
+                type: ToggleType.Switch,
+                isOn: this.isScalingEnabled()
+              })
+                .selectedColor($r('sys.color.ohos_id_color_emphasize'))
+                .enabled(!this.featuresSaving && !(this.snapshot?.job.running ?? false))
+                .onChange((isOn: boolean) => {
+                  this.onToggleScalingEnabled(isOn);
+                })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+
+            Divider().color($r('app.color.border_subtle'))
+
+            Column({ space: 8 }) {
+              Text($r('app.string.features_display_scale_ratio_title'))
+                .fontSize(14)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_primary'))
+                .width('100%')
+
+              Row({ space: 8 }) {
+                Button('省电 (0.5x)')
+                  .layoutWeight(1)
+                  .height(34)
+                  .fontSize(12.5)
+                  .fontWeight(this.isRenderScaleSelected(0.5) ? FontWeight.Bold : FontWeight.Normal)
+                  .fontColor(this.isRenderScaleSelected(0.5) ? '#FFFFFF' : $r('app.color.text_primary'))
+                  .backgroundColor(
+                    this.isRenderScaleSelected(0.5)
+                      ? $r('sys.color.ohos_id_color_emphasize')
+                      : $r('app.color.inset_background')
+                  )
+                  .borderRadius(10)
+                  .enabled(!this.featuresSaving && !(this.snapshot?.job.running ?? false))
+                  .onClick(() => {
+                    this.onSelectRenderScale(0.5);
+                  })
+
+                Button('2x (推荐)')
+                  .layoutWeight(1)
+                  .height(34)
+                  .fontSize(12.5)
+                  .fontWeight(this.isRenderScaleSelected(0.67) ? FontWeight.Bold : FontWeight.Normal)
+                  .fontColor(this.isRenderScaleSelected(0.67) ? '#FFFFFF' : $r('app.color.text_primary'))
+                  .backgroundColor(
+                    this.isRenderScaleSelected(0.67)
+                      ? $r('sys.color.ohos_id_color_emphasize')
+                      : $r('app.color.inset_background')
+                  )
+                  .borderRadius(10)
+                  .enabled(!this.featuresSaving && !(this.snapshot?.job.running ?? false))
+                  .onClick(() => {
+                    this.onSelectRenderScale(0.67);
+                  })
+
+                Button('原生 (1.0x)')
+                  .layoutWeight(1)
+                  .height(34)
+                  .fontSize(12.5)
+                  .fontWeight(this.isRenderScaleSelected(1.0) ? FontWeight.Bold : FontWeight.Normal)
+                  .fontColor(this.isRenderScaleSelected(1.0) ? '#FFFFFF' : $r('app.color.text_primary'))
+                  .backgroundColor(
+                    this.isRenderScaleSelected(1.0)
+                      ? $r('sys.color.ohos_id_color_emphasize')
+                      : $r('app.color.inset_background')
+                  )
+                  .borderRadius(10)
+                  .enabled(!this.featuresSaving && !(this.snapshot?.job.running ?? false))
+                  .onClick(() => {
+                    this.onSelectRenderScale(1.0);
+                  })
+              }
+              .width('100%')
+
+              Row() {
+                Text(this.renderScaleHint(this.currentRenderScale()))
+                  .fontSize(12)
+                  .fontColor($r('app.color.text_secondary'))
+                  .layoutWeight(1)
+                Text(this.activeTargetResolutionSummary())
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('sys.color.ohos_id_color_emphasize'))
+              }
+              .width('100%')
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .padding(14)
+          .borderRadius(16)
+          .backgroundColor($r('app.color.card_background'))
+
+          // 3. 降低透明度（与 iOS com.apple.Accessibility.plist 双向同步）
+          Row({ space: 12 }) {
+            Column({ space: 3 }) {
+              Text($r('app.string.features_reduce_transparency_title'))
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_primary'))
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            Toggle({
+              type: ToggleType.Switch,
+              isOn: this.snapshot?.features?.reduceTransparency ?? false
+            })
+              .selectedColor($r('sys.color.ohos_id_color_emphasize'))
+              .enabled(!this.featuresSaving && !(this.snapshot?.job.running ?? false))
+              .onChange((isOn: boolean) => {
+                this.onToggleFeature('reduceTransparency', isOn);
+              })
+          }
+          .width('100%')
+          .padding(14)
+          .borderRadius(16)
+          .backgroundColor($r('app.color.card_background'))
+          .alignItems(VerticalAlign.Center)
+          }
+          .width('100%')
+          .constraintSize({ maxWidth: 960 })
+          .padding({ left: 16, right: 16, top: 8, bottom: Math.max(32, this.safeBottom + 20) })
+        }
+        .layoutWeight(1)
+        .width('100%')
+        .scrollBar(BarState.Off)
+        .align(Alignment.Top)
       }
       .width('100%')
+      .height('100%')
+      .padding({ top: Math.max(8, this.safeTop) })
+      .backgroundColor($r('app.color.page_background'))
+    }
+    .hideTitleBar(true)
+    .backgroundColor($r('app.color.page_background'))
+  }
+
+  @Builder
+  private deviceModelSubpage() {
+    NavDestination() {
+      Column({ space: 0 }) {
+        Row({ space: 8 }) {
+          Button({ type: ButtonType.Circle, stateEffect: true }) {
+            SymbolGlyph($r('sys.symbol.chevron_backward'))
+              .fontSize(20)
+              .fontColor([$r('app.color.text_primary')])
+          }
+          .width(38)
+          .height(38)
+          .backgroundColor($r('app.color.inset_background'))
+          .onClick(() => {
+            this.navStack.pop();
+          })
+
+          Text($r('app.string.features_device_picker_title'))
+            .fontSize(20)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.text_primary'))
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .height(56)
+        .padding({ left: 16, right: 16 })
+        .alignItems(VerticalAlign.Center)
+
+        Column({ space: 12 }) {
 
       Text(this.tr(
         $r('app.string.features_device_host_screen'),
@@ -1956,10 +2260,19 @@ struct Index {
       .layoutWeight(1)
       .width('100%')
       .scrollBar(BarState.Off)
+        }
+        .layoutWeight(1)
+        .width('100%')
+        .constraintSize({ maxWidth: 960 })
+        .padding({ left: 16, right: 16, top: 8, bottom: Math.max(24, this.safeBottom + 16) })
+      }
+      .width('100%')
+      .height('100%')
+      .padding({ top: Math.max(8, this.safeTop) })
+      .backgroundColor($r('app.color.page_background'))
     }
-    .width('100%')
-    .height('100%')
-    .padding({ left: 16, right: 16, top: 12, bottom: 16 })
+    .hideTitleBar(true)
+    .backgroundColor($r('app.color.page_background'))
   }
 
   private async onPickLocalSileoDeb(): Promise<void> {
@@ -2252,7 +2565,15 @@ struct Index {
         const curWallpaper = vm.osType === 'watch' ? false : (this.snapshot.features?.wallpaperEnabled ?? false);
         const curWidgets = vm.osType === 'watch' ? false : (this.snapshot.features?.widgetsEnabled ?? false);
         const curAssistive = this.snapshot.features?.assistiveTouchEnabled ?? true;
-        await setFeatureFlags(curWallpaper, curWidgets, targetModel, this.currentRenderScale(), curAssistive);
+        const curReduceTransparency = this.snapshot.features?.reduceTransparency ?? false;
+        await setFeatureFlags(
+          curWallpaper,
+          curWidgets,
+          targetModel,
+          this.currentRenderScale(),
+          curAssistive,
+          curReduceTransparency
+        );
       }
       await launchApp('harmonios', 'HarmoniosAbility');
     } catch (err) {
@@ -4552,94 +4873,45 @@ struct Index {
               this.openDevicePicker();
             }
           })
-          .bindSheet(this.devicePickerVisible, this.devicePickerSheet(), {
-            height: SheetSize.LARGE,
-            showClose: false,
-            dragBar: true,
-            blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
-            onDisappear: () => {
-              this.devicePickerVisible = false;
-            }
-          })
 
           Divider().color($r('app.color.border_subtle'))
 
-          Column({ space: 6 }) {
-            Row({ space: 12 }) {
-              Column() {
-                SymbolGlyph($r('sys.symbol.aspect_ratio'))
-                  .fontSize(17)
-                  .fontColor(['#0284C7'])
-              }
-              .width(32)
-              .height(32)
-              .borderRadius(9)
-              .backgroundColor('#1A0284C7')
-              .justifyContent(FlexAlign.Center)
-
-              Text('渲染分辨率')
-                .fontSize(14.5)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('app.color.text_primary'))
-                .layoutWeight(1)
-
-              Row({ space: 6 }) {
-                Button('省电')
-                  .height(28)
-                  .fontSize(12)
-                  .fontWeight(this.isRenderScaleSelected(0.5) ? FontWeight.Bold : FontWeight.Normal)
-                  .fontColor(this.isRenderScaleSelected(0.5) ? '#FFFFFF' : $r('app.color.text_primary'))
-                  .backgroundColor(
-                    this.isRenderScaleSelected(0.5)
-                      ? $r('sys.color.ohos_id_color_emphasize')
-                      : $r('app.color.inset_background')
-                  )
-                  .borderRadius(8)
-                  .padding({ left: 10, right: 10 })
-                  .enabled(!this.featuresSaving && !this.snapshot.job.running)
-                  .onClick(() => {
-                    this.onSelectRenderScale(0.5);
-                  })
-
-                Button('2x')
-                  .height(28)
-                  .fontSize(12)
-                  .fontWeight(this.isRenderScaleSelected(0.67) ? FontWeight.Bold : FontWeight.Normal)
-                  .fontColor(this.isRenderScaleSelected(0.67) ? '#FFFFFF' : $r('app.color.text_primary'))
-                  .backgroundColor(
-                    this.isRenderScaleSelected(0.67)
-                      ? $r('sys.color.ohos_id_color_emphasize')
-                      : $r('app.color.inset_background')
-                  )
-                  .borderRadius(8)
-                  .padding({ left: 10, right: 10 })
-                  .enabled(!this.featuresSaving && !this.snapshot.job.running)
-                  .onClick(() => {
-                    this.onSelectRenderScale(0.67);
-                  })
-
-                Button('原生')
-                  .height(28)
-                  .fontSize(12)
-                  .fontWeight(this.isRenderScaleSelected(1.0) ? FontWeight.Bold : FontWeight.Normal)
-                  .fontColor(this.isRenderScaleSelected(1.0) ? '#FFFFFF' : $r('app.color.text_primary'))
-                  .backgroundColor(
-                    this.isRenderScaleSelected(1.0)
-                      ? $r('sys.color.ohos_id_color_emphasize')
-                      : $r('app.color.inset_background')
-                  )
-                  .borderRadius(8)
-                  .padding({ left: 10, right: 10 })
-                  .enabled(!this.featuresSaving && !this.snapshot.job.running)
-                  .onClick(() => {
-                    this.onSelectRenderScale(1.0);
-                  })
-              }
+          Row({ space: 12 }) {
+            Column() {
+              SymbolGlyph($r('sys.symbol.aspect_ratio'))
+                .fontSize(17)
+                .fontColor(['#0284C7'])
             }
-            .width('100%')
-            .alignItems(VerticalAlign.Center)
+            .width(32)
+            .height(32)
+            .borderRadius(9)
+            .backgroundColor('#1A0284C7')
+            .justifyContent(FlexAlign.Center)
+
+            Text($r('app.string.features_display_title'))
+              .fontSize(14.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_primary'))
+
+            Text(this.displaySettingsSummary())
+              .fontSize(13)
+              .fontColor($r('app.color.text_secondary'))
+              .layoutWeight(1)
+              .textAlign(TextAlign.End)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+            SymbolGlyph($r('sys.symbol.chevron_right'))
+              .fontSize(15)
+              .fontColor([$r('app.color.text_secondary')])
           }
           .width('100%')
+          .alignItems(VerticalAlign.Center)
+          .onClick(() => {
+            if (!this.featuresSaving && !this.snapshot?.job.running) {
+              this.openDisplaySettings();
+            }
+          })
 
           if (!this.isActiveVmWatch()) {
             Divider().color($r('app.color.border_subtle'))
@@ -4799,6 +5071,10 @@ struct Index {
   private subpageMap(name: string) {
     if (name === 'jailbreak') {
       this.jailbreakSubpage()
+    } else if (name === 'display') {
+      this.displaySubpage()
+    } else if (name === 'deviceModel') {
+      this.deviceModelSubpage()
     }
   }
 

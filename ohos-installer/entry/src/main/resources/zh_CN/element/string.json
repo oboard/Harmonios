@@ -311,6 +311,13 @@
     { "name": "features_device_tag_island", "value": "灵动岛" },
     { "name": "features_device_tag_notch", "value": "刘海屏" },
     { "name": "features_device_tag_home", "value": "Home 键" },
-    { "name": "features_device_tag_pad", "value": "iPad" }
+    { "name": "features_device_tag_pad", "value": "iPad" },
+    { "name": "features_display_title", "value": "显示" },
+    { "name": "features_display_sheet_title", "value": "显示设置" },
+    { "name": "features_display_scaling_title", "value": "启用缩放" },
+    { "name": "features_display_scaling_desc", "value": "开启后按比例降低渲染分辨率以提升帧率与续航；关闭则以 1.0× 原生渲染。" },
+    { "name": "features_display_scale_ratio_title", "value": "缩放比例" },
+    { "name": "features_display_resolution_title", "value": "分辨率" },
+    { "name": "features_reduce_transparency_title", "value": "降低透明度" }
   ]
 }
