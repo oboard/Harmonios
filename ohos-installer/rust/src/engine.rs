@@ -46,6 +46,18 @@ const DEFAULT_TARGET_BUNDLE: &str = "fun.oboard.harmonios";
 const DEFAULT_VERSION_CODE: u32 = 1000041;
 const MAX_LOGS: usize = 300;
 
+fn default_render_scale() -> f32 {
+    0.5
+}
+
+fn normalize_render_scale(scale: f32) -> f32 {
+    if !scale.is_finite() || scale <= 0.0 {
+        default_render_scale()
+    } else {
+        scale.clamp(0.40, 1.0)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedState {
@@ -72,6 +84,8 @@ pub struct PersistedState {
     pub widgets_enabled: bool,
     #[serde(default)]
     pub device_model: String,
+    #[serde(default = "default_render_scale")]
+    pub render_scale: f32,
     #[serde(default)]
     pub active_vm_root_rel: String,
     #[serde(default)]
@@ -87,6 +101,8 @@ pub struct SimFeatureFlags {
     pub widgets_enabled: bool,
     #[serde(default)]
     pub device_model: String,
+    #[serde(default = "default_render_scale")]
+    pub render_scale: f32,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -393,9 +409,28 @@ impl OhosInstallerEngine {
         } else {
             os_type.trim().to_string()
         };
-        if let Ok(mut p) = self.persisted.lock() {
-            p.active_vm_root_rel = norm_root.clone();
-            p.active_vm_os_type = norm_os.clone();
+        let changed = if let Ok(mut p) = self.persisted.lock() {
+            let prev_root = Self::normalize_vm_root_rel(&p.active_vm_root_rel);
+            let prev_os = if p.active_vm_os_type.trim().is_empty() {
+                "ios".to_string()
+            } else {
+                p.active_vm_os_type.trim().to_string()
+            };
+            let is_changed = prev_root != norm_root || prev_os != norm_os;
+            if is_changed {
+                p.active_vm_root_rel = norm_root.clone();
+                p.active_vm_os_type = norm_os.clone();
+            }
+            is_changed
+        } else {
+            true
+        };
+        if !changed {
+            return Ok(self
+                .device
+                .lock()
+                .map(|d| d.clone())
+                .unwrap_or_default());
         }
         self.save_persisted();
         self.refresh_disk_status();
@@ -1582,7 +1617,7 @@ impl OhosInstallerEngine {
             })
             .unwrap_or_default();
 
-        let (persisted_sileo, persisted_tweaks, wallpaper_enabled, widgets_enabled, device_model) = self
+        let (persisted_sileo, persisted_tweaks, wallpaper_enabled, widgets_enabled, device_model, render_scale) = self
             .persisted
             .lock()
             .ok()
@@ -1593,9 +1628,10 @@ impl OhosInstallerEngine {
                     p.wallpaper_enabled,
                     p.widgets_enabled,
                     p.device_model.clone(),
+                    normalize_render_scale(p.render_scale),
                 )
             })
-            .unwrap_or((false, false, false, false, String::new()));
+            .unwrap_or((false, false, false, false, String::new(), default_render_scale()));
         let dl_dir = jailbreak::downloads_dir(&self.files_dir);
         let dl_ready = jailbreak::downloads_ready(&dl_dir);
         let local_sileo_deb_ready = jailbreak::local_sileo_deb_path(&dl_dir).is_some();
@@ -1632,6 +1668,7 @@ impl OhosInstallerEngine {
                 wallpaper_enabled,
                 widgets_enabled,
                 device_model,
+                render_scale,
             },
             job,
         }
@@ -3331,14 +3368,6 @@ impl OhosInstallerEngine {
             Arc::new(Mutex::new(Vec::new()));
         let mut pusher_handle: Option<std::thread::JoinHandle<Result<usize, String>>> = None;
 
-        self.set_progress(
-            2,
-            if live_sandbox_stream {
-                "正在启动双缓冲流式管道（边解密、边解压、边直写果易通沙箱）..."
-            } else {
-                "正在直连挂载 IPSW（零 6 GB DMG、零 25 万本地小文件）..."
-            },
-        );
         let engine_for_cb = Arc::clone(self);
         set_progress_hook(Some(Arc::new(move |pct, msg| {
             // Map build_unified_environment_from_ipsw_streaming 0..=100 into 2..=66
@@ -6227,8 +6256,10 @@ impl OhosInstallerEngine {
         wallpaper_enabled: bool,
         widgets_enabled: bool,
         device_model: String,
+        render_scale: f32,
     ) -> Result<SimFeatureFlags, String> {
         let model = device_model.trim().to_string();
+        let scale = normalize_render_scale(render_scale);
         let bundle = {
             let mut p = self
                 .persisted
@@ -6237,6 +6268,7 @@ impl OhosInstallerEngine {
             p.wallpaper_enabled = wallpaper_enabled;
             p.widgets_enabled = widgets_enabled;
             p.device_model = model.clone();
+            p.render_scale = scale;
             if p.target_bundle.is_empty() {
                 DEFAULT_TARGET_BUNDLE.to_string()
             } else {
@@ -6256,6 +6288,7 @@ impl OhosInstallerEngine {
             wallpaper_enabled,
             widgets_enabled,
             device_model: model,
+            render_scale: scale,
         };
         if connected && !addr.is_empty() {
             self.sync_feature_flags_to_device(&addr, &bundle, &flags)?;

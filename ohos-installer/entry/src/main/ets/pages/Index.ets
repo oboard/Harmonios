@@ -168,6 +168,7 @@ struct Index {
   @State rootfsTreeIpswName: string = '';
   @State rootfsTreeNodes: RootfsVisibleNode[] = [];
   @State rootfsSelectedPaths: string[] = [];
+  @State launchingSimulator: boolean = false;
 
   private wasJobRunning: boolean = false;
   private rootfsTreeIpswFdPath: string = '';
@@ -1712,6 +1713,7 @@ struct Index {
     const curWallpaper = this.snapshot.features?.wallpaperEnabled ?? false;
     const curWidgets = this.snapshot.features?.widgetsEnabled ?? false;
     const curModel = this.snapshot.features?.deviceModel ?? DEFAULT_DEVICE_MODEL;
+    const curScale = this.currentRenderScale();
     const nextWallpaper = kind === 'wallpaper' ? enabled : curWallpaper;
     const nextWidgets = kind === 'widgets' ? enabled : curWidgets;
     if (nextWallpaper === curWallpaper && nextWidgets === curWidgets) {
@@ -1719,7 +1721,55 @@ struct Index {
     }
     this.featuresSaving = true;
     try {
-      await setFeatureFlags(nextWallpaper, nextWidgets, curModel);
+      await setFeatureFlags(nextWallpaper, nextWidgets, curModel, curScale);
+      await this.refreshSnapshotNow();
+      this.showToast(this.tr($r('app.string.features_saved_toast')));
+    } catch (err) {
+      await this.refreshSnapshotNow();
+      this.showToast(this.tr($r('app.string.features_save_failed'), String(err)));
+    } finally {
+      this.featuresSaving = false;
+    }
+  }
+
+  private currentRenderScale(): number {
+    const raw = this.snapshot?.features?.renderScale;
+    if (raw === undefined || !Number.isFinite(raw) || raw <= 0) {
+      return 0.5;
+    }
+    return raw;
+  }
+
+  private isRenderScaleSelected(target: number): boolean {
+    return Math.abs(this.currentRenderScale() - target) < 0.05;
+  }
+
+  private renderScaleHint(scale: number): string {
+    if (Math.abs(scale - 0.5) < 0.05) {
+      return '宽高各 0.5×（约 1/4 像素）· 重启模拟器后生效';
+    }
+    if (Math.abs(scale - 0.75) < 0.05) {
+      return '宽高各 0.75×（均衡画质）· 重启模拟器后生效';
+    }
+    if (scale >= 0.99) {
+      return '原生 1.0× 分辨率（GPU 负载最高）· 重启模拟器后生效';
+    }
+    return `宽高各 ${scale.toFixed(2)}× · 重启模拟器后生效`;
+  }
+
+  private async onSelectRenderScale(scale: number): Promise<void> {
+    if (!this.snapshot || this.featuresSaving) {
+      return;
+    }
+    if (this.isRenderScaleSelected(scale)) {
+      return;
+    }
+    const curWallpaper = this.snapshot.features?.wallpaperEnabled ?? false;
+    const curWidgets = this.snapshot.features?.widgetsEnabled ?? false;
+    const curModel = this.snapshot.features?.deviceModel ?? DEFAULT_DEVICE_MODEL;
+    this.featuresSaving = true;
+    try {
+      await setFeatureFlags(curWallpaper, curWidgets, curModel, scale);
       await this.refreshSnapshotNow();
       this.showToast(this.tr($r('app.string.features_saved_toast')));
     } catch (err) {
@@ -1763,9 +1813,10 @@ struct Index {
     }
     const curWallpaper = this.snapshot.features?.wallpaperEnabled ?? false;
     const curWidgets = this.snapshot.features?.widgetsEnabled ?? false;
+    const curScale = this.currentRenderScale();
     this.featuresSaving = true;
     try {
-      await setFeatureFlags(curWallpaper, curWidgets, model);
+      await setFeatureFlags(curWallpaper, curWidgets, model, curScale);
       this.persistVmRegistry(updateVmDeviceModel(this.vmRegistry, vm.id, model));
       await this.refreshSnapshotNow();
       this.showToast(this.tr($r('app.string.features_saved_toast')));
@@ -2175,29 +2226,35 @@ struct Index {
   }
 
   private async onOpenHarmonios(): Promise<void> {
+    if (this.launchingSimulator) {
+      return;
+    }
     if (!this.snapshot || !this.snapshot.device.connected) {
       this.activeTab = 2;
       this.showToast(this.tr($r('app.string.toast_connect_hdc_first')));
       return;
     }
     const vm = this.activeVm();
-    await this.syncActiveVmToEngine(vm);
     if (!this.isActiveVmInstalled()) {
       this.onInstallImageForVm(vm);
       return;
     }
+    this.launchingSimulator = true;
     try {
+      const targetRoot = vm.isPrimary ? 'ios-root' : (vm.rootDir || `vms/${vm.id}/ios-root`);
+      await setActiveVmContext(targetRoot, vm.osType);
       const targetModel = vm.deviceModel || DEFAULT_DEVICE_MODEL;
       const curModel = this.snapshot?.features?.deviceModel || '';
-      if (this.snapshot && this.snapshot.device.connected && targetModel.length > 0 && targetModel !== curModel) {
+      if (targetModel.length > 0 && targetModel !== curModel) {
         const curWallpaper = vm.osType === 'watch' ? false : (this.snapshot.features?.wallpaperEnabled ?? false);
         const curWidgets = vm.osType === 'watch' ? false : (this.snapshot.features?.widgetsEnabled ?? false);
-        await setFeatureFlags(curWallpaper, curWidgets, targetModel);
-        await this.refreshSnapshotNow();
+        await setFeatureFlags(curWallpaper, curWidgets, targetModel, this.currentRenderScale());
       }
       await launchApp('harmonios', 'HarmoniosAbility');
     } catch (err) {
       this.showToast(this.tr($r('app.string.toast_launch_harmonios_failed'), String(err)));
+    } finally {
+      this.launchingSimulator = false;
     }
   }
 
@@ -4501,6 +4558,91 @@ struct Index {
             }
           })
 
+          Divider().color($r('app.color.border_subtle'))
+
+          Column({ space: 6 }) {
+            Row({ space: 12 }) {
+              Column() {
+                SymbolGlyph($r('sys.symbol.aspect_ratio'))
+                  .fontSize(17)
+                  .fontColor(['#0284C7'])
+              }
+              .width(32)
+              .height(32)
+              .borderRadius(9)
+              .backgroundColor('#1A0284C7')
+              .justifyContent(FlexAlign.Center)
+
+              Text('渲染分辨率')
+                .fontSize(14.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_primary'))
+                .layoutWeight(1)
+
+              Row({ space: 6 }) {
+                Button('1/4')
+                  .height(28)
+                  .fontSize(12)
+                  .fontWeight(this.isRenderScaleSelected(0.5) ? FontWeight.Bold : FontWeight.Normal)
+                  .fontColor(this.isRenderScaleSelected(0.5) ? '#FFFFFF' : $r('app.color.text_primary'))
+                  .backgroundColor(
+                    this.isRenderScaleSelected(0.5)
+                      ? $r('sys.color.ohos_id_color_emphasize')
+                      : $r('app.color.inset_background')
+                  )
+                  .borderRadius(8)
+                  .padding({ left: 10, right: 10 })
+                  .enabled(!this.featuresSaving && !this.snapshot.job.running)
+                  .onClick(() => {
+                    this.onSelectRenderScale(0.5);
+                  })
+
+                Button('均衡')
+                  .height(28)
+                  .fontSize(12)
+                  .fontWeight(this.isRenderScaleSelected(0.75) ? FontWeight.Bold : FontWeight.Normal)
+                  .fontColor(this.isRenderScaleSelected(0.75) ? '#FFFFFF' : $r('app.color.text_primary'))
+                  .backgroundColor(
+                    this.isRenderScaleSelected(0.75)
+                      ? $r('sys.color.ohos_id_color_emphasize')
+                      : $r('app.color.inset_background')
+                  )
+                  .borderRadius(8)
+                  .padding({ left: 10, right: 10 })
+                  .enabled(!this.featuresSaving && !this.snapshot.job.running)
+                  .onClick(() => {
+                    this.onSelectRenderScale(0.75);
+                  })
+
+                Button('原生')
+                  .height(28)
+                  .fontSize(12)
+                  .fontWeight(this.isRenderScaleSelected(1.0) ? FontWeight.Bold : FontWeight.Normal)
+                  .fontColor(this.isRenderScaleSelected(1.0) ? '#FFFFFF' : $r('app.color.text_primary'))
+                  .backgroundColor(
+                    this.isRenderScaleSelected(1.0)
+                      ? $r('sys.color.ohos_id_color_emphasize')
+                      : $r('app.color.inset_background')
+                  )
+                  .borderRadius(8)
+                  .padding({ left: 10, right: 10 })
+                  .enabled(!this.featuresSaving && !this.snapshot.job.running)
+                  .onClick(() => {
+                    this.onSelectRenderScale(1.0);
+                  })
+              }
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+
+            Text(this.renderScaleHint(this.currentRenderScale()))
+              .fontSize(11.5)
+              .fontColor($r('app.color.text_secondary'))
+              .width('100%')
+              .padding({ left: 44 })
+          }
+          .width('100%')
+
           if (!this.isActiveVmWatch()) {
             Divider().color($r('app.color.border_subtle'))
 
@@ -5464,10 +5606,17 @@ struct Index {
       if (this.isDailyMode()) {
         Button({ type: ButtonType.Normal, stateEffect: true }) {
           Row({ space: 8 }) {
-            SymbolGlyph($r('sys.symbol.play_fill'))
-              .fontSize(17)
-              .fontColor([Color.White])
-            Text('启动模拟器')
+            if (this.launchingSimulator) {
+              LoadingProgress()
+                .width(16)
+                .height(16)
+                .color(Color.White)
+            } else {
+              SymbolGlyph($r('sys.symbol.play_fill'))
+                .fontSize(17)
+                .fontColor([Color.White])
+            }
+            Text(this.launchingSimulator ? '正在启动...' : '启动模拟器')
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
               .fontColor(Color.White)
@@ -5477,6 +5626,7 @@ struct Index {
         .height(44)
         .borderRadius(12)
         .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+        .enabled(!this.launchingSimulator)
         .onClick(() => this.onOpenHarmonios())
       } else {
         Button({ type: ButtonType.Normal, stateEffect: true }) {

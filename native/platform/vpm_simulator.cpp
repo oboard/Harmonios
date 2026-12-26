@@ -22,6 +22,7 @@
 #include "target_image.h"
 #include "vpm_hardware_bridge.h"
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -2842,6 +2843,8 @@ bool IsHostFilesystemNoopBootTool(const std::string &exe)
            exe == "/usr/libexec/mobile_obliterator";
 }
 
+extern "C" void hm_sim_set_display_render_scale(float scale_factor);
+
 bool ParseJsonBoolField(const std::string &raw, const char *key, bool defaultVal)
 {
     const std::string needle = std::string("\"") + key + "\"";
@@ -2857,6 +2860,27 @@ bool ParseJsonBoolField(const std::string &raw, const char *key, bool defaultVal
     if (raw.compare(valPos, 4, "true") == 0) return true;
     if (raw.compare(valPos, 5, "false") == 0) return false;
     return defaultVal;
+}
+
+float ParseJsonFloatField(const std::string &raw, const char *key, float defaultVal)
+{
+    const std::string needle = std::string("\"") + key + "\"";
+    const size_t pos = raw.find(needle);
+    if (pos == std::string::npos) return defaultVal;
+    const size_t colon = raw.find(':', pos + needle.size());
+    if (colon == std::string::npos) return defaultVal;
+    size_t valPos = colon + 1;
+    while (valPos < raw.size() &&
+           (raw[valPos] == ' ' || raw[valPos] == '\t' || raw[valPos] == '\n' || raw[valPos] == '\r')) {
+        ++valPos;
+    }
+    if (valPos >= raw.size()) return defaultVal;
+    char *endPtr = nullptr;
+    const float parsed = std::strtof(raw.c_str() + valPos, &endPtr);
+    if (endPtr == raw.c_str() + valPos || !std::isfinite(parsed) || parsed <= 0.0f) {
+        return defaultVal;
+    }
+    return parsed;
 }
 
 const char *DisabledFeatureNameForSpawn(
@@ -3255,19 +3279,29 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
         }
         bool wallpaperEnabled = false;
         bool widgetsEnabled = false;
+        float renderScale = 0.5f;
         {
             std::ifstream featCfg(cfg.iosRoot + "/System/Library/Caches/harmonios/features.json");
             if (featCfg.is_open()) {
                 std::string raw((std::istreambuf_iterator<char>(featCfg)), std::istreambuf_iterator<char>());
                 wallpaperEnabled = ParseJsonBoolField(raw, "wallpaperEnabled", false);
                 widgetsEnabled = ParseJsonBoolField(raw, "widgetsEnabled", false);
+                renderScale = ParseJsonFloatField(raw, "renderScale", 0.5f);
             }
         }
+        // Apple Watch panels (352x430 .. 410x502) are already tiny (<0.21 MP);
+        // downscaling to 0.5x clamps both axes to 320x320 (square!), breaking
+        // aspect ratio and shifting the boot Apple logo to the top-left corner.
+        if (panelW <= 512 && panelH <= 512) {
+            renderScale = 1.0f;
+        }
+        renderScale = std::max(0.40f, std::min(1.0f, renderScale));
+        hm_sim_set_display_render_scale(renderScale);
         sim.wallpaperEnabled = wallpaperEnabled;
         sim.widgetsEnabled = widgetsEnabled;
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-            "SimFeatures: wallpaper=%{public}d widgets=%{public}d",
-            wallpaperEnabled ? 1 : 0, widgetsEnabled ? 1 : 0);
+            "SimFeatures: wallpaper=%{public}d widgets=%{public}d renderScale=%{public}.2f",
+            wallpaperEnabled ? 1 : 0, widgetsEnabled ? 1 : 0, renderScale);
         launchdJob.envp = {
             sileoBootEnabled
                 ? "PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/sbin:/sbin:/usr/bin:/bin"
