@@ -315,10 +315,26 @@ pub fn set_display_geometry(width_px: u32, height_px: u32, ppi: u32, hz: u32) {
                     if DUO_RECONFIG_EPOCH.load(Ordering::Acquire) != epoch {
                         return;
                     }
+                    // Guarantee IOKit display timing + MobileGestalt invalidation even if
+                    // `set_display_geometry`'s non-blocking `try_write()` contended.
+                    let reconfig_root = {
+                        let mut reg = registry_lock().write().unwrap_or_else(|e| e.into_inner());
+                        if reg.loaded {
+                            sync_display_timing(&mut reg);
+                        }
+                        reg.ios_root.clone()
+                    };
+                    if let Some(root) = reconfig_root {
+                        let mg_cache = root.join(
+                            "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
+                        );
+                        let _ = std::fs::remove_file(&mg_cache);
+                        let _ = std::fs::remove_file(root.join("private/var/.mg_cache_mode_v1"));
+                    }
                     let snap = super::vpm_proc::snapshot_processes();
                     for p in &snap {
                         if !p.exited && p.pid > 1 && p.executable.rsplit('/').next() == Some("backboardd") {
-                            let _ = super::vpm_proc::kill_guest_process(p.pid, 15);
+                            let _ = super::vpm_proc::kill_guest_process(p.pid, 9);
                         }
                     }
                     std::thread::sleep(std::time::Duration::from_millis(600));
@@ -328,7 +344,7 @@ pub fn set_display_geometry(width_px: u32, height_px: u32, ppi: u32, hz: u32) {
                     let snap2 = super::vpm_proc::snapshot_processes();
                     for p in &snap2 {
                         if !p.exited && p.pid > 1 && p.executable.rsplit('/').next() == Some("SpringBoard") {
-                            let _ = super::vpm_proc::kill_guest_process(p.pid, 15);
+                            let _ = super::vpm_proc::kill_guest_process(p.pid, 9);
                         }
                     }
                 });

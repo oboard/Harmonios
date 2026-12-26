@@ -25,6 +25,7 @@ export interface DuoFrameLayout {
 export struct DuoShell {
   @Prop hingeAngle: number = 0;
   @Prop posture: number = DUO_POSTURE_FOLDED;
+  @Prop frameLandscape: boolean = false;
   @Prop initialContainerWidthVp: number = 428;
   @Prop initialContainerHeightVp: number = 926;
   @Prop firstFramePresented: boolean = false;
@@ -213,7 +214,7 @@ export struct DuoShell {
           .height('100%')
           .hitTestBehavior(HitTestMode.None)
         }
-        .width(this.hingeAngle <= 1
+        .width(this.hingeAngle <= 1 || !this.frameLandscape
           ? this.computeLayout().baseW
           : this.computeLayout().baseW * 2)
         .height(this.computeLayout().baseH)
@@ -350,13 +351,11 @@ export struct DuoShell {
                 top: this.computeLayout().bezelW,
                 left: this.computeLayout().bezelW,
                 bottom: this.computeLayout().bezelW,
-                right: this.computeLayout().foldDeg > 0.5 ? 1.5 : 0,
+                right: 0,
               },
               color: '#8A92A4',
             }
-          : (this.computeLayout().foldDeg > 0.5
-              ? { width: { right: 1.5 }, color: '#60FFFFFF' }
-              : { width: 0, color: '#00000000' }))
+          : { width: 0, color: '#00000000' })
         .opacity(this.computeLayout().foldDeg >= 168
           ? Math.max(0, (180 - this.computeLayout().foldDeg) / 12)
           : 1)
@@ -462,24 +461,27 @@ export struct DuoShell {
             y: this.computeLayout().baseY - 2.5,
           })
           .hitTestBehavior(HitTestMode.None)
-        } else {
-          // Center hinge axis notches on top & bottom frame edges
+        } else if (this.computeLayout().leftProjW >= 12) {
+          // Center hinge axis notches on top & bottom frame edges (only when left leaf is visible so they never protrude at 90°)
           Row()
-            .width(22)
-            .height(2.5)
-            .borderRadius(1.5)
-            .backgroundColor('#8A92A4')
-            .opacity(0.65)
-            .position({ x: this.computeLayout().spineX - 11, y: this.computeLayout().baseY - 1.5 })
-            .hitTestBehavior(HitTestMode.None)
-          Row()
-            .width(22)
+            .width(Math.min(22, this.computeLayout().leftProjW * 2))
             .height(2.5)
             .borderRadius(1.5)
             .backgroundColor('#8A92A4')
             .opacity(0.65)
             .position({
-              x: this.computeLayout().spineX - 11,
+              x: this.computeLayout().spineX - Math.min(11, this.computeLayout().leftProjW),
+              y: this.computeLayout().baseY - 1.5,
+            })
+            .hitTestBehavior(HitTestMode.None)
+          Row()
+            .width(Math.min(22, this.computeLayout().leftProjW * 2))
+            .height(2.5)
+            .borderRadius(1.5)
+            .backgroundColor('#8A92A4')
+            .opacity(0.65)
+            .position({
+              x: this.computeLayout().spineX - Math.min(11, this.computeLayout().leftProjW),
               y: this.computeLayout().baseY + this.computeLayout().baseH - 1,
             })
             .hitTestBehavior(HitTestMode.None)

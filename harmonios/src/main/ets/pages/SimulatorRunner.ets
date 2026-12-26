@@ -1175,7 +1175,7 @@ struct SimulatorRunner {
             simulatorHardwareBridge.applyGuestBrightness(br.brightness, br.seq);
           }
           const guestLandscape = Boolean(br && br.landscape);
-          if (this.fitBootPanel && br?.landscape !== undefined && this.firstFramePresented &&
+          if (br?.landscape !== undefined && this.firstFramePresented &&
             this.duoFrameLandscape !== guestLandscape) {
             this.duoFrameLandscape = guestLandscape;
           }
@@ -1821,6 +1821,7 @@ struct SimulatorRunner {
         DuoShell({
           hingeAngle: this.duoHingeAngle,
           posture: this.duoPosture,
+          frameLandscape: this.duoFrameLandscape,
           initialContainerWidthVp: this.duoContainerWidthVp,
           initialContainerHeightVp: this.duoContainerHeightVp,
           firstFramePresented: this.firstFramePresented,

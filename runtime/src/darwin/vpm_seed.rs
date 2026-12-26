@@ -1798,8 +1798,15 @@ systemusers:*:299:mobile\n",
     let dm = crate::darwin::iokit_sim::render_display_metrics();
     let machine = crate::darwin::sysctl::current_machine();
     let board = crate::darwin::sysctl::current_board();
-    let (marketing_bytes, subtype, island_loc, idiom_bytes) =
+    let (marketing_bytes, base_subtype, island_loc, idiom_bytes) =
         crate::darwin::iokit_sim::device_profile_for_machine(&machine);
+    // iPhone Duo (`iPhone19,4` / `V68AP`) uses ArtworkDeviceSubType 2034 on the
+    // outer 1398x2034 panel and 2853 on the unfolded 2853x2007 inner panel.
+    let subtype = if machine == "iPhone19,4" && dm.render_width > dm.render_height {
+        2853
+    } else {
+        base_subtype
+    };
     let marketing_name = String::from_utf8_lossy(marketing_bytes)
         .trim_end_matches('\0')
         .to_string();

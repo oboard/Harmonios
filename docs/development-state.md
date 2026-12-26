@@ -1,3 +1,19 @@
+### 2026-12-27 多 HSP 自动拆包、VMware 风格统一安装器、SimulatorRunner 模块化、ContainerManager 沙盒令牌修复与 iPhone Duo 3D/展开优化（`MRT-AL10` / `v1001535`–`v1001536`）
+
+- **已验证成果（`MRT-AL10` `10.0.0.140:37269`，iOS 27.3 `24C69`）**：
+  1. **100% 全量 `ioscache` 自动多 HSP 拆包**（`a4ad939c`）：超过 `3.5 GiB` 自动拆分为 `ioscache.hsp`（`3.4 GB`）+ `ioscach2.hsp`（`999 MB`），`MRT-AL10` 冷启 `18.0s` 达成 `BOOT_READY`，`TextInputCJK` 与 `SafariFoundation` 从 `ioscach2.hsp` 原生执行。
+  2. **VMware 风格统一平等实例安装器**（`fb13a697`）：移除「主模拟器」特判，首实例默认命名 `iPhone` 并与其他实例共享统一 UUID 组件管理；环境页重构为「硬件与显示 / 系统固件与组件 / 全局运行时」三段式，303 项中英文键值 100% 对齐，真机截屏验证正常。
+  3. **`SimulatorRunner.ets` 模块化拆分与社区 PR #31 合入**（`ed018da0`）：将 `SimulatorRunner.ets`（`3,315 → 1,919` 行）拆分为 `WatchBandView`、`WatchShell`、`DuoShell`、`PhoneShell`、`AssistiveTouchOverlay` 五个独立 ArkTS 组件，并合入 PR #31（`DuoViewport.ts` 与 `tests/duo_viewport.mjs` 8/8 单测通过，适配可折叠 `HOP-AL00`）。同时已合入社区 PR `#27`–`#34`（共 8 个）。
+  4. **`containermanagerd` Command 39 补齐 `ReplyContainerTokens`**（`dcd32e34`）：定位并修复 `kbd` 与 `MobileSafari` 在 `SafariCore + 0x10b64 -> libsystem_sandbox.dylib + 0x1584 (sandbox_extension_consume(NULL) -> strcmp(NULL))` 的共同 `SIGSEGV`。真机验证 `kbd`（PID 33）零崩溃常驻运行，`MobileSafari` 越过该崩溃点（3/3 单测通过）。
+  5. **iPhone Duo（`iPhone19,4` / `V68AP`）硬件映射与 3D 折叠模型修复**（`v1001536`，`harmonios=69c1beef633c9821`、`hmruntime=533a0f525cb1c032`）：
+     - [sysctl.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/sysctl.rs) 补齐 `"iPhone19,4" => ("V68AP", "V68")` 主板映射；[vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs) 按外屏/内屏动态写入 `ArtworkDeviceSubType`（`2034` / `2853`）；[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs) 在 `duo-reconfig` 中阻塞同步 `sync_display_timing` 并清理旧 `MobileGestalt` 缓存；[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs) 在 `kill_guest_process` 中补齐 `mark_process_exited(pid, sig & 0x7f)`；
+     - [ohos_swapchain.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ohos_swapchain.rs) 为 `RgbaBlitRenderer::blit_to_rgba()` 增加宽高比不匹配自动居中 letterbox 并仅在横屏帧启用 `DuoFoldRenderer`；[DuoShell.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/components/DuoShell.ets) 引入 `frameLandscape` 消除展开过渡帧 2× 横向拉伸、移除 110° 中缝亮灰实线、按 `leftProjW` 裁剪 90° 顶部/底部铰链标线消除“胡须”。
+     - 真机 0° / 展开过渡 / 90° / 110° 截屏均验证无拉伸、无铰链毛刺。
+- **待继续排查项**：
+  1. **iPhone Duo 热展开后 `SpringBoard` 未被 `launchd` 自动拉起**：热切换触发 `backboardd` 重启后，`runningboardd` 终止旧 `SpringBoard`（`sig=9`），但 `launchd` 未自动重新拉起 `com.apple.SpringBoard`，导致内屏停留在菊花界面，尚未看到 `2853×2007` 内屏桌面与右侧 Dock 栏；需进一步排查 `launchd`/`runningboardd` 重拉 `SpringBoard` 链路及原生双物理 display 调度。
+  2. **`MobileSafari` 后续异常**：已越过 `sandbox_extension_consume(NULL)`，后续遇到 `NSInvalidArgumentException: -[NSFileManager createDirectoryAtURL:withIntermediateDirectories:attributes:error:]: URL is nil`。
+  3. **watchOS 待修项**：`NavigationStack` 顶部紫色方块高斯模糊渲染与麦克风音频输入。
+
 ### 2026-12-27 iOS 宿主状态栏全量透传、精确 `@2x` 缩放、鸿蒙原生 AssistiveTouch 与安装器细节优化（`MRT-AL10` / `v1001528`）
 
 - **已验证成果（`MRT-AL10` `10.0.0.140:37269`，iOS 27.3 `24C69` + watchOS 27.2 `24S118`）**：

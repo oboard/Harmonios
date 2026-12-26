@@ -356,6 +356,7 @@ pub unsafe extern "C" fn hm_sysctl_set_device_model_override(model: *const std::
 
 pub(crate) fn device_board_for_model(model: &str) -> (&'static str, &'static str) {
     match model {
+        "iPhone19,4" => ("V68AP", "V68"),
         "iPhone18,2" => ("D94AP", "D94"),
         "iPhone18,1" => ("D93AP", "D93"),
         "iPhone17,2" => ("D94AP", "D94"),

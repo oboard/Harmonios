@@ -724,19 +724,43 @@ impl RgbaBlitRenderer {
             )
         };
 
+        let src_w = src.width().max(1) as f64;
+        let src_h = src.height().max(1) as f64;
+        let dst_wf = f64::from(dst_w);
+        let dst_hf = f64::from(dst_h);
+        let src_aspect = src_w / src_h;
+        let dst_aspect = dst_wf / dst_hf;
+        let aspect_mismatch = (src_aspect - dst_aspect).abs() / dst_aspect.max(1e-6) > 0.03;
+        let (vp_x, vp_y, vp_w, vp_h) = if aspect_mismatch {
+            if src_aspect > dst_aspect {
+                let h = (dst_wf / src_aspect).max(1.0);
+                (0.0, (dst_hf - h) * 0.5, dst_wf, h)
+            } else {
+                let w = (dst_hf * src_aspect).max(1.0);
+                ((dst_wf - w) * 0.5, 0.0, w, dst_hf)
+            }
+        } else {
+            (0.0, 0.0, dst_wf, dst_hf)
+        };
+
         let cmd = queue.command_buffer().map_err(|e| e.to_string())?;
         let mut rpd = RenderPassDescriptor::new();
         rpd.color_attachments[0].texture = Some(dst.clone());
-        rpd.color_attachments[0].load_action = LoadAction::DontCare;
+        if aspect_mismatch {
+            rpd.color_attachments[0].load_action = LoadAction::Clear;
+            rpd.color_attachments[0].clear_color = ClearColor::new(0.0, 0.0, 0.0, 1.0);
+        } else {
+            rpd.color_attachments[0].load_action = LoadAction::DontCare;
+        }
         rpd.color_attachments[0].store_action = StoreAction::Store;
         let mut enc = cmd.render_command_encoder(&rpd).map_err(|e| e.to_string())?;
         enc.set_render_pipeline_state(&self.pipeline)
             .map_err(|e| e.to_string())?;
         enc.set_viewport(Viewport {
-            origin_x: 0.0,
-            origin_y: 0.0,
-            width: f64::from(dst_w),
-            height: f64::from(dst_h),
+            origin_x: vp_x,
+            origin_y: vp_y,
+            width: vp_w,
+            height: vp_h,
             znear: 0.0,
             zfar: 1.0,
         })
@@ -2104,7 +2128,7 @@ pub unsafe extern "C" fn hm_metal_objc_swapchain_present_iosurface(
         // the GPU 3D dual-quad perspective fold shader so the left half genuinely warps in 3D
         // around the center spine while the right half stays flat and stationary.
         let (duo_angle, _duo_posture, _duo_crease) = crate::darwin::iokit_sim::duo_state_snapshot();
-        let fold_active = duo_angle > 0.5 && duo_angle < 179.5;
+        let fold_active = duo_angle > 0.5 && duo_angle < 179.5 && base_tex.width() > base_tex.height();
         let effective_tex = if fold_active {
             match swapchain.try_render_duo_fold(queue, &base_tex, duo_angle) {
                 Some(folded) => folded,

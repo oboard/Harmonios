@@ -490,6 +490,7 @@ pub(crate) fn kill_guest_process(pid: u32, sig: i32) -> Result<(), String> {
         return Err(format!("No such live process: {pid}"));
     }
     notify_c_kill(pid, sig);
+    mark_process_exited(pid, sig & 0x7f);
     Ok(())
 }
 
