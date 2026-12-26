@@ -58,7 +58,7 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         id: "notifyd",
         tier: 1,
         env_var: "HM_NATIVE_NOTIFYD",
-        default_enabled: true,
+        default_enabled: false,
         route: NativeServiceRoute::Notifyd,
         canonical_service: "com.apple.system.notification_center",
         mach_services: &["com.apple.system.notification_center"],
@@ -68,7 +68,7 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         id: "cfprefsd",
         tier: 1,
         env_var: "HM_NATIVE_CFPREFSD",
-        default_enabled: true,
+        default_enabled: false,
         route: NativeServiceRoute::Cfprefsd,
         canonical_service: "com.apple.cfprefsd.daemon",
         mach_services: &[

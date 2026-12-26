@@ -20,8 +20,15 @@
   | **Tier 1c** (`68e69fd`) | `1001515` | + `logd` + `logd_helper`（Tier 1 全部完成，累计 9 槽） | `26.8s`（98f） | `39` | `17 / 56` | `403` | `30,237` | 正常启动 |
   | **Tier 2 Batch 1** (`286e788`) | `1001516` | + `distnoted`, `fseventsd`, `dasd`, `nanoregistry`×2（累计 14 槽） | `21.2s`（97f） | `32` | `24 / 56` | `347` | `26,555` | 正常启动 |
   | **Tier 2 Batch 2** (`14c749f`) | `1001517` | + `usermanagerd`, `powerd`×2, `tccd`（累计 18 槽） | `21.4s`（98f） | `30` | `26 / 56` | `338` | `25,649` | 正常启动 |
-  | **Tier 2 Batch 3** (`v1001518`) | `1001518` | + `donotdisturbd`, `mobiletimerd`, `mediaremoted`, `liveactivitiesd`, `appprotectiond`（**累计 23 槽**） | **`15.4–18.8s`**（98f，**-33% 至 -45%**） | **`23–24`**（**-23 进程**） | **`32–33 / 56`**（**59% 可用**） | **`279–292`**（**-40%**） | **`22,858–24,071`**（**-30% 至 -34%**） | 正常启动 |
+  | **Tier 2 Batch 3** (`c95b568`) | `1001518` | + `donotdisturbd`, `mobiletimerd`, `mediaremoted`, `liveactivitiesd`, `appprotectiond`（累计 23 槽） | `15.4–18.8s`（98f，白苹果遮罩回归） | `23–24` | `32–33 / 56` | `279–292` | `22,858–24,071` | 需修复 |
+  | **视觉截屏+XCTest 最终验证版** (`v1001522`) | `1001522` | 修复 `CacheVaArena` 0 余量导致 Vulkan `OUT_OF_HOST_MEMORY`（留 4 槽 ≈26 GiB VA），回退 `usermanagerd`/`notifyd`/`cfprefsd`（**保留 19 槽稳定替代**） | **`14.4s`（`118.5 fps` 真 120Hz，截屏确认完整简体中文桌面）** | **`31`** | **`22 / 53`** | **`358`** | **`27,098`**（`anon=658MB`, `MemAvail=2312MB`） | **14/14 XCTest 全绿（5.22s）** |
 - **踩坑与恢复记录**：
+  - **`CacheVaArena` 吃光 39-bit VA 致 Vulkan OOM**（[signed_guest_view.cpp](file:///Users/oboard/Development/Harmonios/native/platform/signed_guest_view.cpp)）：原 `keepHeadroom = size > 60 ? 2 : (size > 56 ? 1 : 0)` 在 `size == 56` 时退化为 `0`，导致 `backboardd`/`SpringBoard` `Registered shared Vulkan MTLDevice ok=0 err=out of Host memory` 卡死白苹果；改为留 4 槽（~26 GiB）后 Vulkan 100% 恢复 `ok=1` 且桌面达 `118.5 fps`。
+  - **三条必须保留真实进程的边界（待补齐协议后再开启）**：
+    1. `usermanagerd`：安装新 App 清空 `*.csstore` 后 `lsd`+`installd` 冷重建必须查询 `com.apple.mobile.usermanagerd.xpc`，否则 `SpringBoard` 报 `Got nil for _systemAppInfo`。
+    2. `notifyd`：开启后匿名内存从 `442 MB` 涨至 `2.2 GB` 并阻塞 `SpringBoard` 进桌面。
+    3. `cfprefsd`：未完整返回 `com.apple.purplebuddy`（`SetupDone`），导致拉起 `Setup.app` 且 `SpringBoard` 报 `key: com.apple.voicedial` 为 `nil`。
+  - **可复用 XCTest 系统回归套件**（[tests/ios-xctest/run.sh](file:///Users/oboard/Development/Harmonios/tests/ios-xctest/run.sh)）：`lipo -thin arm64` 瘦身 Xcode `XCTest.framework`，`--cli` 模式 5.2s 跑完 14 项系统能力断言（`14 passed, 0 failed`）。
   - 早期 `rootfs.erofs` 被截断期间启动，`localizationswitcherd` 找不到 `zh-Hans-CN` 语言包并将 `zh-Hans-CN` 写入 `.GlobalPreferences.plist` 的 `IPLanguageDiscoveryRejectedLanguages` 导致后续启动回退英文；删除该 `.GlobalPreferences.plist` 后，重启即可按 `host_locale.json` 正常注入简体中文。
 
 ### 2026-12-26 watchOS Shared-`__TEXT` 提速与崩溃定位、安装器 `no stub gap` 兜底及 1× 缩放修复（`v1001487`–`v1001492`）
