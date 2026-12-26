@@ -68,7 +68,7 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         id: "cfprefsd",
         tier: 1,
         env_var: "HM_NATIVE_CFPREFSD",
-        default_enabled: false,
+        default_enabled: true,
         route: NativeServiceRoute::Cfprefsd,
         canonical_service: "com.apple.cfprefsd.daemon",
         mach_services: &[
