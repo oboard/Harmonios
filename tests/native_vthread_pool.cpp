@@ -10,9 +10,11 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <sys/mman.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_set>
 #include <vector>
@@ -244,9 +246,48 @@ void TestSharedTextLayoutJsonParserAndLegacyFallback() {
     HmSharedTextLayout legacyLayout {};
     assert(!hm_load_shared_text_layout_json(legacyPath, legacyLayout));
     assert(!legacyLayout.enabled);
+    assert(!hm_load_shared_text_layout_json(legacyPath, layout));
+    assert(!layout.enabled && layout.privateDataRanges.empty());
+    // A manifest update can switch either way without restarting the host.
+    {
+        std::ifstream input(stPath);
+        std::ofstream output(legacyPath);
+        output << input.rdbuf();
+    }
+    assert(hm_load_shared_text_layout_json(legacyPath, layout));
+    layout.privateDataRanges.clear();
+    assert(hm_load_shared_text_layout_json(legacyPath, layout));
+    assert(layout.privateDataRanges.size() == 2);
+
+    // Replace the file at the same path with a same-length manifest.
+    std::ifstream original(stPath);
+    std::string updated((std::istreambuf_iterator<char>(original)), {});
+    updated.replace(updated.find("safe_spill"), 10, "other_mode");
+    const auto replacement = tmpDir + "_replacement.json";
+    std::ofstream(replacement) << updated;
+    const int renamed = std::rename(replacement.c_str(), legacyPath.c_str());
+    assert(renamed == 0);
+    assert(hm_load_shared_text_layout_json(legacyPath, layout));
+    assert(layout.stubMode == "other_mode");
+
+    // Returning a copy must isolate simultaneous guest callers.
+    std::array<std::thread, 8> readers;
+    for (auto &reader : readers) {
+        reader = std::thread([&] {
+            HmSharedTextLayout copy {};
+            assert(hm_load_shared_text_layout_json(legacyPath, copy));
+            assert(copy.privateDataRanges.size() == 2 && copy.stubMode == "other_mode");
+            copy.privateDataRanges.clear();
+        });
+    }
+    for (auto &reader : readers) reader.join();
+    std::ofstream(legacyPath) << "{}";
+    assert(!hm_load_shared_text_layout_json(legacyPath, layout));
+    assert(!layout.enabled);
 
     unlink(stPath.c_str());
     unlink(legacyPath.c_str());
+    assert(!hm_load_shared_text_layout_json(legacyPath, layout));
     std::printf("[PASS] SharedTextLayout JSON parser + legacy package.json fallback\n");
 }
 
