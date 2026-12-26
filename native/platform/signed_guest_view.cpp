@@ -209,9 +209,10 @@ ArenaAcquireStatus AcquireArenaSlot(size_t span, size_t alignment, bool foregrou
         for (uintptr_t sBase : deferredCommpageUnmaps) {
             munmap(reinterpret_cast<void *>(sBase), stride);
         }
-        // Keep ~6.6-13.2 GiB (1-2 slots) unreserved for dynamic heaps/stacks/Vulkan
-        // so large GPU apps never hit VK_ERROR_OUT_OF_HOST_MEMORY in 39-bit VA.
-        const size_t keepHeadroom = a.slotBases.size() > 60 ? 2 : (a.slotBases.size() > 56 ? 1 : 0);
+        // Keep >=26 GiB (4 slots) unreserved for Vulkan/Maleoon GPU driver mappings,
+        // dynamic heaps, and thread stacks so MTLDevice never hits VK_ERROR_OUT_OF_HOST_MEMORY
+        // in 39-bit ARM64 VA space (previously `size > 56` yielded 0 headroom when size == 56!).
+        const size_t keepHeadroom = a.slotBases.size() > 44 ? 4 : (a.slotBases.size() > 32 ? 2 : 1);
         for (size_t k = 0; k < keepHeadroom && !a.slotBases.empty(); ++k) {
             munmap(reinterpret_cast<void *>(a.slotBases.back()), stride);
             a.slotBases.pop_back();
