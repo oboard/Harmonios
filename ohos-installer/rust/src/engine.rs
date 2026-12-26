@@ -466,9 +466,6 @@ impl OhosInstallerEngine {
 
     pub fn remove_vm_data(&self, root_rel: String) -> Result<String, String> {
         let norm_root = Self::normalize_vm_root_rel(&root_rel);
-        if norm_root == "ios-root" {
-            return Err("主模拟器不可删除".into());
-        }
         let (cache_mod, systm_mod) = vm_slot_hsp_modules(&norm_root);
         let local_sysroot = self.local_sysroot_dir_for(&norm_root);
         let _ = fs::remove_dir_all(&local_sysroot);
@@ -519,11 +516,7 @@ impl OhosInstallerEngine {
                 ],
             );
         }
-        if self.active_vm_root_rel() == norm_root {
-            let _ = self.set_active_vm("ios-root".into(), "ios".into());
-        } else {
-            self.refresh_disk_status();
-        }
+        self.refresh_disk_status();
         Ok(format!("已清理实例数据与缓存模块 ({cache_mod}, {systm_mod})"))
     }
 
@@ -596,22 +589,17 @@ impl OhosInstallerEngine {
         Some(label.to_string())
     }
 
-    /// Read the primary VM's custom display name from `vm_instances.json` so
-    /// `fun.oboard.harmonios`'s HarmonyOS desktop icon label matches the primary device name.
+    /// Read the active VM's custom display name from `vm_instances.json` so
+    /// `fun.oboard.harmonios`'s HarmonyOS desktop icon label matches the device name.
     /// Falls back to the human-readable device model name if the VM name is empty or a generic placeholder.
-    fn primary_vm_display_name(&self) -> Option<String> {
+    fn active_vm_display_name(&self) -> Option<String> {
         if let Ok(raw) = fs::read_to_string(self.files_dir.join("vm_instances.json")) {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                let primary_id = val.get("primaryId").and_then(|v| v.as_str()).unwrap_or("");
+                let active_id = val.get("activeId").and_then(|v| v.as_str()).unwrap_or("");
                 if let Some(instances) = val.get("instances").and_then(|v| v.as_array()) {
                     if let Some(found) = instances
                         .iter()
-                        .find(|it| it.get("isPrimary").and_then(|v| v.as_bool()) == Some(true))
-                        .or_else(|| {
-                            instances
-                                .iter()
-                                .find(|it| it.get("id").and_then(|v| v.as_str()) == Some(primary_id))
-                        })
+                        .find(|it| it.get("id").and_then(|v| v.as_str()) == Some(active_id))
                         .or_else(|| instances.first())
                     {
                         let name = found
@@ -2306,7 +2294,7 @@ impl OhosInstallerEngine {
         let _ = fs::remove_file(&runtime_unsigned);
 
         self.set_progress(58, "正在准备并签名新版果易通主程序 (harmonios.hap)...");
-        let primary_label = self.primary_vm_display_name();
+        let primary_label = self.active_vm_display_name();
         let entry_src = if target_bms_vc != bundled_vc
             || bundle != "fun.oboard.harmonios"
             || primary_label.is_some()
@@ -2386,7 +2374,7 @@ impl OhosInstallerEngine {
         let entry_signed = work.join("harmonios-only-signed.hap");
 
         self.set_progress(25, "正在准备果易通主程序 (harmonios.hap)...");
-        let primary_label = self.primary_vm_display_name();
+        let primary_label = self.active_vm_display_name();
         let entry_src = if target_bms_vc != bundled_vc
             || bundle != "fun.oboard.harmonios"
             || primary_label.is_some()
@@ -3537,7 +3525,7 @@ impl OhosInstallerEngine {
                 } else {
                     tmpl_runtime.as_path()
                 };
-                let primary_label = self.primary_vm_display_name();
+                let primary_label = self.active_vm_display_name();
                 let entry_src = if target_version_code != bundled_version_code
                     || bundle != "fun.oboard.harmonios"
                     || primary_label.is_some()
@@ -3807,7 +3795,7 @@ impl OhosInstallerEngine {
             } else {
                 tmpl_runtime.as_path()
             };
-            let primary_label = self.primary_vm_display_name();
+            let primary_label = self.active_vm_display_name();
             let entry_src = if target_version_code != bundled_version_code
                 || bundle != "fun.oboard.harmonios"
                 || primary_label.is_some()

@@ -10,18 +10,37 @@ export interface VmInstance {
   deviceModel: string;
   ipswVersion: string;
   ipswBuild: string;
-  rootDir: string; // '' means legacy default <filesDir>/ios-root (base RootFS)
-  baseRootKey?: string; // shared read-only lowerdir key, e.g. "ios-27.0-24A437"
-  overlayDir?: string; // per-instance writable upperdir, e.g. "vms/<id>/overlay"
-  isPrimary: boolean;
+  rootDir: string; // 'ios-root' for initial/legacy sandbox, or 'vms/<id>/ios-root'
+  baseRootKey?: string;
+  overlayDir?: string;
   installed: boolean;
   createdAt: number;
 }
 
 export interface VmRegistry {
   activeId: string;
-  primaryId: string;
   instances: VmInstance[];
+}
+
+interface LegacyVmInstance {
+  id?: string;
+  name?: string;
+  osType?: string;
+  deviceModel?: string;
+  ipswVersion?: string;
+  ipswBuild?: string;
+  rootDir?: string;
+  baseRootKey?: string;
+  overlayDir?: string;
+  isPrimary?: boolean;
+  installed?: boolean;
+  createdAt?: number;
+}
+
+interface LegacyVmRegistry {
+  activeId?: string;
+  primaryId?: string;
+  instances?: LegacyVmInstance[];
 }
 
 const REGISTRY_FILENAME = 'vm_instances.json';
@@ -30,70 +49,116 @@ function registryPath(filesDir: string): string {
   return `${filesDir}/${REGISTRY_FILENAME}`;
 }
 
-export function createDefaultPrimaryVm(deviceModel: string = DEFAULT_DEVICE_MODEL): VmInstance {
+export function defaultVmNameForOs(osType: VmOsType): string {
+  if (osType === 'watch') return 'Apple Watch';
+  if (osType === 'ipados') return 'iPad';
+  return 'iPhone';
+}
+
+export function resolveVmRootDir(vm: VmInstance): string {
+  const raw = (vm.rootDir ?? '').trim();
+  if (raw.length === 0 || raw === 'ios-root') {
+    return 'ios-root';
+  }
+  return raw;
+}
+
+export function createDefaultVm(deviceModel: string = DEFAULT_DEVICE_MODEL): VmInstance {
   const model = deviceModel && deviceModel.trim().length > 0 ? deviceModel.trim() : DEFAULT_DEVICE_MODEL;
+  const now = Date.now();
   return {
-    id: 'default',
-    name: '主模拟器',
+    id: `ios-${now.toString(36)}`,
+    name: defaultVmNameForOs('ios'),
     osType: 'ios',
     deviceModel: model,
     ipswVersion: '27.3',
     ipswBuild: '24C69',
-    rootDir: '',
+    rootDir: 'ios-root',
     baseRootKey: 'ios-27.3-24C69',
     overlayDir: '',
-    isPrimary: true,
-    installed: true,
-    createdAt: Date.now()
+    installed: false,
+    createdAt: now
   };
 }
 
 export function createDefaultVmRegistry(deviceModel: string = DEFAULT_DEVICE_MODEL): VmRegistry {
-  const primary = createDefaultPrimaryVm(deviceModel);
+  const firstVm = createDefaultVm(deviceModel);
   return {
-    activeId: primary.id,
-    primaryId: primary.id,
-    instances: [primary]
+    activeId: firstVm.id,
+    instances: [firstVm]
   };
 }
 
-function normalizeRegistry(raw: Partial<VmRegistry>, defaultModel: string): VmRegistry {
+interface NormalizedRegistryResult {
+  registry: VmRegistry;
+  migrated: boolean;
+}
+
+function normalizeRegistry(raw: LegacyVmRegistry, defaultModel: string): NormalizedRegistryResult {
   const list = Array.isArray(raw.instances) ? raw.instances.slice() : [];
   if (list.length === 0) {
-    return createDefaultVmRegistry(defaultModel);
+    return {
+      registry: createDefaultVmRegistry(defaultModel),
+      migrated: true
+    };
   }
-  const hasPrimary = list.some((vm: VmInstance) => vm.isPrimary === true);
-  let primaryId = typeof raw.primaryId === 'string' && list.some((v: VmInstance) => v.id === raw.primaryId)
-    ? raw.primaryId
-    : list[0].id;
-  if (!hasPrimary) {
-    primaryId = list[0].id;
-  }
-  const normalized: VmInstance[] = list.map((vm: VmInstance): VmInstance => ({
-    id: vm.id,
-    name: vm.name,
-    osType: vm.osType === 'watch' ? 'watch' : (vm.osType === 'ipados' ? 'ipados' : 'ios'),
-    deviceModel: vm.deviceModel || DEFAULT_DEVICE_MODEL,
-    ipswVersion: vm.ipswVersion || (vm.osType === 'watch' ? '27.2' : '27.3'),
-    ipswBuild: vm.ipswBuild || (vm.osType === 'watch' ? '24S118' : '24C69'),
-    rootDir: vm.id === primaryId
-      ? ''
-      : (typeof vm.rootDir === 'string' && vm.rootDir.length > 0 && vm.rootDir !== 'ios-root'
-          ? vm.rootDir
-          : `vms/${vm.id}/ios-root`),
-    baseRootKey: vm.baseRootKey,
-    overlayDir: vm.overlayDir,
-    isPrimary: vm.id === primaryId,
-    installed: vm.installed === true,
-    createdAt: typeof vm.createdAt === 'number' ? vm.createdAt : Date.now()
-  }));
+  let migrated = typeof raw.primaryId === 'string';
+  const normalized: VmInstance[] = list.map((vm: LegacyVmInstance, index: number): VmInstance => {
+    const osType: VmOsType = vm.osType === 'watch' ? 'watch' : (vm.osType === 'ipados' ? 'ipados' : 'ios');
+    const id = typeof vm.id === 'string' && vm.id.trim().length > 0
+      ? vm.id.trim()
+      : `${osType}-${(Date.now() + index).toString(36)}`;
+    if (id !== vm.id) {
+      migrated = true;
+    }
+    const rawName = typeof vm.name === 'string' ? vm.name.trim() : '';
+    let name = rawName;
+    if (name.length === 0 || name === '主模拟器') {
+      name = defaultVmNameForOs(osType);
+      migrated = true;
+    }
+    const rawRoot = typeof vm.rootDir === 'string' ? vm.rootDir.trim() : '';
+    let rootDir: string;
+    if (rawRoot === '' || rawRoot === 'ios-root') {
+      rootDir = 'ios-root';
+      if (rawRoot !== 'ios-root') {
+        migrated = true;
+      }
+    } else {
+      rootDir = rawRoot;
+    }
+    if (vm.isPrimary !== undefined) {
+      migrated = true;
+    }
+    const deviceModel = typeof vm.deviceModel === 'string' && vm.deviceModel.trim().length > 0
+      ? vm.deviceModel.trim()
+      : (osType === 'watch' ? 'Watch7,1' : (osType === 'ipados' ? 'iPad16,1' : defaultModel));
+    return {
+      id: id,
+      name: name,
+      osType: osType,
+      deviceModel: deviceModel,
+      ipswVersion: vm.ipswVersion || (osType === 'watch' ? '27.2' : '27.3'),
+      ipswBuild: vm.ipswBuild || (osType === 'watch' ? '24S118' : '24C69'),
+      rootDir: rootDir,
+      baseRootKey: vm.baseRootKey,
+      overlayDir: vm.overlayDir,
+      installed: vm.installed === true,
+      createdAt: typeof vm.createdAt === 'number' ? vm.createdAt : Date.now()
+    };
+  });
   const activeId = typeof raw.activeId === 'string' && normalized.some((v: VmInstance) => v.id === raw.activeId)
     ? raw.activeId
-    : primaryId;
+    : normalized[0].id;
+  if (activeId !== raw.activeId) {
+    migrated = true;
+  }
   return {
-    activeId: activeId,
-    primaryId: primaryId,
-    instances: normalized
+    registry: {
+      activeId: activeId,
+      instances: normalized
+    },
+    migrated: migrated
   };
 }
 
@@ -107,8 +172,12 @@ export function loadVmRegistry(filesDir: string, defaultModel: string = DEFAULT_
       return createDefaultVmRegistry(defaultModel);
     }
     const text = fs.readTextSync(path);
-    const parsed = JSON.parse(text) as Partial<VmRegistry>;
-    return normalizeRegistry(parsed, defaultModel);
+    const parsed = JSON.parse(text) as LegacyVmRegistry;
+    const result = normalizeRegistry(parsed, defaultModel);
+    if (result.migrated) {
+      saveVmRegistry(filesDir, result.registry);
+    }
+    return result.registry;
   } catch (_) {
     return createDefaultVmRegistry(defaultModel);
   }
@@ -139,18 +208,10 @@ export function saveVmRegistry(filesDir: string, registry: VmRegistry): void {
 
 export function getActiveVm(registry: VmRegistry): VmInstance {
   const found = registry.instances.find((vm: VmInstance) => vm.id === registry.activeId);
-  if (found) {
-    return found;
-  }
-  return getPrimaryVm(registry);
-}
-
-export function getPrimaryVm(registry: VmRegistry): VmInstance {
-  const found = registry.instances.find((vm: VmInstance) => vm.id === registry.primaryId || vm.isPrimary);
   return found ?? registry.instances[0];
 }
 
-export function syncPrimaryVmVersion(
+export function syncActiveVmVersion(
   registry: VmRegistry,
   osVersion?: string,
   osBuild?: string
@@ -162,7 +223,7 @@ export function syncPrimaryVmVersion(
   }
   let changed = false;
   const instances = registry.instances.map((vm: VmInstance): VmInstance => {
-    if (!(vm.id === registry.primaryId || vm.isPrimary)) {
+    if (vm.id !== registry.activeId) {
       return vm;
     }
     const nextVer = ver || vm.ipswVersion;
@@ -182,7 +243,6 @@ export function syncPrimaryVmVersion(
       rootDir: vm.rootDir,
       baseRootKey: nextKey,
       overlayDir: vm.overlayDir,
-      isPrimary: vm.isPrimary,
       installed: vm.installed,
       createdAt: vm.createdAt
     };
@@ -192,18 +252,12 @@ export function syncPrimaryVmVersion(
   }
   return {
     activeId: registry.activeId,
-    primaryId: registry.primaryId,
     instances: instances
   };
 }
 
 export function orderedVmInstances(registry: VmRegistry): VmInstance[] {
-  return registry.instances.slice().sort((a: VmInstance, b: VmInstance) => {
-    if (a.isPrimary !== b.isPrimary) {
-      return a.isPrimary ? -1 : 1;
-    }
-    return a.createdAt - b.createdAt;
-  });
+  return registry.instances.slice().sort((a: VmInstance, b: VmInstance) => a.createdAt - b.createdAt);
 }
 
 export function addVmInstance(
@@ -219,8 +273,6 @@ export function addVmInstance(
     ? name.trim()
     : findDevicePreset(deviceModel).name;
   const baseKey = `${osType}-${ipswVersion}-${ipswBuild}`;
-  // Every secondary VM instance gets its own fully isolated rootDir, sysroot,
-  // and dedicated 8-byte ioscache/iossystm HSP slots (`hmc_<slot>`, `hms_<slot>`).
   const instance: VmInstance = {
     id: slug,
     name: trimmedName,
@@ -231,13 +283,11 @@ export function addVmInstance(
     rootDir: `vms/${slug}/ios-root`,
     baseRootKey: baseKey,
     overlayDir: '',
-    isPrimary: false,
     installed: false,
     createdAt: Date.now()
   };
   return {
     activeId: instance.id,
-    primaryId: registry.primaryId,
     instances: registry.instances.concat([instance])
   };
 }
@@ -248,7 +298,6 @@ export function setActiveVm(registry: VmRegistry, id: string): VmRegistry {
   }
   return {
     activeId: id,
-    primaryId: registry.primaryId,
     instances: registry.instances.slice()
   };
 }
@@ -274,7 +323,6 @@ export function markVmInstalled(
       rootDir: vm.rootDir,
       baseRootKey: vm.baseRootKey,
       overlayDir: vm.overlayDir,
-      isPrimary: vm.isPrimary,
       installed: installed,
       createdAt: vm.createdAt
     };
@@ -284,7 +332,6 @@ export function markVmInstalled(
   }
   return {
     activeId: registry.activeId,
-    primaryId: registry.primaryId,
     instances: instances
   };
 }
@@ -314,7 +361,6 @@ export function renameVmInstance(
       rootDir: vm.rootDir,
       baseRootKey: vm.baseRootKey,
       overlayDir: vm.overlayDir,
-      isPrimary: vm.isPrimary,
       installed: vm.installed,
       createdAt: vm.createdAt
     };
@@ -324,32 +370,7 @@ export function renameVmInstance(
   }
   return {
     activeId: registry.activeId,
-    primaryId: registry.primaryId,
     instances: instances
-  };
-}
-
-export function setPrimaryVm(registry: VmRegistry, id: string): VmRegistry {
-  if (!registry.instances.some((vm: VmInstance) => vm.id === id)) {
-    return registry;
-  }
-  return {
-    activeId: registry.activeId,
-    primaryId: id,
-    instances: registry.instances.map((vm: VmInstance): VmInstance => ({
-      id: vm.id,
-      name: vm.name,
-      osType: vm.osType,
-      deviceModel: vm.deviceModel,
-      ipswVersion: vm.ipswVersion,
-      ipswBuild: vm.ipswBuild,
-      rootDir: vm.rootDir,
-      baseRootKey: vm.baseRootKey,
-      overlayDir: vm.overlayDir,
-      isPrimary: vm.id === id,
-      installed: vm.installed,
-      createdAt: vm.createdAt
-    }))
   };
 }
 
@@ -359,7 +380,6 @@ export function updateVmDeviceModel(registry: VmRegistry, id: string, deviceMode
   }
   return {
     activeId: registry.activeId,
-    primaryId: registry.primaryId,
     instances: registry.instances.map((vm: VmInstance): VmInstance => ({
       id: vm.id,
       name: vm.name,
@@ -370,7 +390,6 @@ export function updateVmDeviceModel(registry: VmRegistry, id: string, deviceMode
       rootDir: vm.rootDir,
       baseRootKey: vm.baseRootKey,
       overlayDir: vm.overlayDir,
-      isPrimary: vm.isPrimary,
       installed: vm.installed,
       createdAt: vm.createdAt
     }))
@@ -378,15 +397,16 @@ export function updateVmDeviceModel(registry: VmRegistry, id: string, deviceMode
 }
 
 export function removeVmInstance(registry: VmRegistry, id: string): VmRegistry {
-  const target = registry.instances.find((vm: VmInstance) => vm.id === id);
-  if (!target || target.isPrimary || registry.instances.length <= 1) {
+  if (registry.instances.length <= 1) {
     return registry;
   }
   const remaining = registry.instances.filter((vm: VmInstance) => vm.id !== id);
-  const nextActive = registry.activeId === id ? registry.primaryId : registry.activeId;
+  if (remaining.length === registry.instances.length || remaining.length === 0) {
+    return registry;
+  }
+  const nextActive = registry.activeId === id ? remaining[0].id : registry.activeId;
   return {
     activeId: nextActive,
-    primaryId: registry.primaryId,
     instances: remaining
   };
 }
@@ -398,8 +418,5 @@ export function vmOsDisplayName(osType: VmOsType): string {
 }
 
 export function vmRootLabel(vm: VmInstance): string {
-  if (vm.rootDir && vm.rootDir.length > 0 && vm.rootDir !== 'ios-root') {
-    return `${vm.rootDir}（独立根与缓存）`;
-  }
-  return 'ios-root（主实例独立根与缓存）';
+  return resolveVmRootDir(vm);
 }

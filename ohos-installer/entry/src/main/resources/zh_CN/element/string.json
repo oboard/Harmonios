@@ -318,6 +318,11 @@
     { "name": "features_display_scaling_desc", "value": "开启后按比例降低渲染分辨率以提升帧率与续航；关闭则以 1.0× 原生渲染。" },
     { "name": "features_display_scale_ratio_title", "value": "缩放比例" },
     { "name": "features_display_resolution_title", "value": "分辨率" },
-    { "name": "features_reduce_transparency_title", "value": "降低透明度" }
+    { "name": "features_reduce_transparency_title", "value": "降低透明度" },
+
+    { "name": "vm_section_hardware_display", "value": "硬件与显示" },
+    { "name": "vm_section_firmware_components", "value": "系统固件与组件" },
+    { "name": "vm_section_global_runtime", "value": "全局运行库" },
+    { "name": "vm_global_runtime_hint", "value": "所有虚拟机实例共用" }
   ]
 }

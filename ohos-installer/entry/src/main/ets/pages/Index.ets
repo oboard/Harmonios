@@ -77,10 +77,10 @@ import {
   orderedVmInstances,
   removeVmInstance,
   renameVmInstance,
+  resolveVmRootDir,
   saveVmRegistry,
   setActiveVm,
-  setPrimaryVm,
-  syncPrimaryVmVersion,
+  syncActiveVmVersion,
   updateVmDeviceModel,
   VmInstance,
   vmOsDisplayName,
@@ -440,6 +440,8 @@ struct Index {
         this.vmRegistry = loadVmRegistry(baseFilesDir, snap.features.deviceModel);
         this.syncIpswSelectionForVm(this.activeVm());
       }
+      saveVmRegistry(baseFilesDir, this.vmRegistry);
+      await this.syncActiveVmToEngine(this.activeVm());
       this.syncAppLists(snap);
       if (snap.device.addr && snap.device.addr.length > 0) {
         this.hdcAddrInput = snap.device.addr;
@@ -748,7 +750,7 @@ struct Index {
     const snap = parseSnapshot(raw);
     this.lastSnapshotRaw = raw;
     this.snapshot = snap;
-    const syncedVm = syncPrimaryVmVersion(
+    const syncedVm = syncActiveVmVersion(
       this.vmRegistry,
       snap.device.installedOsVersion,
       snap.device.installedOsBuild
@@ -758,13 +760,17 @@ struct Index {
       this.syncIpswSelectionForVm(this.activeVm());
     }
     const curActiveVm = this.activeVm();
-    if (!curActiveVm.isPrimary && !curActiveVm.installed) {
-      const envJustFinished = snap.job.kind === 'ipsw-env' && !snap.job.running && snap.job.done && snap.job.ok;
-      if (snap.ioscacheSoReady || envJustFinished) {
-        const marked = markVmInstalled(this.vmRegistry, curActiveVm.id, true);
-        if (marked) {
-          this.persistVmRegistry(marked);
-        }
+    const envJustFinished = snap.job.kind === 'ipsw-env' && !snap.job.running && snap.job.done && snap.job.ok;
+    const activeReady = (snap.device.connected
+      && snap.device.hasLauncher
+      && snap.device.hasRuntime
+      && snap.device.hasIoscache
+      && (snap.device.hasIossystm ?? false))
+      || envJustFinished;
+    if (!curActiveVm.installed && (activeReady || snap.ioscacheSoReady)) {
+      const marked = markVmInstalled(this.vmRegistry, curActiveVm.id, true);
+      if (marked) {
+        this.persistVmRegistry(marked);
       }
     }
     this.syncAppLists(snap);
@@ -966,20 +972,13 @@ struct Index {
     return getActiveVm(this.vmRegistry);
   }
 
-  private isActiveVmPrimary(): boolean {
-    return this.activeVm().isPrimary;
-  }
-
   private isActiveVmInstalled(): boolean {
     const vm = this.activeVm();
-    if (vm.isPrimary) {
-      if (this.snapshot && this.snapshot.device.connected) {
-        return this.snapshot.device.hasLauncher
-          && this.snapshot.device.hasRuntime
-          && this.snapshot.device.hasIoscache
-          && (this.snapshot.device.hasIossystm ?? false);
-      }
-      return vm.installed || (this.snapshot?.ioscacheSoReady === true);
+    if (this.snapshot && this.snapshot.device.connected) {
+      return this.snapshot.device.hasLauncher
+        && this.snapshot.device.hasRuntime
+        && this.snapshot.device.hasIoscache
+        && (this.snapshot.device.hasIossystm ?? false);
     }
     return vm.installed || (this.snapshot?.ioscacheSoReady === true);
   }
@@ -994,9 +993,6 @@ struct Index {
 
   private activeVmDeviceModel(): string {
     const vm = this.activeVm();
-    if (vm.isPrimary) {
-      return this.snapshot?.features?.deviceModel || vm.deviceModel || DEFAULT_DEVICE_MODEL;
-    }
     return vm.deviceModel || (vm.osType === 'watch' ? 'Watch7,1' : (vm.osType === 'ipados' ? 'iPad16,1' : DEFAULT_DEVICE_MODEL));
   }
 
@@ -1010,7 +1006,7 @@ struct Index {
 
   private async syncActiveVmToEngine(vm: VmInstance): Promise<void> {
     try {
-      await setActiveVmContext(vm.isPrimary ? 'ios-root' : (vm.rootDir || `vms/${vm.id}/ios-root`), vm.osType);
+      await setActiveVmContext(resolveVmRootDir(vm), vm.osType);
       await this.refreshSnapshotNow();
     } catch (_) {}
   }
@@ -1036,17 +1032,12 @@ struct Index {
     this.showToast(`已切换至：${vm.name}`);
   }
 
-  private onSetPrimaryVm(vm: VmInstance): void {
-    this.persistVmRegistry(setPrimaryVm(this.vmRegistry, vm.id));
-    this.showToast(`已设为默认主模拟器：${vm.name}`);
-  }
-
   private onRemoveVm(vm: VmInstance): void {
-    if (vm.isPrimary) {
-      this.showToast('默认主模拟器不可删除');
+    if (this.vmRegistry.instances.length <= 1) {
+      this.showToast('至少保留一个虚拟机实例');
       return;
     }
-    const targetRoot = vm.rootDir || `vms/${vm.id}/ios-root`;
+    const targetRoot = resolveVmRootDir(vm);
     const next = removeVmInstance(this.vmRegistry, vm.id);
     this.persistVmRegistry(next);
     removeVmData(targetRoot).then(() => {
@@ -1054,7 +1045,7 @@ struct Index {
     }).catch(() => {
       this.syncActiveVmToEngine(getActiveVm(next));
     });
-    this.showToast(`已移除模拟器并清理独立数据：${vm.name}`);
+    this.showToast(`已移除虚拟机并清理独立数据：${vm.name}`);
   }
 
   private onCreateVm(): void {
@@ -1094,7 +1085,7 @@ struct Index {
   private async onLaunchVm(vm: VmInstance): Promise<void> {
     this.persistVmRegistry(setActiveVm(this.vmRegistry, vm.id));
     await this.syncActiveVmToEngine(vm);
-    if (!vm.isPrimary && !vm.installed) {
+    if (!this.isActiveVmInstalled()) {
       this.onInstallImageForVm(vm);
       return;
     }
@@ -1177,7 +1168,7 @@ struct Index {
       this.jobCancelling = false;
       this.taskDockDismissed = false;
       const vm = this.activeVm();
-      const targetRootDir = vm.isPrimary ? '' : (vm.rootDir || `vms/${vm.id}/ios-root`);
+      const targetRootDir = resolveVmRootDir(vm);
       const targetLabel = vm.osType === 'watch' ? 'watchOS' : (vm.osType === 'ipados' ? 'iPadOS' : 'iOS');
       startImportIpsw(this.dlSnap.localPath, targetRootDir, targetLabel);
       await this.refreshSnapshotNow();
@@ -1203,7 +1194,7 @@ struct Index {
       this.jobCancelling = false;
       this.taskDockDismissed = false;
       const vm = this.activeVm();
-      const targetRootDir = vm.isPrimary ? '' : (vm.rootDir || `vms/${vm.id}/ios-root`);
+      const targetRootDir = resolveVmRootDir(vm);
       const targetLabel = vm.osType === 'watch' ? 'watchOS' : (vm.osType === 'ipados' ? 'iPadOS' : 'iOS');
       startImportIpsw(fdPath, targetRootDir, targetLabel);
       await this.refreshSnapshotNow();
@@ -1573,9 +1564,7 @@ struct Index {
       this.showToast(`「${vm.name}」尚未安装，无需恢复出厂设置`);
       return;
     }
-    const targetMsg = vm.isPrimary
-      ? `将重置「${vm.name}」（${this.activeVmOsName()} ${vm.ipswVersion}）的用户数据、应用容器与缓存，系统镜像文件会保留，其他模拟器实例不受影响。`
-      : `将重置「${vm.name}」（${this.activeVmOsName()} ${vm.ipswVersion}）的实例数据与缓存，其他模拟器实例（包括主实例）不受影响。`;
+    const targetMsg = `将重置「${vm.name}」（${this.activeVmOsName()} ${vm.ipswVersion}）的用户数据、应用容器与缓存，系统镜像文件会保留，其他虚拟机实例不受影响。`;
     this.getUIContext().showAlertDialog({
       title: `恢复「${vm.name}」出厂设置？`,
       message: targetMsg,
@@ -1597,21 +1586,8 @@ struct Index {
 
   private async onFactoryReset(targetVm?: VmInstance): Promise<void> {
     const vm = targetVm ?? this.activeVm();
-    if (!vm.isPrimary) {
-      try {
-        if (this.filesDir && vm.overlayDir && vm.overlayDir.length > 0) {
-          const fullOverlay = `${this.filesDir}/${vm.overlayDir}`;
-          if (fs.accessSync(fullOverlay)) {
-            fs.rmdirSync(fullOverlay);
-          }
-        }
-        this.showToast(`已重置「${vm.name}」的实例数据`);
-      } catch (err) {
-        this.showToast(this.tr($r('app.string.toast_factory_reset_failed'), String(err)));
-      }
-      return;
-    }
     try {
+      await this.syncActiveVmToEngine(vm);
       this.taskDockDismissed = false;
       startFactoryReset();
       await this.refreshSnapshotNow();
@@ -1925,12 +1901,9 @@ struct Index {
     }
     const vm = this.activeVm();
     this.navStack.pop();
-    if (!vm.isPrimary) {
-      this.persistVmRegistry(updateVmDeviceModel(this.vmRegistry, vm.id, model));
-      this.showToast(this.tr($r('app.string.features_saved_toast')));
-      return;
-    }
+    this.persistVmRegistry(updateVmDeviceModel(this.vmRegistry, vm.id, model));
     if (!this.snapshot) {
+      this.showToast(this.tr($r('app.string.features_saved_toast')));
       return;
     }
     const curWallpaper = this.snapshot.features?.wallpaperEnabled ?? false;
@@ -1941,7 +1914,6 @@ struct Index {
       const curAssistive = this.snapshot.features?.assistiveTouchEnabled ?? true;
       const curReduceTransparency = this.snapshot.features?.reduceTransparency ?? false;
       await setFeatureFlags(curWallpaper, curWidgets, model, curScale, curAssistive, curReduceTransparency);
-      this.persistVmRegistry(updateVmDeviceModel(this.vmRegistry, vm.id, model));
       await this.refreshSnapshotNow();
       this.showToast(this.tr($r('app.string.features_saved_toast')));
     } catch (err) {
@@ -2572,7 +2544,7 @@ struct Index {
     }
     this.launchingSimulator = true;
     try {
-      const targetRoot = vm.isPrimary ? 'ios-root' : (vm.rootDir || `vms/${vm.id}/ios-root`);
+      const targetRoot = resolveVmRootDir(vm);
       await setActiveVmContext(targetRoot, vm.osType);
       const targetModel = vm.deviceModel || DEFAULT_DEVICE_MODEL;
       const curModel = this.snapshot?.features?.deviceModel || '';
@@ -2735,18 +2707,7 @@ struct Index {
     const updated = renameVmInstance(this.vmRegistry, vm.id, trimmed);
     if (updated) {
       this.persistVmRegistry(updated);
-      if (vm.isPrimary && this.snapshot && this.snapshot.device.connected &&
-          this.snapshot.signingReady && !this.snapshot.job.running) {
-        try {
-          startUpdateComponent('app', '');
-          this.refreshSnapshotNow();
-          this.showToast(`已重命名为「${trimmed}」，正在同步桌面应用名称...`);
-        } catch (_) {
-          this.showToast(`已重命名为「${trimmed}」`);
-        }
-      } else {
-        this.showToast(`已重命名为「${trimmed}」`);
-      }
+      this.showToast(`已重命名为「${trimmed}」`);
     }
     this.renamingVmId = '';
     this.renamingVmDraft = '';
@@ -2781,7 +2742,7 @@ struct Index {
           'vmId': vm.id,
           'vmName': vm.name,
           'vmOsType': vm.osType,
-          'vmRootDir': vm.isPrimary ? 'ios-root' : vm.rootDir
+          'vmRootDir': resolveVmRootDir(vm)
         }
       };
       const res = await productViewManager.checkPinShortcutPermitted(
@@ -3835,7 +3796,9 @@ struct Index {
 
       this.ipswImportCard()
 
-      this.componentGridCard()
+      this.vmComponentsCard()
+
+      this.globalRuntimeCard()
     }
     .width('100%')
   }
@@ -3993,13 +3956,10 @@ struct Index {
             Text(
               !this.isActiveVmInstalled()
                 ? '待安装镜像'
-                : (this.isActiveVmPrimary() && this.snapshot.device.versionCode > 0
-                  ? `v${this.snapshot.device.versionCode}`
-                  : `${this.activeVmOsName()} ${this.activeVm().ipswVersion}`)
+                : `${this.activeVmOsName()} ${this.activeVm().ipswVersion}`
             )
-              .fontSize(this.isActiveVmInstalled() ? 20 : 17)
+              .fontSize(this.isActiveVmInstalled() ? 19 : 17)
               .fontWeight(FontWeight.Bold)
-              .fontFamily(this.isActiveVmInstalled() && this.isActiveVmPrimary() ? 'monospace' : '')
               .fontColor($r('app.color.text_primary'))
               .maxLines(1)
               .width('100%')
@@ -4384,37 +4344,15 @@ struct Index {
   }
 
   @Builder
-  private componentGridCard() {
+  private vmComponentsCard() {
     if (this.snapshot) {
       Column({ space: 6 }) {
         SectionHeader({
-          title: $r('app.string.comp_section_title'),
-          trailing: this.snapshot.bundledVersionCode > 0
-            ? this.tr($r('app.string.comp_template_version'), this.snapshot.bundledVersionCode)
-            : ''
+          title: $r('app.string.vm_section_firmware_components'),
+          trailing: this.activeVm().name
         })
 
         Column({ space: 10 }) {
-          Row({ space: 10 }) {
-            EnvGridCell({
-              title: $r('app.string.comp_app_title'),
-              detail: this.snapshot.device.hasLauncher ? `app · v${this.snapshot.device.versionCode}` : $r('app.string.comp_app_not_installed'),
-              ok: this.snapshot.device.hasLauncher,
-              actionLabel: $r('app.string.comp_app_btn'),
-              canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
-              onUpdate: () => this.onUpdateSingleComponent('app')
-            })
-            EnvGridCell({
-              title: $r('app.string.comp_runtime_title'),
-              detail: this.snapshot.device.hasRuntime ? `runtime · v${this.snapshot.device.versionCode}` : $r('app.string.comp_runtime_not_installed'),
-              ok: this.snapshot.device.hasRuntime,
-              actionLabel: $r('app.string.comp_runtime_btn'),
-              canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
-              onUpdate: () => this.onUpdateSingleComponent('runtime')
-            })
-          }
-          .width('100%')
-
           Row({ space: 10 }) {
             EnvGridCell({
               title: $r('app.string.comp_ioscache_title'),
@@ -4498,6 +4436,48 @@ struct Index {
           .padding(12)
           .backgroundColor($r('app.color.inset_background'))
           .borderRadius(14)
+        }
+        .width('100%')
+        .padding(14)
+        .backgroundColor($r('app.color.card_background'))
+        .borderRadius(18)
+        .border({ width: 0.5, color: $r('app.color.border_subtle') })
+      }
+      .width('100%')
+    }
+  }
+
+  @Builder
+  private globalRuntimeCard() {
+    if (this.snapshot) {
+      Column({ space: 6 }) {
+        SectionHeader({
+          title: $r('app.string.vm_section_global_runtime'),
+          trailing: this.snapshot.bundledVersionCode > 0
+            ? this.tr($r('app.string.comp_template_version'), this.snapshot.bundledVersionCode)
+            : $r('app.string.vm_global_runtime_hint')
+        })
+
+        Column({ space: 10 }) {
+          Row({ space: 10 }) {
+            EnvGridCell({
+              title: $r('app.string.comp_app_title'),
+              detail: this.snapshot.device.hasLauncher ? `app · v${this.snapshot.device.versionCode}` : $r('app.string.comp_app_not_installed'),
+              ok: this.snapshot.device.hasLauncher,
+              actionLabel: $r('app.string.comp_app_btn'),
+              canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+              onUpdate: () => this.onUpdateSingleComponent('app')
+            })
+            EnvGridCell({
+              title: $r('app.string.comp_runtime_title'),
+              detail: this.snapshot.device.hasRuntime ? `hmruntime · v${this.snapshot.device.versionCode}` : $r('app.string.comp_runtime_not_installed'),
+              ok: this.snapshot.device.hasRuntime,
+              actionLabel: $r('app.string.comp_runtime_btn'),
+              canUpdate: this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running,
+              onUpdate: () => this.onUpdateSingleComponent('runtime')
+            })
+          }
+          .width('100%')
         }
         .width('100%')
         .padding(14)
@@ -4843,7 +4823,7 @@ struct Index {
     if (this.snapshot) {
       Column({ space: 6 }) {
         SectionHeader({
-          title: $r('app.string.features_section_title'),
+          title: $r('app.string.vm_section_hardware_display'),
           trailing: $r('app.string.features_section_hint')
         })
 
@@ -5151,7 +5131,7 @@ struct Index {
         vmName: getActiveVm(this.vmRegistry).name,
         osType: getActiveVm(this.vmRegistry).osType,
         subtitle: `${vmOsDisplayName(getActiveVm(this.vmRegistry).osType)} ${getActiveVm(this.vmRegistry).ipswVersion} · ${this.vmRegistry.instances.length} 台`,
-        needsInstall: !getActiveVm(this.vmRegistry).isPrimary && !getActiveVm(this.vmRegistry).installed,
+        needsInstall: !this.isActiveVmInstalled(),
         onOpenManager: () => {
           this.vmCreateMode = false;
           this.vmManagerVisible = true;
@@ -5327,15 +5307,7 @@ struct Index {
                       .fontSize(14.5)
                       .fontWeight(FontWeight.Medium)
                       .fontColor($r('app.color.text_primary'))
-                    if (vm.isPrimary) {
-                      Text('默认')
-                        .fontSize(10.5)
-                        .fontColor('#1D4ED8')
-                        .backgroundColor('#DBEAFE')
-                        .padding({ left: 6, right: 6, top: 1, bottom: 1 })
-                        .borderRadius(6)
-                    }
-                    if (!vm.installed && !vm.isPrimary) {
+                    if (vm.id === this.vmRegistry.activeId ? !this.isActiveVmInstalled() : !vm.installed) {
                       Text('待安装')
                         .fontSize(10.5)
                         .fontColor('#B45309')
@@ -5422,16 +5394,7 @@ struct Index {
 
                 Blank()
 
-                if (!vm.isPrimary) {
-                  Button('设为默认')
-                    .height(30)
-                    .fontSize(12)
-                    .fontColor($r('app.color.text_primary'))
-                    .backgroundColor($r('app.color.card_background'))
-                    .borderRadius(9)
-                    .padding({ left: 10, right: 10 })
-                    .onClick(() => this.onSetPrimaryVm(vm))
-
+                if (this.vmRegistry.instances.length > 1) {
                   Button('删除')
                     .height(30)
                     .fontSize(12)
@@ -5441,7 +5404,7 @@ struct Index {
                     .padding({ left: 10, right: 10 })
                     .onClick(() => {
                       this.getUIContext().showAlertDialog({
-                        title: '删除模拟器实例',
+                        title: '删除虚拟机实例',
                         message: `确定要删除“${vm.name}”吗？该实例的数据与已安装应用将被永久移除，且无法恢复。`,
                         autoCancel: true,
                         alignment: DialogAlignment.Center,
@@ -5556,11 +5519,15 @@ struct Index {
       if (!this.isActiveVmInstalled()) {
         this.ipswImportCard()
       }
+      // 1. Hardware & Display (per-VM)
       this.featuresCard()
+      // 2. System Firmware & Components (per-VM)
       if (this.isActiveVmInstalled()) {
         this.ipswImportCard()
       }
-      this.componentGridCard()
+      this.vmComponentsCard()
+      // 3. Global Runtime (shared across all VMs)
+      this.globalRuntimeCard()
       this.factoryResetCard()
     }
     .width('100%')
