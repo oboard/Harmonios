@@ -25,6 +25,53 @@ pub struct ContainerManagerService {
 }
 
 impl ContainerManagerService {
+    /// Handle an XPC request in-process from `MachHub` (slotless Rust mode)
+    /// and return the serialized Mach reply message bytes.
+    pub fn handle_in_process_xpc(
+        &self,
+        payload: &[u8],
+        reply_port: u32,
+        msg_id: u32,
+        process: &Process,
+    ) -> Option<Vec<u8>> {
+        if reply_port == 0 {
+            return None;
+        }
+        let root = XpcDecoder::parse_root(payload)?;
+        let cmd = XpcDecoder::dictionary_get(root, b"Command")
+            .and_then(XpcDecoder::integer)
+            .unwrap_or(0);
+        let class = XpcDecoder::dictionary_get(root, b"ContainerClass")
+            .and_then(XpcDecoder::integer)
+            .unwrap_or(7);
+        let raw_id = Self::extract_identifier(root);
+        let persona = Self::extract_persona(root, class);
+        let mut safe_buf = [0u8; 128];
+        let safe_len = Self::sanitize_identifier(raw_id, &mut safe_buf);
+        let safe_id = &safe_buf[..safe_len];
+
+        let mut path_buf = [0u8; 224];
+        let (base_dir, full_path) = Self::container_path(class, safe_id, &mut path_buf);
+        if !matches!(class, 1 | 14) {
+            Self::ensure_container_dirs(process, base_dir, full_path);
+        }
+
+        let is_pipe = msg_id == XPC_PIPE_REQUEST;
+        let mut reply_buf = vec![0u8; 32768];
+        let len = Self::build_reply(
+            &mut reply_buf,
+            reply_port,
+            is_pipe,
+            cmd,
+            class,
+            raw_id,
+            persona,
+            full_path,
+        )?;
+        reply_buf.truncate(len);
+        Some(reply_buf)
+    }
+
     fn deterministic_uuid(class: u64, identifier: &[u8]) -> [u8; 16] {
         // FNV-1a 128-bit style deterministic RFC 4122 v4 UUID so each
         // (class, identifier) pair has a stable UUID across calls.
@@ -91,11 +138,6 @@ impl ContainerManagerService {
     }
 
     fn ensure_container_dirs(process: &Process, base_dir: &[u8], full_path: &[u8]) {
-        Self::mkdir_guest(process, b"/HarmoniosData");
-        if !base_dir.is_empty() {
-            Self::mkdir_guest(process, base_dir);
-        }
-        Self::mkdir_guest(process, full_path);
         const SUBDIRS: [&[u8]; 5] = [
             b"/Library",
             b"/Library/Caches",
@@ -103,6 +145,27 @@ impl ContainerManagerService {
             b"/Documents",
             b"/tmp",
         ];
+        let ios_root = crate::darwin::vpm_proc::ios_root();
+        if !ios_root.is_empty() {
+            if let Ok(guest_str) = std::str::from_utf8(full_path) {
+                let rel = guest_str.trim_start_matches('/');
+                let host_full = std::path::Path::new(&ios_root).join(rel);
+                let _ = std::fs::create_dir_all(&host_full);
+                for sub in SUBDIRS {
+                    if let Ok(sub_str) = std::str::from_utf8(sub) {
+                        let _ = std::fs::create_dir_all(
+                            host_full.join(sub_str.trim_start_matches('/')),
+                        );
+                    }
+                }
+                return;
+            }
+        }
+        Self::mkdir_guest(process, b"/HarmoniosData");
+        if !base_dir.is_empty() {
+            Self::mkdir_guest(process, base_dir);
+        }
+        Self::mkdir_guest(process, full_path);
         let mut buf = [0u8; 256];
         for sub in SUBDIRS {
             if full_path.len() + sub.len() <= buf.len() {
@@ -118,34 +181,68 @@ impl ContainerManagerService {
         safe_id: &[u8],
         path_buf: &'a mut [u8; 224],
     ) -> (&'static [u8], &'a [u8]) {
-        let (base_dir, prefix): (&'static [u8], &'static [u8]) = match class {
-            2 if safe_id == b"default" => (b"", b"/HarmoniosData"),
-            2 => (
-                b"/HarmoniosData/AppData",
-                b"/HarmoniosData/AppData/",
-            ),
-            7 => (
-                b"/HarmoniosData/GroupContainers",
-                b"/HarmoniosData/GroupContainers/",
-            ),
-            10 => (
-                b"/HarmoniosData/DaemonContainers",
-                b"/HarmoniosData/DaemonContainers/",
-            ),
-            12 => (
-                b"/HarmoniosData/SystemContainers",
-                b"/HarmoniosData/SystemContainers/",
-            ),
-            13 => (
-                b"/HarmoniosData/SystemGroupContainers",
-                b"/HarmoniosData/SystemGroupContainers/",
-            ),
-            _ => (
-                b"/HarmoniosData/Containers",
-                b"/HarmoniosData/Containers/",
-            ),
+        let full_sim = !crate::darwin::vpm_proc::ios_root().is_empty();
+        let (base_dir, prefix): (&'static [u8], &'static [u8]) = if full_sim {
+            match class {
+                2 => (
+                    b"/private/var/containers/Data/Application",
+                    b"/private/var/containers/Data/Application/",
+                ),
+                4 => (
+                    b"/private/var/containers/Data/PluginKitPlugin",
+                    b"/private/var/containers/Data/PluginKitPlugin/",
+                ),
+                7 => (
+                    b"/private/var/containers/Shared/AppGroup",
+                    b"/private/var/containers/Shared/AppGroup/",
+                ),
+                10 => (
+                    b"/private/var/containers/Data/InternalDaemon",
+                    b"/private/var/containers/Data/InternalDaemon/",
+                ),
+                12 => (
+                    b"/private/var/containers/Data/System",
+                    b"/private/var/containers/Data/System/",
+                ),
+                13 => (
+                    b"/private/var/containers/Shared/SystemGroup",
+                    b"/private/var/containers/Shared/SystemGroup/",
+                ),
+                _ => (
+                    b"/private/var/containers/Data/Other",
+                    b"/private/var/containers/Data/Other/",
+                ),
+            }
+        } else {
+            match class {
+                2 if safe_id == b"default" => (b"", b"/HarmoniosData"),
+                2 => (
+                    b"/HarmoniosData/AppData",
+                    b"/HarmoniosData/AppData/",
+                ),
+                7 => (
+                    b"/HarmoniosData/GroupContainers",
+                    b"/HarmoniosData/GroupContainers/",
+                ),
+                10 => (
+                    b"/HarmoniosData/DaemonContainers",
+                    b"/HarmoniosData/DaemonContainers/",
+                ),
+                12 => (
+                    b"/HarmoniosData/SystemContainers",
+                    b"/HarmoniosData/SystemContainers/",
+                ),
+                13 => (
+                    b"/HarmoniosData/SystemGroupContainers",
+                    b"/HarmoniosData/SystemGroupContainers/",
+                ),
+                _ => (
+                    b"/HarmoniosData/Containers",
+                    b"/HarmoniosData/Containers/",
+                ),
+            }
         };
-        if class == 2 && safe_id == b"default" {
+        if !full_sim && class == 2 && safe_id == b"default" {
             path_buf[..prefix.len()].copy_from_slice(prefix);
             return (base_dir, &path_buf[..prefix.len()]);
         }

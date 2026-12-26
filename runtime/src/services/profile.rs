@@ -1,0 +1,378 @@
+//! Centralized profile & feature-flag registry for in-process slotless Rust
+//! replacements of Apple iOS/watchOS system daemons.
+//!
+//! Single source of truth shared by:
+//! - `mach_hub.rs`: intercepts `bootstrap_look_up` for enabled Mach services
+//!   and routes them directly to the corresponding in-process Rust engine.
+//! - `darwin/vpm_proc.rs`: automatically prunes the corresponding `launchd`
+//!   job labels from `launchd.plist` (and skips eager RunAtLoad) so the Apple
+//!   daemon binary is never spawned, reclaiming its full VA slot, VMAs, PSS,
+//!   host threads, and boot latency.
+//!
+//! Every service has its own independent toggle (`HM_NATIVE_<ID>=0|1`) so each
+//! daemon can be enabled, A/B-benchmarked, and rolled back independently.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Routing target inside `MachHub` when a service is intercepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeServiceRoute {
+    Timed,
+    Notifyd,
+    Cfprefsd,
+    Logd,
+    Containermanagerd,
+    Parked,
+}
+
+/// Static descriptor for a single replaceable Apple daemon.
+#[derive(Clone, Copy, Debug)]
+pub struct NativeServiceSpec {
+    pub id: &'static str,
+    pub tier: u8,
+    pub env_var: &'static str,
+    pub default_enabled: bool,
+    pub route: NativeServiceRoute,
+    pub canonical_service: &'static str,
+    pub mach_services: &'static [&'static str],
+    pub launchd_labels: &'static [&'static str],
+}
+
+/// Master table of all slotless Rust daemon replacements.
+/// Flip `default_enabled` to `true` ONLY after on-device verification passes.
+pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
+    // ------------------------------------------------------------------------
+    // Tier 1: High-traffic core daemons with dedicated Rust engines
+    // ------------------------------------------------------------------------
+    NativeServiceSpec {
+        id: "timed",
+        tier: 1,
+        env_var: "HM_NATIVE_TIMED",
+        default_enabled: true,
+        route: NativeServiceRoute::Timed,
+        canonical_service: "com.apple.timed.xpc",
+        mach_services: &["com.apple.timed.xpc"],
+        launchd_labels: &["com.apple.timed"],
+    },
+    NativeServiceSpec {
+        id: "notifyd",
+        tier: 1,
+        env_var: "HM_NATIVE_NOTIFYD",
+        default_enabled: false,
+        route: NativeServiceRoute::Notifyd,
+        canonical_service: "com.apple.system.notification_center",
+        mach_services: &["com.apple.system.notification_center"],
+        launchd_labels: &["com.apple.notifyd"],
+    },
+    NativeServiceSpec {
+        id: "cfprefsd",
+        tier: 1,
+        env_var: "HM_NATIVE_CFPREFSD",
+        default_enabled: false,
+        route: NativeServiceRoute::Cfprefsd,
+        canonical_service: "com.apple.cfprefsd.daemon",
+        mach_services: &[
+            "com.apple.cfprefsd.daemon",
+            "com.apple.cfprefsd.agent",
+            "com.apple.cfprefsd.daemon.system",
+        ],
+        launchd_labels: &[
+            "com.apple.cfprefsd.xpc.daemon",
+            "com.apple.cfprefsd.xpc.agent",
+            "com.apple.cfprefsd.xpc.daemon.system",
+        ],
+    },
+    NativeServiceSpec {
+        id: "logd",
+        tier: 1,
+        env_var: "HM_NATIVE_LOGD",
+        default_enabled: true,
+        route: NativeServiceRoute::Logd,
+        canonical_service: "com.apple.logd",
+        mach_services: &[
+            "com.apple.logd",
+            "com.apple.logd.events",
+            "com.apple.logd.admin",
+            "com.apple.logd.watchdog",
+        ],
+        launchd_labels: &["com.apple.logd", "com.apple.logd_helper"],
+    },
+    NativeServiceSpec {
+        id: "containermanagerd",
+        tier: 1,
+        env_var: "HM_NATIVE_CONTAINERMANAGERD",
+        default_enabled: true,
+        route: NativeServiceRoute::Containermanagerd,
+        canonical_service: "com.apple.containermanagerd",
+        mach_services: &[
+            "com.apple.containermanagerd",
+            "com.apple.containermanagerd.system",
+        ],
+        launchd_labels: &[
+            "com.apple.containermanagerd",
+            "com.apple.containermanagerd.system",
+        ],
+    },
+    // ------------------------------------------------------------------------
+    // Tier 2: Stateless / IPC / absent-hardware daemons
+    // ------------------------------------------------------------------------
+    NativeServiceSpec {
+        id: "mobilegestalt",
+        tier: 2,
+        env_var: "HM_NATIVE_MOBILEGESTALT",
+        default_enabled: false,
+        route: NativeServiceRoute::Parked,
+        canonical_service: "com.apple.mobilegestalt.xpc",
+        mach_services: &["com.apple.mobilegestalt.xpc"],
+        launchd_labels: &["com.apple.mobilegestalt.xpc"],
+    },
+    NativeServiceSpec {
+        id: "distnoted",
+        tier: 2,
+        env_var: "HM_NATIVE_DISTNOTED",
+        default_enabled: true,
+        route: NativeServiceRoute::Parked,
+        canonical_service: "com.apple.distributed_notifications@1v3",
+        mach_services: &[
+            "com.apple.distributed_notifications@1v3",
+            "com.apple.distributed_notifications@Uv3",
+        ],
+        launchd_labels: &[
+            "com.apple.distnoted.xpc.daemon",
+            "com.apple.distnoted.xpc.agent",
+        ],
+    },
+    NativeServiceSpec {
+        id: "usermanagerd",
+        tier: 2,
+        env_var: "HM_NATIVE_USERMANAGERD",
+        default_enabled: false,
+        route: NativeServiceRoute::Parked,
+        canonical_service: "com.apple.mobile.usermanagerd.xpc",
+        mach_services: &["com.apple.mobile.usermanagerd.xpc"],
+        launchd_labels: &["com.apple.mobile.usermanagerd"],
+    },
+    NativeServiceSpec {
+        id: "fseventsd",
+        tier: 2,
+        env_var: "HM_NATIVE_FSEVENTSD",
+        default_enabled: true,
+        route: NativeServiceRoute::Parked,
+        canonical_service: "com.apple.FSEvents",
+        mach_services: &["com.apple.FSEvents"],
+        launchd_labels: &["com.apple.fseventsd"],
+    },
+    NativeServiceSpec {
+        id: "powerd",
+        tier: 2,
+        env_var: "HM_NATIVE_POWERD",
+        default_enabled: true,
+        route: NativeServiceRoute::Parked,
+        canonical_service: "com.apple.PowerManagement.control",
+        mach_services: &[
+            "com.apple.PowerManagement.control",
+            "com.apple.iokit.powerdxpc",
+            "com.apple.powerui.smartchargeclient",
+        ],
+        launchd_labels: &["com.apple.powerd", "com.apple.PowerUIAgent"],
+    },
+    NativeServiceSpec {
+        id: "tccd",
+        tier: 2,
+        env_var: "HM_NATIVE_TCCD",
+        default_enabled: true,
+        route: NativeServiceRoute::Parked,
+        canonical_service: "com.apple.tccd",
+        mach_services: &["com.apple.tccd", "com.apple.tccd.system"],
+        launchd_labels: &["com.apple.tccd"],
+    },
+    NativeServiceSpec {
+        id: "dasd",
+        tier: 2,
+        env_var: "HM_NATIVE_DASD",
+        default_enabled: true,
+        route: NativeServiceRoute::Parked,
+        canonical_service: "com.apple.duetactivityscheduler",
+        mach_services: &[
+            "com.apple.duetactivityscheduler",
+            "com.apple.dasd",
+            "com.apple.dasd.stats",
+        ],
+        launchd_labels: &["com.apple.dasd"],
+    },
+    NativeServiceSpec {
+        id: "nanoregistry",
+        tier: 2,
+        env_var: "HM_NATIVE_NANOREGISTRY",
+        default_enabled: true,
+        route: NativeServiceRoute::Parked,
+        canonical_service: "com.apple.nano.nanoregistry.paireddeviceregistry",
+        mach_services: &[
+            "com.apple.nano.nanoregistry.paireddeviceregistry",
+            "com.apple.nano.nanoregistry.nanoregistrylaunchd",
+        ],
+        launchd_labels: &[
+            "com.apple.nanoregistryd",
+            "com.apple.nanoregistrylaunchd",
+        ],
+    },
+    NativeServiceSpec {
+        id: "wifid",
+        tier: 2,
+        env_var: "HM_NATIVE_WIFID",
+        default_enabled: true,
+        route: NativeServiceRoute::Parked,
+        canonical_service: "com.apple.wifi.manager",
+        mach_services: &["com.apple.wifi.manager", "com.apple.wifid"],
+        launchd_labels: &["com.apple.wifid"],
+    },
+    NativeServiceSpec {
+        id: "donotdisturbd",
+        tier: 2,
+        env_var: "HM_NATIVE_DONOTDISTURBD",
+        default_enabled: true,
+        route: NativeServiceRoute::Parked,
+        canonical_service: "com.apple.donotdisturb.service",
+        mach_services: &[
+            "com.apple.donotdisturb.service",
+            "com.apple.donotdisturbd",
+        ],
+        launchd_labels: &["com.apple.donotdisturbd"],
+    },
+    NativeServiceSpec {
+        id: "mobiletimerd",
+        tier: 2,
+        env_var: "HM_NATIVE_MOBILETIMERD",
+        default_enabled: true,
+        route: NativeServiceRoute::Parked,
+        canonical_service: "com.apple.MobileTimer.alarmserver",
+        mach_services: &[
+            "com.apple.MobileTimer.alarmserver",
+            "com.apple.MobileTimer.timerserver",
+            "com.apple.mobiletimerd",
+        ],
+        launchd_labels: &["com.apple.mobiletimerd"],
+    },
+    NativeServiceSpec {
+        id: "mediaremoted",
+        tier: 2,
+        env_var: "HM_NATIVE_MEDIAREMOTED",
+        default_enabled: true,
+        route: NativeServiceRoute::Parked,
+        canonical_service: "com.apple.mediaremoted.xpc",
+        mach_services: &[
+            "com.apple.mediaremoted.xpc",
+            "com.apple.mediaremoted",
+        ],
+        launchd_labels: &["com.apple.mediaremoted"],
+    },
+    NativeServiceSpec {
+        id: "liveactivitiesd",
+        tier: 2,
+        env_var: "HM_NATIVE_LIVEACTIVITIESD",
+        default_enabled: true,
+        route: NativeServiceRoute::Parked,
+        canonical_service: "com.apple.sessionservices",
+        mach_services: &[
+            "com.apple.sessionservices",
+            "com.apple.liveactivitiesd",
+        ],
+        launchd_labels: &["com.apple.liveactivitiesd"],
+    },
+    NativeServiceSpec {
+        id: "appprotectiond",
+        tier: 2,
+        env_var: "HM_NATIVE_APPPROTECTIOND",
+        default_enabled: true,
+        route: NativeServiceRoute::Parked,
+        canonical_service: "com.apple.appprotectiond.read",
+        mach_services: &[
+            "com.apple.appprotectiond.read",
+            "com.apple.appprotectiond.write",
+            "com.apple.appprotectiond.guard",
+            "com.apple.appprotectiond.extensioninfo",
+            "com.apple.appprotectiond.viewsubjectinfo",
+        ],
+        launchd_labels: &["com.apple.appprotectiond"],
+    },
+];
+
+/// Legacy master switch kept for compatibility (`set_native_tier1_interception`).
+static LEGACY_TIER1_OVERRIDE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_legacy_tier1_override(enabled: bool) {
+    LEGACY_TIER1_OVERRIDE.store(enabled, Ordering::Release);
+}
+
+pub fn legacy_tier1_override() -> bool {
+    LEGACY_TIER1_OVERRIDE.load(Ordering::Acquire)
+}
+
+/// Evaluate whether a given `NativeServiceSpec` is currently enabled.
+/// Priority: explicit `HM_NATIVE_<ID>` env var > legacy tier1 override (for tier 1) > `default_enabled`.
+pub fn is_spec_enabled(spec: &NativeServiceSpec) -> bool {
+    if let Ok(val) = std::env::var(spec.env_var) {
+        return !matches!(val.trim(), "0" | "false" | "off" | "no" | "FALSE");
+    }
+    if spec.tier == 1 && LEGACY_TIER1_OVERRIDE.load(Ordering::Acquire) {
+        return true;
+    }
+    spec.default_enabled
+}
+
+/// Look up whether `mach_service_name` should be intercepted by an enabled Rust
+/// profile entry, returning `(canonical_service, route)`.
+pub fn resolve_mach_service(name: &str) -> Option<(&'static str, NativeServiceRoute)> {
+    for spec in NATIVE_SERVICE_PROFILES {
+        if spec.mach_services.contains(&name) {
+            return is_spec_enabled(spec).then_some((spec.canonical_service, spec.route));
+        }
+    }
+    None
+}
+
+/// Returns `true` if `launchd_label` belongs to an enabled Rust native service
+/// profile and therefore should be pruned from `launchd.plist`.
+pub fn is_launchd_label_replaced(label: &str) -> bool {
+    for spec in NATIVE_SERVICE_PROFILES {
+        if spec.launchd_labels.contains(&label) {
+            return is_spec_enabled(spec);
+        }
+    }
+    false
+}
+
+/// Human-readable summary of all enabled profile IDs (for boot diagnostics).
+pub fn enabled_profile_summary() -> String {
+    let ids: Vec<&str> = NATIVE_SERVICE_PROFILES
+        .iter()
+        .filter(|s| is_spec_enabled(s))
+        .map(|s| s.id)
+        .collect();
+    ids.join(",")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_profile_enables_timed_by_default() {
+        assert_eq!(
+            resolve_mach_service("com.apple.timed.xpc"),
+            Some(("com.apple.timed.xpc", NativeServiceRoute::Timed))
+        );
+        assert!(is_launchd_label_replaced("com.apple.timed"));
+        assert!(!is_launchd_label_replaced("com.apple.SpringBoard"));
+    }
+
+    #[test]
+    fn all_profile_entries_have_non_empty_metadata() {
+        for spec in NATIVE_SERVICE_PROFILES {
+            assert!(!spec.id.is_empty());
+            assert!(spec.env_var.starts_with("HM_NATIVE_"));
+            assert!(!spec.mach_services.is_empty());
+            assert!(!spec.launchd_labels.is_empty());
+        }
+    }
+}

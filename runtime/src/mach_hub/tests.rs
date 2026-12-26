@@ -1014,11 +1014,14 @@ fn native_tier1_services_route_end_to_end_without_waking_launchd() {
     struct Tier1Guard(bool);
     impl Drop for Tier1Guard {
         fn drop(&mut self) {
-            NATIVE_TIER1_INTERCEPTION_ENABLED.store(self.0, Ordering::Release);
+            crate::services::profile::set_legacy_tier1_override(self.0);
         }
     }
-    let _tier1_guard =
-        Tier1Guard(NATIVE_TIER1_INTERCEPTION_ENABLED.swap(true, Ordering::AcqRel));
+    let _tier1_guard = {
+        let prev = crate::services::profile::legacy_tier1_override();
+        crate::services::profile::set_legacy_tier1_override(true);
+        Tier1Guard(prev)
+    };
 
     let hub = Arc::new(MachHub::new());
     let mut launchd_vm = FakeVm::new();

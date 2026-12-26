@@ -4,7 +4,6 @@
 #include "../execution_probe.h"
 #include "harmonios.h"
 #include "cache_image.h"
-#include "signed_guest_view.h"
 #include "session_state.h"
 #include "hm_log.h"
 #include <dlfcn.h>
@@ -81,52 +80,6 @@ inline uint64_t hm_read_guest_x18() noexcept
     uint64_t value = 0;
     asm volatile("mov %0, x18" : "=r"(value));
     return value;
-}
-inline void hm_write_guest_x18_data_delta(uint64_t tsd, int64_t dataDelta,
-    uint16_t offset = kSharedTextDataDeltaOffset) noexcept
-{
-    if (tsd && (tsd & 7ULL) == 0 && offset <= 32760 && (offset & 7U) == 0) {
-        *reinterpret_cast<int64_t *>(static_cast<uintptr_t>(tsd) + offset) = dataDelta;
-    }
-}
-inline void hm_write_guest_x18_shared_text_slots(uint64_t tsd, const HmCacheImage *cache) noexcept
-{
-    if (!cache || !cache->sharedTextMode || !tsd || (tsd & 7ULL) != 0) return;
-    const uint16_t off = cache->tlsDeltaX18Offset
-        ? cache->tlsDeltaX18Offset : kSharedTextDataDeltaOffset;
-    hm_write_guest_x18_data_delta(tsd, cache->dataDelta, off);
-    // Adjacent TSD slots (506..509, 511) for Shared-TEXT RelativeDirectPointer & dyld normalization:
-    //   0x0fd0: &hm_shared_text_compact_to_nominal_ptr,
-    //   0x0fd8: firstPrivateNominal, 0x0fe0: privateNominalSpan,
-    //   0x0fe8: const HmCacheImage*, 0x0ff8: &hm_shared_text_translate_ptr
-    auto *base = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(tsd));
-    *reinterpret_cast<uint64_t *>(base + 0x0fd0) =
-        reinterpret_cast<uintptr_t>(&hm_shared_text_compact_to_nominal_ptr);
-    *reinterpret_cast<uint64_t *>(base + 0x0fd8) = cache->sharedTextPrivateNominalStart;
-    *reinterpret_cast<uint64_t *>(base + 0x0fe0) = cache->sharedTextPrivateNominalSpan;
-    *reinterpret_cast<uint64_t *>(base + 0x0fe8) = reinterpret_cast<uintptr_t>(cache);
-    *reinterpret_cast<uint64_t *>(base + 0x0ff8) =
-        reinterpret_cast<uintptr_t>(&hm_shared_text_translate_ptr);
-}
-inline uint64_t hm_bootstrap_shared_text_tsd_page() noexcept
-{
-    // Early bootstrap TSD page used before libsystem_pthread calls
-    // thread_set_tsd_base, ensuring [x18, #0x0ff0] is always readable.
-    struct alignas(0x1000) BootstrapTsdPage {
-        uint8_t bytes[0x2000];
-    };
-    static thread_local BootstrapTsdPage tBootstrapTsd {};
-    return reinterpret_cast<uintptr_t>(tBootstrapTsd.bytes);
-}
-inline void hm_sync_guest_x18_with_data_delta(uint64_t tsd, const HmCacheImage *cache) noexcept
-{
-    if (cache && cache->sharedTextMode) {
-        if (!tsd) tsd = hm_bootstrap_shared_text_tsd_page();
-        hm_write_guest_x18_shared_text_slots(tsd, cache);
-        hm_set_guest_x18(tsd);
-        return;
-    }
-    if (tsd) hm_set_guest_x18(tsd);
 }
 #endif
 

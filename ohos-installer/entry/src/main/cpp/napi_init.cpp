@@ -29,7 +29,7 @@ char *hm_ohos_inst_export_recent_logs(const char *out_dir);
 char *hm_ohos_inst_set_sileo_enabled(bool enabled);
 char *hm_ohos_inst_set_tweaks_enabled(bool enabled);
 char *hm_ohos_inst_import_sileo_deb(const char *deb_path);
-char *hm_ohos_inst_set_feature_flags(bool wallpaper_enabled, bool widgets_enabled, const char *device_model);
+char *hm_ohos_inst_set_feature_flags(bool wallpaper_enabled, bool widgets_enabled, const char *device_model, float render_scale);
 char *hm_ohos_inst_set_active_vm(const char *root_dir, const char *os_type);
 char *hm_ohos_inst_remove_vm_data(const char *root_dir);
 }
@@ -266,12 +266,13 @@ napi_value NapiImportSileoDeb(napi_env env, napi_callback_info info) {
 }
 
 napi_value NapiSetFeatureFlags(napi_env env, napi_callback_info info) {
-    size_t argc = 3;
-    napi_value argv[3] = {nullptr, nullptr, nullptr};
+    size_t argc = 4;
+    napi_value argv[4] = {nullptr, nullptr, nullptr, nullptr};
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     bool wallpaperEnabled = false;
     bool widgetsEnabled = false;
     std::string deviceModel;
+    double renderScale = 0.5;
     if (argc >= 1) {
         napi_get_value_bool(env, argv[0], &wallpaperEnabled);
     }
@@ -281,8 +282,12 @@ napi_value NapiSetFeatureFlags(napi_env env, napi_callback_info info) {
     if (argc >= 3) {
         deviceModel = ReadStringArg(env, argv[2]);
     }
-    return QueueAsyncRustString(env, "hm_inst_set_feature_flags", [wallpaperEnabled, widgetsEnabled, deviceModel]() {
-        return hm_ohos_inst_set_feature_flags(wallpaperEnabled, widgetsEnabled, deviceModel.c_str());
+    if (argc >= 4) {
+        napi_get_value_double(env, argv[3], &renderScale);
+    }
+    const float scaleF = static_cast<float>(renderScale);
+    return QueueAsyncRustString(env, "hm_inst_set_feature_flags", [wallpaperEnabled, widgetsEnabled, deviceModel, scaleF]() {
+        return hm_ohos_inst_set_feature_flags(wallpaperEnabled, widgetsEnabled, deviceModel.c_str(), scaleF);
     });
 }
 

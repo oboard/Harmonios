@@ -70,6 +70,7 @@ export interface SimFeatureFlags {
   wallpaperEnabled: boolean;
   widgetsEnabled: boolean;
   deviceModel?: string;
+  renderScale?: number;
 }
 
 export interface InstallerSnapshot {
@@ -301,9 +302,10 @@ export function importSileoDeb(debPath: string): void {
 export async function setFeatureFlags(
   wallpaperEnabled: boolean,
   widgetsEnabled: boolean,
-  deviceModel: string = ''
+  deviceModel: string = '',
+  renderScale: number = 0.5
 ): Promise<SimFeatureFlags> {
-  const raw = await native.setFeatureFlags(wallpaperEnabled, widgetsEnabled, deviceModel);
+  const raw = await native.setFeatureFlags(wallpaperEnabled, widgetsEnabled, deviceModel, renderScale);
   return parseEnvelope<SimFeatureFlags>(raw);
 }
 

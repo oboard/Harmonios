@@ -9,8 +9,6 @@ struct HmTargetDescriptor;
 struct HmObjcAotState;
 struct HmObjcAotMapping;
 struct HmLazyExecSegment;
-struct HmSharedTextDataSlot;
-struct HmSharedTextLayout;
 struct HmCacheImage {
     std::shared_ptr<HmCacheMemory> memory;
     std::shared_ptr<HmObjcAotState> objc;
@@ -31,14 +29,6 @@ struct HmCacheImage {
     bool dataPackRequired = false;
     bool liquidGlassEnabled = false;
     bool fullSimulatorRoot = false;
-    bool sharedTextMode = false;
-    uint8_t *privateDataBase = nullptr;
-    size_t privateDataSize = 0;
-    uint64_t nominalDataOffset = 0;
-    int64_t dataDelta = 0;
-    uint16_t tlsDeltaX18Offset = 0x0ff0;
-    uint64_t sharedTextPrivateNominalStart = UINT64_MAX;
-    uint64_t sharedTextPrivateNominalSpan = 0;
     std::vector<uint8_t> entitlementsXml;
     std::vector<uint8_t> entitlementsDer;
     std::string error;
@@ -55,19 +45,6 @@ HmCacheImage hm_prepare_cache_image();
 HmCacheImage hm_prepare_cache_view(uint8_t *cacheBase, uint8_t *bootstrapBase = nullptr,
     const HmTargetDescriptor *target = nullptr, const HmObjcAotMapping *objc = nullptr,
     const HmLazyExecSegment *lazyExec = nullptr, size_t lazyExecCount = 0);
-// Discovers optional `sharedTextLayout` metadata in `package.json`.
-// Returns false cleanly when absent (legacy ioscache fallback).
-bool hm_try_load_shared_text_layout(const char *sysroot, HmSharedTextLayout &out);
-// Prepares a Shared-TEXT cache view using the global immutable `sharedTextBase`
-// and this virtual process's compact `privateDataSlot`.
-HmCacheImage hm_prepare_shared_text_cache_view(uint8_t *sharedTextBase,
-    const HmSharedTextDataSlot &privateDataSlot,
-    const HmSharedTextLayout &layout,
-    uint8_t *bootstrapBase = nullptr,
-    const HmTargetDescriptor *target = nullptr,
-    const HmObjcAotMapping *objc = nullptr,
-    const HmLazyExecSegment *lazyExec = nullptr,
-    size_t lazyExecCount = 0);
 bool hm_guest_pac_is_stripped();
 uint64_t hm_guest_sign_pointer(uint64_t value, uint64_t modifier, uint32_t key);
 void hm_cache_set_data_cluster_pages(HmCacheImage &image, uint64_t pages);
@@ -81,12 +58,7 @@ std::unique_ptr<class HmDataPager> hm_build_prewarmed_pager(
 std::string hm_prepare_cache_dynamic_data(HmCacheImage &image);
 std::string hm_prepare_cache_data(HmCacheImage &image);
 bool hm_cache_exec_fault(const HmCacheImage *image, uint64_t address);
-bool hm_cache_is_exec_addr(const HmCacheImage *image, uint64_t address);
-bool hm_cache_try_redirect_shared_text_shifted_pc(const HmCacheImage *image, uint64_t faultAddr, uint64_t &outTargetPc, const uint64_t *hintPtrs = nullptr, size_t hintCount = 0);
 bool hm_cache_data_fault(const HmCacheImage *image, uint64_t address);
-bool hm_cache_translate_shared_text_private_addr(const HmCacheImage *image, uint64_t nominalAddr, uint64_t &compactAddr);
-extern "C" uint64_t hm_shared_text_translate_ptr(uint64_t nominalAddr, const HmCacheImage *cache) noexcept;
-extern "C" uint64_t hm_shared_text_compact_to_nominal_ptr(uint64_t compactAddr, const HmCacheImage *cache) noexcept;
 uint64_t hm_cache_data_pages(const HmCacheImage *image = nullptr);
 const char *hm_cache_data_error(const HmCacheImage *image = nullptr);
 extern "C" uint32_t hm_guest_resolve_file_id(const void *context, uint64_t device,
