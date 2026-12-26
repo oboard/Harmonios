@@ -3165,23 +3165,18 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         .join("System/Library/MediaCapture/ISP.mediacapture")
         .is_file();
     CAMERA_PROVIDER_ENABLED.store(camera_enabled, std::sync::atomic::Ordering::Relaxed);
-    let shared_text_mode = is_shared_text_active()
-        || std::fs::read_to_string("/data/storage/el2/base/files/sysroot/package.json")
-            .ok()
-            .is_some_and(|s| s.contains("\"sharedTextLayout\""));
     let stamp_path = xpc_dir.join(".launchd.compiled_only_v79");
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
+    let native_profile = crate::services::profile::enabled_profile_summary();
     let stamp_expected = format!(
-        "targets={};cache_len={};pkd_ready={};assistive=1;liveactivities={};accountsd={};wifid={};wallpaper={};widgets={};camera={}\n",
+        "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};native={}\n",
         targets_arr.len(),
         cur_cache_len,
         u8::from(pkd_daemon_ready),
-        u8::from(!shared_text_mode),
-        u8::from(!shared_text_mode),
-        u8::from(!shared_text_mode),
         u8::from(wallpaper_enabled),
         u8::from(widgets_enabled),
-        u8::from(camera_enabled)
+        u8::from(camera_enabled),
+        native_profile
     );
     if std::fs::read_to_string(&stamp_path)
         .map(|s| s == stamp_expected)
@@ -3410,9 +3405,6 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.symptomsd",
         "com.apple.pfd",
         "com.apple.mediaanalysisd",
-        // Served in-process by slotless Rust engine in MachHub (`NativeTimedEngine`),
-        // reclaiming 1 full 6.1 GiB VA slot and cutting a boot spawn.
-        "com.apple.timed",
         // Spotlight / Accessibility / Background indexers.
         "com.apple.searchd",
         "com.apple.AccessibilityUIServer",
@@ -3530,17 +3522,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                     || key.contains("CalendarWidgetExtension");
                 let is_camera_job = label == "com.apple.cameracaptured"
                     || key.contains("com.apple.cameracaptured");
-                // In Shared-TEXT mode, liveactivitiesd's SessionCore overlay (0xbe600000)
-                // collides with AOT `<shared-text-adrp-stub>` VA gaps, accountsd
-                // crash-loops on an uncaught exception, and wifid stalls SpringBoard
-                // on MIG 0x1103a. Gate them only in Shared-TEXT mode.
-                let is_shared_text_blocked = shared_text_mode
-                    && (label == "com.apple.liveactivitiesd"
-                        || key.contains("com.apple.liveactivitiesd")
-                        || label == "com.apple.accountsd"
-                        || key.contains("com.apple.accountsd")
-                        || label == "com.apple.wifid"
-                        || key.contains("com.apple.wifid"));
+                let is_shared_text_blocked = false;
                 let is_watch = super::sysctl::is_watchos();
                 const WATCH_OWN_LABELS: &[&str] = &[
                     "com.apple.nanoprefsyncd.2",
@@ -3575,8 +3557,12 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                         .read_dir()
                         .ok()
                         .is_some_and(|mut d| d.next().is_some());
+                let native_replaced =
+                    crate::services::profile::is_launchd_label_replaced(label)
+                        || crate::services::profile::is_launchd_label_replaced(key.as_str());
                 let watch_disabled = is_watch && WATCH_DISABLED_LABELS.contains(&label);
-                let label_disabled = watch_disabled
+                let label_disabled = native_replaced
+                    || watch_disabled
                     || bt_missing_firmware
                     || (DISABLED_HARDWARE_OR_TELEMETRY_LABELS.contains(&label)
                         && !(is_watch && WATCH_OWN_LABELS.contains(&label)));
@@ -4373,7 +4359,7 @@ mod tests {
         let lds = pruned.get("LaunchDaemons").unwrap().as_dictionary().unwrap();
         // `com.apple.logd` stays enabled for libdispatch Firehose (`0x2d51`).
         assert!(lds.contains_key("com.apple.logd"));
-        // `com.apple.notifyd` stays enabled until libnotify dispatch/common-port parity is verified.
+        // `com.apple.notifyd` is controlled by `services::profile`.
         assert!(lds.contains_key("com.apple.notifyd"));
         // `com.apple.cfprefsd.*` stays enabled until shmem caching is implemented.
         assert!(lds.contains_key("com.apple.cfprefsd.xpc.daemon.system"));

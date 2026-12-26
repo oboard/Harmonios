@@ -145,6 +145,15 @@ pub fn springboard_boot_flags() -> u32 {
     SPRINGBOARD_BOOT_FLAGS.load(Ordering::Acquire)
 }
 
+/// Called directly by `NativeNotifydEngine` whenever a Darwin notification is
+/// posted in-process so `BOOT_READY` / `springBoardReady` flags fire without
+/// relying on a separate guest `notifyd` daemon process.
+pub fn observe_native_notify_post(name: &str) {
+    if let Some(bit) = match_springboard_boot_name(name) {
+        SPRINGBOARD_BOOT_FLAGS.fetch_or(bit, Ordering::Release);
+    }
+}
+
 fn match_orientation_name(name: &str) -> Option<(&'static str, u32)> {
     match name {
         RAW_ORIENTATION => Some((RAW_ORIENTATION, 1 << 0)),

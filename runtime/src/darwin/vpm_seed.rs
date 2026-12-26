@@ -1165,6 +1165,133 @@ pub fn seed_simulator_boot_preferences(ios_root: &Path) {
     let _ = std::fs::create_dir_all(&managed);
     let _ = std::fs::create_dir_all(&mobile_prefs);
     let _ = std::fs::create_dir_all(&keybags);
+    // Ensure `/private/etc/master.passwd`, `passwd`, and `group` exist in the
+    // writable overlay when absent from the read-only EROFS rootfs (iOS 27
+    // moved user records to DarwinDirectory, and launchd falls back to
+    // `/etc/master.passwd` during early boot to resolve `mobile` and daemon UIDs).
+    let etc_dir = ios_root.join("private/etc");
+    let _ = std::fs::create_dir_all(&etc_dir);
+    let master_passwd_path = etc_dir.join("master.passwd");
+    let needs_passwd_seed = !master_passwd_path.is_file()
+        || !std::fs::read_to_string(&master_passwd_path)
+            .map(|s| s.contains("_launchservicesd:") && s.contains("_logd:") && s.contains("mobile:"))
+            .unwrap_or(false);
+    if needs_passwd_seed {
+        const MASTER_PASSWD: &str = "\
+root:*:0:0::0:0:System Administrator:/var/root:/bin/sh\n\
+nobody:*:-2:-2::0:0:Unprivileged User:/var/empty:/usr/bin/false\n\
+daemon:*:1:1::0:0:System Services:/var/root:/usr/bin/false\n\
+_networkd:*:24:24::0:0:Network Services:/var/networkd:/usr/bin/false\n\
+_wireless:*:25:25::0:0:Wireless Services:/var/wireless:/usr/bin/false\n\
+_appstore:*:33:33::0:0:Mac App Store Service:/var/db/appstore:/usr/bin/false\n\
+_appleevents:*:55:55::0:0:AppleEvents Daemon:/var/empty:/usr/bin/false\n\
+_securityd:*:64:64::0:0:securityd:/var/empty:/usr/bin/false\n\
+_mdnsresponder:*:65:65::0:0:mDNSResponder:/var/empty:/usr/bin/false\n\
+_windowserver:*:88:88::0:0:WindowServer:/var/empty:/usr/bin/false\n\
+_spotlight:*:89:89::0:0:Spotlight:/var/empty:/usr/bin/false\n\
+_softwareupdate:*:200:200::0:0:Software Update Service:/var/db/softwareupdate:/usr/bin/false\n\
+_coreaudiod:*:202:202::0:0:Core Audio Daemon:/var/empty:/usr/bin/false\n\
+_locationd:*:205:205::0:0:Location Daemon:/var/db/locationd:/usr/bin/false\n\
+_timezone:*:210:210::0:0:AutoTimeZoneDaemon:/var/empty:/usr/bin/false\n\
+_usbmuxd:*:213:213::0:0:iPhone OS Device Daemon:/var/db/lockdown:/usr/bin/false\n\
+_warmd:*:224:224::0:0:Warm Daemon:/var/empty:/usr/bin/false\n\
+_assetcache:*:235:235::0:0:Asset Cache Service:/var/empty:/usr/bin/false\n\
+_launchservicesd:*:239:239::0:0:_launchservicesd:/var/empty:/usr/bin/false\n\
+_iconservices:*:240:240::0:0:IconServices:/var/empty:/usr/bin/false\n\
+_distnote:*:241:241::0:0:DistNote:/var/empty:/usr/bin/false\n\
+_nsurlsessiond:*:242:242::0:0:NSURLSession Daemon:/var/db/nsurlsessiond:/usr/bin/false\n\
+_displaypolicyd:*:244:244::0:0:Display Policy Daemon:/var/empty:/usr/bin/false\n\
+_astris:*:245:245::0:0:Astris Services:/var/db/astris:/usr/bin/false\n\
+_gamecontrollerd:*:247:247::0:0:Game Controller Daemon:/var/empty:/usr/bin/false\n\
+_mbsetupuser:*:248:248::0:0:Setup User:/var/setup:/usr/bin/false\n\
+_ondemand:*:249:249::0:0:On Demand Resource Daemon:/var/db/ondemand:/usr/bin/false\n\
+_mobileasset:*:253:253::0:0:MobileAsset User:/var/ma:/usr/bin/false\n\
+_coremedia:*:255:255::0:0:CoreMedia:/var/empty:/usr/bin/false\n\
+_datadetectors:*:257:257::0:0:DataDetectors:/var/db/datadetectors:/usr/bin/false\n\
+_captiveagent:*:258:258::0:0:captiveagent:/var/empty:/usr/bin/false\n\
+_installd:*:260:260::0:0:Install Daemon:/var/installd:/usr/bin/false\n\
+_hidd:*:261:261::0:0:HID Library User:/var/db/hidd:/usr/bin/false\n\
+_cmiodalassistants:*:262:262::0:0:CoreMedia IO Assistants User:/var/db/cmiodalassistants:/usr/bin/false\n\
+_analyticsd:*:263:263::0:0:Analytics Daemon:/var/db/analyticsd:/usr/bin/false\n\
+_fpsd:*:265:265::0:0:FPS Daemon:/var/db/fpsd:/usr/bin/false\n\
+_timed:*:266:266::0:0:Time Sync Daemon:/var/db/timed:/usr/bin/false\n\
+_nearbyd:*:268:268::0:0:Proximity and Ranging Daemon:/var/db/nearbyd:/usr/bin/false\n\
+_reportmemoryexception:*:269:269::0:0:ReportMemoryException:/var/db/reportmemoryexception:/usr/bin/false\n\
+_driverkit:*:270:270::0:0:DriverKit:/var/empty:/usr/bin/false\n\
+_logd:*:272:272::0:0:Log Daemon:/var/db/diagnostics:/usr/bin/false\n\
+_appinstalld:*:273:273::0:0:App Install Daemon:/var/db/appinstalld:/usr/bin/false\n\
+_installcoordinationd:*:274:274::0:0:Install Coordination Daemon:/var/db/installcoordinationd:/usr/bin/false\n\
+_rmd:*:277:277::0:0:Remote Management Daemon:/var/db/rmd:/usr/bin/false\n\
+_accessoryupdater:*:278:278::0:0:Accessory Updater:/var/db/accessoryupdater:/usr/bin/false\n\
+_trustd:*:282:282::0:0:trustd:/var/empty:/usr/bin/false\n\
+_darwindaemon:*:284:284::0:0:Darwin Daemon:/var/db/darwindaemon:/usr/bin/false\n\
+_chronod:*:287:287::0:0:Chrono Daemon:/var/empty:/usr/bin/false\n\
+_biome:*:289:289::0:0:Biome Daemon:/var/db/biome:/usr/bin/false\n\
+_mobilegestalthelper:*:293:293::0:0:MobileGestaltHelper:/var/empty:/usr/bin/false\n\
+_systemstatusd:*:298:298::0:0:SystemStatus Services:/var/empty:/usr/bin/false\n\
+_reportsystemmemory:*:302:302::0:0:ReportSystemMemory:/var/empty:/usr/bin/false\n\
+_naturallanguaged:*:304:304::0:0:Natural Language Services:/var/db/com.apple.naturallanguaged:/usr/bin/false\n\
+_diagnosticservicesd:*:307:307::0:0:Diagnostic Services:/var/empty:/usr/bin/false\n\
+_oahd:*:441:441::0:0:OAH Daemon:/var/empty:/usr/bin/false\n\
+mobile:*:501:501::0:0:Mobile User:/var/mobile:/bin/sh\n";
+        let _ = std::fs::write(&master_passwd_path, MASTER_PASSWD);
+        let passwd_path = etc_dir.join("passwd");
+        let mut passwd = String::new();
+        let mut group = String::from(
+            "wheel:*:0:root\n\
+staff:*:20:root,mobile\n\
+_analyticsusers:*:250:mobile,_analyticsd,_logd\n\
+systemusers:*:299:mobile\n",
+        );
+        for line in MASTER_PASSWD.lines() {
+            let parts: Vec<&str> = line.split(':').collect();
+            if parts.len() == 10 {
+                passwd.push_str(&format!(
+                    "{}:{}:{}:{}:{}:{}:{}\n",
+                    parts[0], parts[1], parts[2], parts[3], parts[7], parts[8], parts[9]
+                ));
+                if parts[0] != "root" {
+                    group.push_str(&format!("{}:*:{}:{}\n", parts[0], parts[3], parts[0]));
+                }
+            }
+        }
+        let _ = std::fs::write(&passwd_path, passwd);
+        let _ = std::fs::write(etc_dir.join("group"), group);
+    }
+    // Ensure `/System/Library/Frameworks/CoreFoundation.framework/Info.plist` exists
+    // in the overlay so `libMobileGestaltExtensions.dylib` (`CFBundleGetInfoDictionary`)
+    // never dereferences a NULL CFBundleRef during SpringBoard startup.
+    let cf_fw_dir = ios_root.join("System/Library/Frameworks/CoreFoundation.framework");
+    let cf_info_plist = cf_fw_dir.join("Info.plist");
+    if !cf_info_plist.is_file() {
+        let _ = std::fs::create_dir_all(&cf_fw_dir);
+        let mut cf_dict = plist::Dictionary::new();
+        cf_dict.insert(
+            "CFBundleIdentifier".into(),
+            plist::Value::String("com.apple.CoreFoundation".into()),
+        );
+        cf_dict.insert(
+            "CFBundleName".into(),
+            plist::Value::String("CoreFoundation".into()),
+        );
+        cf_dict.insert(
+            "CFBundleExecutable".into(),
+            plist::Value::String("CoreFoundation".into()),
+        );
+        cf_dict.insert(
+            "CFBundlePackageType".into(),
+            plist::Value::String("FMWK".into()),
+        );
+        cf_dict.insert(
+            "CFBundleShortVersionString".into(),
+            plist::Value::String("6.9".into()),
+        );
+        cf_dict.insert(
+            "CFBundleVersion".into(),
+            plist::Value::String("4200".into()),
+        );
+        let _ = plist::Value::Dictionary(cf_dict).to_file_binary(&cf_info_plist);
+    }
     // Register en0 as an AirPort/Wi-Fi service with live host IPv4/DNS in
     // SystemConfiguration preferences.plist so configd's IPConfiguration.bundle
     // + IPMonitor.bundle publish State:/Network/Service/fun.oboard.harmonios.en0/IPv4

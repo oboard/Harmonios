@@ -67,48 +67,94 @@ interface AppleDbRowRaw {
   sources?: AppleDbSourceRaw[];
 }
 
+export interface SupportedIpswRule {
+  name: string;
+  identifierPattern: RegExp;
+  versionPattern: RegExp;
+  buildPattern?: RegExp;
+}
+
+/**
+ * 镜像列表白名单匹配表（正则）。
+ * 目前仅适配 iOS 27+、watchOS 27+（及 iPadOS 27+），
+ * 未命中任何规则的镜像不会在下载或安装列表中显示。
+ */
+export const SUPPORTED_IPSW_RULES: SupportedIpswRule[] = [
+  {
+    name: 'iOS 27+',
+    identifierPattern: /^iPhone\d+,\d+$/,
+    versionPattern: /^(2[7-9]|[3-9]\d|\d{3,})(\.\d+)*$/
+  },
+  {
+    name: 'watchOS 27+',
+    identifierPattern: /^Watch\d+,\d+$/,
+    versionPattern: /^(2[7-9]|[3-9]\d|\d{3,})(\.\d+)*$/
+  },
+  {
+    name: 'iPadOS 27+',
+    identifierPattern: /^iPad\d+,\d+$/,
+    versionPattern: /^(2[7-9]|[3-9]\d|\d{3,})(\.\d+)*$/
+  }
+];
+
+export function isSupportedIpswFirmware(
+  identifier: string,
+  version: string,
+  buildId: string = ''
+): boolean {
+  const id = identifier.trim();
+  const ver = version.trim();
+  const build = buildId.trim();
+  return SUPPORTED_IPSW_RULES.some((rule: SupportedIpswRule) => {
+    if (!rule.identifierPattern.test(id)) {
+      return false;
+    }
+    if (!rule.versionPattern.test(ver)) {
+      return false;
+    }
+    if (rule.buildPattern && !rule.buildPattern.test(build)) {
+      return false;
+    }
+    return true;
+  });
+}
+
+export function filterSupportedIpswFirmwares(items: IpswFirmwareItem[]): IpswFirmwareItem[] {
+  return items.filter((item: IpswFirmwareItem) =>
+    isSupportedIpswFirmware(item.identifier, item.version, item.buildId)
+  );
+}
+
 export const IPSW_DEVICE_PRESETS: IpswDevicePreset[] = [
   {
     identifier: 'Watch7,1',
     label: 'Apple Watch S9',
-    rangeHint: 'watchOS 10 – 27.2',
+    rangeHint: 'watchOS 27+',
     archNote: 'arm64e · 实验性'
   },
   {
     identifier: 'iPad14,1',
     label: 'iPad mini 6',
-    rangeHint: 'iPadOS 15 – 27.x',
+    rangeHint: 'iPadOS 27+',
     archNote: 'arm64e · Cryptex1'
   },
   {
     identifier: 'iPhone14,8',
     label: 'iPhone 14 Plus',
-    rangeHint: 'iOS 16.0 – 27.3',
+    rangeHint: 'iOS 27+',
     archNote: 'arm64e · Cryptex1'
   },
   {
     identifier: 'iPhone19,4',
     label: 'iPhone Duo',
-    rangeHint: 'iOS 27.1 – 27.3.1',
+    rangeHint: 'iOS 27.1+',
     archNote: 'arm64e · 折叠双屏'
   },
   {
     identifier: 'iPhone12,1',
     label: 'iPhone 11',
-    rangeHint: 'iOS 13.0 – 27.x',
+    rangeHint: 'iOS 27+',
     archNote: 'arm64e'
-  },
-  {
-    identifier: 'iPhone10,1',
-    label: 'iPhone 8',
-    rangeHint: 'iOS 11.0 – 16.7',
-    archNote: 'arm64'
-  },
-  {
-    identifier: 'iPhone6,1',
-    label: 'iPhone 5s',
-    rangeHint: 'iOS 7.0.1 – 12.5',
-    archNote: 'arm64 · 最老'
   }
 ];
 
@@ -338,9 +384,9 @@ export function resolveIpswDeviceId(osType: string, deviceModel: string): string
 
 export function getFallbackFirmwares(deviceId: string): IpswFirmwareItem[] {
   if (deviceId.startsWith('Watch')) {
-    return FALLBACK_WATCH_FIRMWARES;
+    return filterSupportedIpswFirmwares(FALLBACK_WATCH_FIRMWARES);
   }
-  return FALLBACK_IPSW_FIRMWARES.filter((f) => f.identifier === deviceId);
+  return filterSupportedIpswFirmwares(FALLBACK_IPSW_FIRMWARES.filter((f) => f.identifier === deviceId));
 }
 
 export function resolvePreferredFirmware(deviceId: string, preferredBuild?: string): IpswFirmwareItem | undefined {
@@ -462,6 +508,9 @@ async function fetchWatchFirmwaresFromAppleDb(identifier: string): Promise<IpswF
       if (row.version.includes('RC') || row.version.toLowerCase().includes('beta') || seen.has(row.build)) {
         continue;
       }
+      if (!isSupportedIpswFirmware(identifier, row.version, row.build)) {
+        continue;
+      }
       const sources = Array.isArray(row.sources) ? row.sources : [];
       let foundUrl = '';
       let foundSize = 0;
@@ -521,7 +570,7 @@ export async function fetchIpswFirmwares(
   if (!forceRefresh) {
     const cached = catalogCache.get(identifier);
     if (cached && cached.length > 0) {
-      return { items: cached, fromNetwork: true };
+      return { items: filterSupportedIpswFirmwares(cached), fromNetwork: true };
     }
   }
   if (identifier.startsWith('Watch')) {
@@ -532,7 +581,7 @@ export async function fetchIpswFirmwares(
     } catch (err) {
       const msg = formatHttpError(err as Object);
       hilog.warn(IPSW_LOG_DOMAIN, IPSW_LOG_TAG, 'watchOS fetch failed for %{public}s: %{public}s', identifier, msg);
-      const fallback = identifier === 'Watch7,1' ? FALLBACK_WATCH_FIRMWARES : [];
+      const fallback = identifier === 'Watch7,1' ? filterSupportedIpswFirmwares(FALLBACK_WATCH_FIRMWARES) : [];
       return {
         items: fallback,
         fromNetwork: false,
@@ -572,8 +621,12 @@ export async function fetchIpswFirmwares(
       if (!f.url.startsWith('https://')) {
         continue;
       }
+      const itemId = f.identifier || identifier;
+      if (!isSupportedIpswFirmware(itemId, f.version, f.buildid)) {
+        continue;
+      }
       items.push({
-        identifier: f.identifier || identifier,
+        identifier: itemId,
         deviceName: deviceName,
         version: f.version,
         buildId: f.buildid,
@@ -581,7 +634,7 @@ export async function fetchIpswFirmwares(
         url: f.url,
         signed: f.signed === true,
         releaseDate: f.releasedate ? f.releasedate.substring(0, 10) : '',
-        verified: (f.identifier || identifier) === 'iPhone14,8' && f.buildid === VERIFIED_IPSW_BUILD
+        verified: itemId === 'iPhone14,8' && f.buildid === VERIFIED_IPSW_BUILD
       });
     }
     if (items.length === 0) {
@@ -593,9 +646,9 @@ export async function fetchIpswFirmwares(
     const msg = formatHttpError(err as Object);
     hilog.warn(IPSW_LOG_DOMAIN, IPSW_LOG_TAG, 'ipsw fetch failed for %{public}s: %{public}s', identifier, msg);
     const fallback = identifier === 'iPhone14,8'
-      ? FALLBACK_IPSW_FIRMWARES
+      ? filterSupportedIpswFirmwares(FALLBACK_IPSW_FIRMWARES)
       : identifier === 'Watch7,1'
-        ? FALLBACK_WATCH_FIRMWARES
+        ? filterSupportedIpswFirmwares(FALLBACK_WATCH_FIRMWARES)
         : [];
     return {
       items: fallback,

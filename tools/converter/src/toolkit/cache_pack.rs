@@ -79,15 +79,6 @@ struct FastSvcStubPool {
 }
 
 impl FastSvcStubPool {
-    fn from_gaps(free_gaps: Vec<(u64, u64)>, max_pages: usize) -> Self {
-        Self {
-            free_gaps,
-            pages: Vec::new(),
-            rewritten_sites: 0,
-            max_pages,
-        }
-    }
-
     fn new(c: &CacheSet, ranges: &[Range], max_pages: usize) -> Self {
         let limit = round(c.region_size).saturating_sub(PAGE);
         let mut occupied: Vec<(u64, u64)> = Vec::new();
@@ -210,9 +201,7 @@ impl FastSvcStubPool {
         let is_reg = (insn & 0x7fe0_f000) == 0x1ac0_6000;
         let is_imm = (insn & 0x7ff0_0000) == 0x11c0_0000;
         let is_ctz = (insn & 0x7fff_fc00) == 0x5ac0_1800;
-        let is_cnt = (insn & 0x7fff_fc00) == 0x5ac0_1c00;
-        let is_abs = (insn & 0x7fff_fc00) == 0x5ac0_2000;
-        if !is_reg && !is_imm && !is_ctz && !is_cnt && !is_abs {
+        if !is_reg && !is_imm && !is_ctz {
             return None;
         }
         let sf = (insn >> 31) != 0;
@@ -233,7 +222,7 @@ impl FastSvcStubPool {
                         <= FAST_SVC_MAX_BRANCH_DIST
             });
             if page_idx.is_none() && self.pages.len() < self.max_pages {
-                page_idx = self.alloc_stub_page_near(site_off, &[0x40_0000, 0x10_0000, 0x4_0000, 0x1_0000, PAGE]);
+                page_idx = self.alloc_stub_page_near(site_off, &[0x40000, 0x10000, PAGE]);
             }
             let page = &mut self.pages[page_idx?];
             let stub_off = page.offset + page.next_slot as u64;
@@ -245,97 +234,6 @@ impl FastSvcStubPool {
             page.bytes[slot..slot + 4].copy_from_slice(&rbit.to_le_bytes());
             page.bytes[slot + 4..slot + 8].copy_from_slice(&clz.to_le_bytes());
             page.bytes[slot + 8..slot + 12].copy_from_slice(&back_b.to_le_bytes());
-            page.next_slot += stub_bytes;
-            self.rewritten_sites += 1;
-            return Some((site_b, stub_off));
-        }
-        if is_cnt {
-            // CNT <d>, <n> (scalar popcount) lowers to NEON CNT+ADDV preserving q16 & NZCV:
-            //   sub sp, sp, #16; str q16, [sp]; fmov d16/s16, xN/wN;
-            //   cnt v16.8b, v16.8b; addv b16, v16.8b; fmov wD, s16;
-            //   ldr q16, [sp]; add sp, sp, #16; b ret
-            let stub_words = 9usize;
-            let stub_bytes = stub_words * 4;
-            let ret_off = site_off.checked_add(4)?;
-            let mut page_idx = self.pages.iter().position(|p| {
-                p.next_slot + stub_bytes <= p.bytes.len()
-                    && (p.offset + p.next_slot as u64).abs_diff(site_off)
-                        <= FAST_SVC_MAX_BRANCH_DIST
-            });
-            if page_idx.is_none() && self.pages.len() < self.max_pages {
-                page_idx = self.alloc_stub_page_near(site_off, &[0x40_0000, 0x10_0000, 0x4_0000, 0x1_0000, PAGE]);
-            }
-            let page = &mut self.pages[page_idx?];
-            let stub_off = page.offset + page.next_slot as u64;
-            let site_b = encode_arm64_b(site_off, stub_off)?;
-            let back_b = encode_arm64_b(stub_off + 8 * 4, ret_off)?;
-            let fmov_in = (if sf { 0x9e67_0010u32 } else { 0x1e27_0010u32 }) | (rn << 5);
-            let words: [u32; 9] = [
-                0xd100_43ff,       // sub sp, sp, #16
-                0x3d80_03f0,       // str q16, [sp]
-                fmov_in,           // fmov d16/s16, xN/wN
-                0x0e20_5a10,       // cnt v16.8b, v16.8b
-                0x0e31_ba10,       // addv b16, v16.8b
-                0x1e26_0200 | rd,  // fmov wD, s16
-                0x3dc0_03f0,       // ldr q16, [sp]
-                0x9100_43ff,       // add sp, sp, #16
-                back_b,            // b ret
-            ];
-            let slot = page.next_slot;
-            for (i, w) in words.iter().enumerate() {
-                page.bytes[slot + i * 4..slot + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
-            }
-            page.next_slot += stub_bytes;
-            self.rewritten_sites += 1;
-            return Some((site_b, stub_off));
-        }
-        if is_abs {
-            // ABS <d>, <n> lowers to cmp <rn>, #0; csneg <rd>, <rn>, <rn>, pl (preserving NZCV).
-            let stub_words = 11usize;
-            let stub_bytes = stub_words * 4;
-            let ret_off = site_off.checked_add(4)?;
-            let mut page_idx = self.pages.iter().position(|p| {
-                p.next_slot + stub_bytes <= p.bytes.len()
-                    && (p.offset + p.next_slot as u64).abs_diff(site_off)
-                        <= FAST_SVC_MAX_BRANCH_DIST
-            });
-            if page_idx.is_none() && self.pages.len() < self.max_pages {
-                page_idx = self.alloc_stub_page_near(site_off, &[0x40_0000, 0x10_0000, 0x4_0000, 0x1_0000, PAGE]);
-            }
-            let page = &mut self.pages[page_idx?];
-            let stub_off = page.offset + page.next_slot as u64;
-            let site_b = encode_arm64_b(site_off, stub_off)?;
-            let back_b = encode_arm64_b(stub_off + 10 * 4, ret_off)?;
-            let mut t1 = 16u32;
-            for r in [16u32, 17, 15, 14] {
-                if r != rd && r != rn {
-                    t1 = r;
-                    break;
-                }
-            }
-            let cmp0 = (if sf { 0xf100_001fu32 } else { 0x7100_001fu32 }) | (rn << 5);
-            let csneg = (if sf { 0xda80_0400u32 } else { 0x5a80_0400u32 })
-                | (rn << 16)
-                | (5u32 << 12) // PL (N == 0, >= 0)
-                | (rn << 5)
-                | rd;
-            let words: [u32; 11] = [
-                0xd100_43ff,        // sub sp, sp, #16
-                0xf900_03e0 | t1,   // str x<t1>, [sp]
-                0xd53b_4200 | t1,   // mrs x<t1>, nzcv
-                0xf900_07e0 | t1,   // str x<t1>, [sp, #8]
-                cmp0,               // cmp <rn>, #0
-                csneg,              // csneg <rd>, <rn>, <rn>, pl
-                0xf940_07e0 | t1,   // ldr x<t1>, [sp, #8]
-                0xd51b_4200 | t1,   // msr nzcv, x<t1>
-                0xf940_03e0 | t1,   // ldr x<t1>, [sp]
-                0x9100_43ff,        // add sp, sp, #16
-                back_b,             // b ret
-            ];
-            let slot = page.next_slot;
-            for (i, w) in words.iter().enumerate() {
-                page.bytes[slot + i * 4..slot + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
-            }
             page.next_slot += stub_bytes;
             self.rewritten_sites += 1;
             return Some((site_b, stub_off));
@@ -363,7 +261,7 @@ impl FastSvcStubPool {
                 && (p.offset + p.next_slot as u64).abs_diff(site_off) <= FAST_SVC_MAX_BRANCH_DIST
         });
         if page_idx.is_none() && self.pages.len() < self.max_pages {
-            page_idx = self.alloc_stub_page_near(site_off, &[0x40_0000, 0x10_0000, 0x4_0000, 0x1_0000, PAGE]);
+            page_idx = self.alloc_stub_page_near(site_off, &[0x40000, 0x10000, PAGE]);
         }
         let page = &mut self.pages[page_idx?];
         let stub_off = page.offset + page.next_slot as u64;
@@ -694,53 +592,16 @@ fn stubs(c: &CacheSet, instructions: &[(u64, u64)]) -> Result<Vec<(u64, u64)>> {
     let mut images = c.images.iter().collect::<Vec<_>>();
     images.sort_by_key(|i| i.address);
     let mut regions = vec![];
-    let mut full_text_spans = vec![];
-    for (idx, img) in images.iter().enumerate() {
-        if let Some(shard) = img
+    for pair in images.windows(2) {
+        if let Some(shard) = pair[0]
             .path
             .strip_prefix("/usr/lib/objc/libobjcMsgSend")
             .and_then(|s| s.strip_suffix(".dylib"))
         {
             if shard.bytes().all(|b| b.is_ascii_digit()) {
-                let start = img.address & !(PAGE - 1);
-                let next_addr = images
-                    .get(idx + 1)
-                    .map(|n| n.address)
-                    .unwrap_or(u64::MAX);
-                if next_addr > img.address {
-                    regions.push((img.address, next_addr));
-                }
-                // On iOS 27+, each `libobjcMsgSend*.dylib` Mach-O `__TEXT` load command
-                // covers only ~4 KiB while dyld_shared_cache_builder places the full
-                // ~4 MiB `objc_msgSend$` stub island immediately after it (up to the
-                // next image or the end of the containing executable subcache mapping).
-                // Include the entire executable stub island so indirect `BLR` calls
-                // (e.g. from SpringBoard / assistivetouchd / configd) never fault on
-                // unmapped shard pages.
-                let next_rounded = next_addr
-                    .checked_add(PAGE - 1)
-                    .map(|v| v & !(PAGE - 1))
-                    .unwrap_or(u64::MAX);
-                for f in &c.files {
-                    for m in &f.mappings {
-                        if (m.protection & 4) == 0 || m.size == 0 {
-                            continue;
-                        }
-                        let m_end = m.address.saturating_add(m.size);
-                        if start >= m.address && start < m_end {
-                            let island_end = next_rounded.min(m_end);
-                            if island_end > start {
-                                full_text_spans.push((start, island_end));
-                            }
-                            break;
-                        }
-                    }
-                }
+                regions.push((pair[0].address, pair[1].address));
             }
         }
-    }
-    if !full_text_spans.is_empty() {
-        return Ok(full_text_spans);
     }
     let page = |a| -> Option<u64> {
         if regions.iter().any(|&(s, e)| s <= a && a < e) {
@@ -1022,74 +883,6 @@ pub fn verify_relinked_cache(library: &Path, manifest: &Path, llvm_nm: &Path) ->
         "primaryUUID":plan["primaryUUID"],"library":library}),
     )
 }
-pub use super::shared_text_aot::{
-    SharedTextLayoutMetadata, SharedTextStubMode, SharedTextTlsSource,
-};
-
-/// Options controlling AOT Shared-`__TEXT` rewriting during `pack-cache`.
-#[derive(Debug, Clone)]
-pub struct SharedTextPackOptions {
-    pub tls_source: SharedTextTlsSource,
-    pub stub_mode: SharedTextStubMode,
-}
-
-impl Default for SharedTextPackOptions {
-    fn default() -> Self {
-        Self {
-            tls_source: SharedTextTlsSource::X18Offset(
-                super::shared_text_aot::DEFAULT_OHOS_X18_DATA_DELTA_OFFSET,
-            ),
-            stub_mode: SharedTextStubMode::SafeSpill,
-        }
-    }
-}
-
-/// Build the multi-segment Shared-TEXT vs Private-DATA domain layout for a
-/// `dyld_shared_cache` by classifying all subcache mappings and per-16 KiB
-/// `__DATA_CONST` / `__AUTH_CONST` slide-info rebase targets.
-pub fn build_shared_text_domain_layout(
-    c: &CacheSet,
-) -> Result<super::shared_text_aot::SharedTextDomainLayout> {
-    use super::shared_text_aot::{
-        CacheSegmentKind, CacheSegmentSpan, SharedTextDomainLayout,
-    };
-
-    let mut segments: Vec<CacheSegmentSpan> = Vec::new();
-    let mut data_const_rebases: Vec<(u64, u64)> = Vec::new();
-
-    for f in &c.files {
-        for m in &f.mappings {
-            if m.size == 0 {
-                continue;
-            }
-            let kind = CacheSegmentKind::from_mapping_flags(m.max_protection, m.flags);
-            segments.push(CacheSegmentSpan {
-                start: m.address,
-                end: m.address + m.size,
-                kind,
-            });
-            if kind.is_const_data() && m.slide_info_size > 0 {
-                let _ = slide::walk_selected(f, m, c.preferred_base, None, |r| {
-                    if r.target_offset < c.region_size {
-                        data_const_rebases.push((
-                            c.preferred_base + r.location_offset,
-                            c.preferred_base + r.target_offset,
-                        ));
-                    }
-                    Ok(())
-                });
-            }
-        }
-    }
-
-    Ok(SharedTextDomainLayout::build_from_segments(
-        c.preferred_base,
-        &segments,
-        &data_const_rebases,
-        PAGE,
-    ))
-}
-
 pub fn pack(
     primary: &Path,
     out: &Path,
@@ -1098,19 +891,6 @@ pub fn pack(
     full: bool,
     pac_mode: pacstrip::PacMode,
     soname: &str,
-) -> Result<Value> {
-    pack_with_shared_text(primary, out, clang, config, full, pac_mode, soname, None)
-}
-
-pub fn pack_with_shared_text(
-    primary: &Path,
-    out: &Path,
-    clang: &Path,
-    config: Option<&Path>,
-    full: bool,
-    pac_mode: pacstrip::PacMode,
-    soname: &str,
-    shared_text: Option<&SharedTextPackOptions>,
 ) -> Result<Value> {
     if !valid_cache_soname(soname) {
         return Err("invalid cache library SONAME".into());
@@ -1295,11 +1075,10 @@ pub fn pack_with_shared_text(
             return Err("invalid ELF program-header limit".into());
         }
         let max_ranges = ((n - 64) / 56 - fixed_headers) as usize;
-        // Reserve PHDR slots for fast_svc + FEAT_CSSC trampoline stub pages (and
-        // ~60-80 Shared-TEXT ADRP stub chunks while staying within HarmonyOS's
-        // strict 16 KiB ELF program-header table limit).
-        let stub_page_headroom: usize = if shared_text.is_some() { 120 } else { 48 };
-        let target_ranges = max_ranges.saturating_sub(stub_page_headroom).max(140);
+        // Reserve PHDR slots for fast_svc + FEAT_CSSC trampoline stub pages so
+        // coalesced RX subcache mappings cannot starve CSSC patching (e.g. CoreServicesStore).
+        const STUB_PAGE_HEADROOM: usize = 48;
+        let target_ranges = max_ranges.saturating_sub(STUB_PAGE_HEADROOM);
         ranges = match coalesce(&c, ranges.clone(), target_ranges) {
             Ok(r) => r,
             Err(_) => coalesce(&c, ranges, max_ranges)?,
@@ -1425,16 +1204,9 @@ pub fn pack_with_shared_text(
         breaks.insert(c.preferred_base + o, im as u32);
     }
     let exec_range_count = ranges.iter().filter(|r| r.data_offset.is_none()).count();
-    let max_fast_svc_pages = {
-        let raw = limit
-            .map(|m| ((m.saturating_sub(64) / 56) as usize).saturating_sub(exec_range_count + 7))
-            .unwrap_or(32);
-        if shared_text.is_some() {
-            raw.min(16)
-        } else {
-            raw
-        }
-    };
+    let max_fast_svc_pages = limit
+        .map(|m| ((m.saturating_sub(64) / 56) as usize).saturating_sub(exec_range_count + 7))
+        .unwrap_or(16);
     let mut fast_svc_pool = FastSvcStubPool::new(&c, &ranges, max_fast_svc_pages);
     let mut cssc_rewritten: usize = 0;
     let mut cssc_skipped: usize = 0;
@@ -1527,13 +1299,36 @@ pub fn pack_with_shared_text(
                             format!("mrs x{reg}, tpidr_el0"),
                             format!("mov x{reg}, #0"),
                         ))
-                    } else if shared_text.is_none()
-                        && pac_mode == pacstrip::PacMode::Strip
+                    } else if pac_mode == pacstrip::PacMode::Strip
                         && ((w & 0x7fe0_f000) == 0x1ac0_6000
                             || (w & 0x7ff0_0000) == 0x11c0_0000
-                            || (w & 0x7fff_fc00) == 0x5ac0_1800
-                            || (w & 0x7fff_fc00) == 0x5ac0_1c00
-                            || (w & 0x7fff_fc00) == 0x5ac0_2000)
+                            || (w & 0x7fff_fc00) == 0x5ac0_1800)
+                        && image.as_deref().is_some_and(|p| {
+                            p.contains("CoreFoundation.framework")
+                                || p.contains("CoreServicesStore.framework")
+                                || p.contains("libsystem_malloc.dylib")
+                                || p.contains("libdispatch.dylib")
+                                || p.contains("libsystem_c.dylib")
+                                || p == "/usr/lib/dyld"
+                                || p.contains("vImage.framework")
+                                || p.contains("libcompression.dylib")
+                                || p.contains("libc++abi.dylib")
+                                || p.contains("libFontParser.dylib")
+                                || p.contains("IconServices.framework")
+                                || p.contains("CoreGraphics.framework")
+                                || p.contains("Foundation.framework")
+                                || p.contains("SpringBoardHome.framework")
+                                || p.contains("CoreSVG.framework")
+                                || p.contains("CMCapture.framework")
+                                || p.contains("QuartzCore.framework")
+                                || p.contains("libswiftCore.dylib")
+                                || p.contains("libicucore.A.dylib")
+                                || p.contains("CoreServicesInternal.framework")
+                                || p.contains("AccessibilityUtilities.framework")
+                                || p.contains("AXCoreUtilities.framework")
+                                || p.contains("CoreImage.framework")
+                                || p.contains("libobjc.A.dylib")
+                        })
                     {
                         match fast_svc_pool.alloc_cssc_stub(at - c.preferred_base, w) {
                             Some((branch_insn, stub_off)) => {
@@ -1602,527 +1397,11 @@ pub fn pack_with_shared_text(
     // cache offset so ELF PT_LOAD segments stay in ascending vaddr order.
     let fast_svc_page_count = fast_svc_pool.pages.len();
     let fast_svc_rewritten = fast_svc_pool.rewritten_sites;
-    let remaining_gaps_after_fast_svc = fast_svc_pool.free_gaps.clone();
     eprintln!(
         "cache_pack stubs: execRanges={exec_range_count} maxPages={max_fast_svc_pages} usedPages={fast_svc_page_count} rewritten={fast_svc_rewritten} csscRewritten={cssc_rewritten} csscSkipped={cssc_skipped}"
     );
     let mut range_pieces: Vec<(Range, PathBuf)> =
         ranges.into_iter().zip(piece_paths).collect();
-
-    // Optional Shared-TEXT AOT pass: classify segments, audit ObjC __objc_methlist
-    // and Swift __swift5_* 32-bit relative pointers, rewrite ADRP instructions
-    // targeting PrivateData into per-subcache +-128 MiB stub chunks, and emit
-    // `sharedTextLayout` metadata in package.json.
-    let shared_text_layout_meta = if let Some(st_opts) = shared_text {
-        use super::shared_text_aot::{
-            audit_objc_methlist_section, audit_swift5_section, rewrite_relptrs_chunked,
-            rewrite_text_chunked, SharedTextFullAudit, SharedTextStubPool, StubChunkDescriptor,
-        };
-
-        let domain_layout = build_shared_text_domain_layout(&c)?;
-        let mut st_audit = SharedTextFullAudit::default();
-
-        // Audit ObjC __objc_methlist and Swift __swift5_* sections across all
-        // audited images in the selected executable ranges.
-        let mut audit_addrs: BTreeSet<u64> = BTreeSet::new();
-        for img in &c.images {
-            if audited.contains(&img.path) {
-                audit_addrs.insert(img.address);
-            }
-        }
-        for img_addr in audit_addrs {
-            let Ok(meta) = cache::image(&c, img_addr) else {
-                continue;
-            };
-            for s in &meta.sections {
-                if s.size == 0 || s.size > 32 * 1024 * 1024 {
-                    continue;
-                }
-                if s.name == "__objc_methlist" {
-                    if let Ok(sec_bytes) = cache::vm(&c, s.address, s.size as usize) {
-                        let rep = audit_objc_methlist_section(&sec_bytes, s.address, &domain_layout);
-                        st_audit.objc_methlist.merge_from(&rep);
-                    }
-                } else if s.name.starts_with("__swift5_") {
-                    if let Ok(sec_bytes) = cache::vm(&c, s.address, s.size as usize) {
-                        let rep = audit_swift5_section(
-                            &s.name,
-                            &sec_bytes,
-                            s.address,
-                            &domain_layout,
-                            |va, len| cache::vm(&c, va, len).ok(),
-                        );
-                        st_audit.swift_relative.merge_from(&rep);
-                    }
-                }
-            }
-        }
-
-        // Compute available VA gaps in [PAGE, region_size - PAGE) for SharedTextStubPool.
-        // Unlike FastSvcStubPool (which avoids every raw subcache mapping in c.files),
-        // Shared-TEXT only maps selected `range_pieces`, `fast_svc` trampolines, and
-        // `__DATA_CONST`/`__AUTH_CONST` RO-mirror ranges in the global view; unselected
-        // `__TEXT` subcaches and private `__DATA` regions remain unmapped in the global
-        // view and provide ample +-128 MiB VA space for ADRP stub chunks.
-        let gap_limit = round(c.region_size).saturating_sub(PAGE);
-        let mut st_occupied: Vec<(u64, u64)> = Vec::new();
-        for (r, _) in &range_pieces {
-            st_occupied.push((r.offset & !(PAGE - 1), round(r.offset + r.size)));
-        }
-        for p in &fast_svc_pool.pages {
-            st_occupied.push((p.offset & !(PAGE - 1), round(p.offset + p.bytes.len() as u64)));
-        }
-        for &(s, e) in &domain_layout.all_data_const_va_ranges {
-            if s >= c.preferred_base && e > s {
-                st_occupied.push((
-                    (s - c.preferred_base) & !(PAGE - 1),
-                    round(e - c.preferred_base),
-                ));
-            }
-        }
-        st_occupied.sort();
-        let mut st_merged: Vec<(u64, u64)> = Vec::new();
-        for (s, e) in st_occupied {
-            if let Some(last) = st_merged.last_mut() {
-                if s <= last.1 {
-                    last.1 = last.1.max(e);
-                    continue;
-                }
-            }
-            st_merged.push((s, e));
-        }
-        let mut va_gaps: Vec<(u64, u64)> = Vec::new();
-        let mut gap_cursor = PAGE;
-        for (s, e) in st_merged {
-            if s > gap_cursor && s <= gap_limit {
-                let gap_end = s.min(gap_limit);
-                if gap_end - gap_cursor >= PAGE {
-                    va_gaps.push((c.preferred_base + gap_cursor, c.preferred_base + gap_end));
-                }
-            }
-            if e > gap_cursor {
-                gap_cursor = e;
-            }
-        }
-        if gap_limit > gap_cursor && gap_limit - gap_cursor >= PAGE {
-            va_gaps.push((c.preferred_base + gap_cursor, c.preferred_base + gap_limit));
-        }
-        let _ = remaining_gaps_after_fast_svc;
-        let max_st_chunks = if let Some(lim) = limit {
-            ((lim.saturating_sub(64) / 56) as usize)
-                .saturating_sub(exec_range_count + fast_svc_page_count + 12)
-                .clamp(1, 512)
-        } else {
-            512
-        };
-        let mut st_pool =
-            SharedTextStubPool::new(va_gaps, st_opts.tls_source, st_opts.stub_mode, max_st_chunks)?;
-
-        // Collect __TEXT.__text ranges of Swift/ObjC runtime libraries so
-        // 32-bit RelativeDirectPointer additions targeting PrivateData are
-        // normalized from nominal 0x61... to per-process compact 0x62... pointers.
-        let mut relptr_norm_ranges: Vec<(u64, u64)> = Vec::new();
-        let mut objc_text_ranges: Vec<(u64, u64)> = Vec::new();
-        for img in &c.images {
-            let p = img.path.as_str();
-            if p.ends_with("/libswiftCore.dylib")
-                || p.ends_with("/libswift_Concurrency.dylib")
-                || p.ends_with("/libswift_StringProcessing.dylib")
-            {
-                if let Ok(meta) = cache::image(&c, img.address) {
-                    for s in &meta.sections {
-                        if s.name == "__text" && s.size > 0 {
-                            relptr_norm_ranges.push((s.address, s.address + s.size));
-                        }
-                    }
-                }
-            } else if p.ends_with("/libobjc.A.dylib") {
-                if let Ok(meta) = cache::image(&c, img.address) {
-                    for s in &meta.sections {
-                        if s.name == "__text" && s.size > 0 {
-                            objc_text_ranges.push((s.address, s.address + s.size));
-                        }
-                    }
-                }
-            }
-        }
-        let mut total_relptr_rewritten = 0usize;
-        let mut total_relptr_skipped = 0usize;
-
-        // Collect exported libdyld Swift conformance lookup entry points whose
-        // `metadataType` (x1) must be normalized from compact `privateDataBase`
-        // back to nominal `sharedTextBase + cacheOffset` so dyld's preoptimized
-        // Swift metadata conformance hash table hits in O(1).
-        let mut dyld_compact_arg_entries: Vec<(u64, u8)> = Vec::new();
-        for sym in [
-            "__dyld_find_protocol_conformance",
-            "_dyld_find_protocol_conformance",
-            "__dyld_find_protocol_conformance_on_disk",
-            "_dyld_find_protocol_conformance_on_disk",
-        ] {
-            if let Ok(va) = cache::code_export(&c, "/usr/lib/system/libdyld.dylib", sym) {
-                if !dyld_compact_arg_entries.iter().any(|&(v, _)| v == va) {
-                    dyld_compact_arg_entries.push((va, 1));
-                }
-            }
-        }
-        let mut dyld_wrapped_count = 0usize;
-
-        // Collect hot libswiftCore / libobjc entry points whose nominal `x0`/`x1`
-        // PrivateData arguments caused ~90% of SpringBoard & daemon SIGSEGVs
-        // (`swift_getTypeContextDescriptor`, `swift_conformsToProtocol2`,
-        // `objc_retain`, `objc_release`, `objc_autorelease`). Wrapping them
-        // with `alloc_nominal_arg_to_compact_stub` resolves nominal pointers in
-        // ~5 ns (1 ns fast-path for already-compact/heap pointers) instead of
-        // ~15 us SIGSEGV kernel roundtrips.
-        let mut nominal_arg_entries: Vec<(u64, u8)> = Vec::new();
-        for (dylib, sym, arg_reg) in [
-            ("/usr/lib/swift/libswiftCore.dylib", "_swift_getTypeContextDescriptor", 0u8),
-            ("/usr/lib/swift/libswiftCore.dylib", "_swift_conformsToProtocol2", 0u8),
-            ("/usr/lib/swift/libswiftCore.dylib", "_swift_conformsToProtocol", 0u8),
-            ("/usr/lib/swift/libswiftCore.dylib", "_swift_conformsToProtocolCommon", 0u8),
-            ("/usr/lib/swift/libswiftCore.dylib", "_swift_checkMetadataState", 1u8),
-            ("/usr/lib/libobjc.A.dylib", "_objc_retain", 0u8),
-            ("/usr/lib/libobjc.A.dylib", "_objc_release", 0u8),
-            ("/usr/lib/libobjc.A.dylib", "_objc_autorelease", 0u8),
-        ] {
-            if let Ok(va) = cache::code_export(&c, dylib, sym) {
-                if !nominal_arg_entries.iter().any(|&(v, _)| v == va)
-                    && !dyld_compact_arg_entries.iter().any(|&(v, _)| v == va)
-                {
-                    nominal_arg_entries.push((va, arg_reg));
-                }
-            }
-        }
-        let mut nominal_arg_wrapped_count = 0usize;
-
-        for (r, piece) in &mut range_pieces {
-            if r.protection & 4 == 0 || r.data_offset.is_some() {
-                continue;
-            }
-            let mut b = std::fs::read(&*piece).map_err(|e| e.to_string())?;
-            let mut modified = false;
-            for &(a, n, _) in &code {
-                let start = a.max(r.address);
-                let end = (a + n).min(r.address + r.size);
-                if end <= start {
-                    continue;
-                }
-                let lo = (start - r.address) as usize;
-                let hi = (end - r.address) as usize;
-                let stats = rewrite_text_chunked(&mut b[lo..hi], start, &domain_layout, &mut st_pool)?;
-                st_audit.total_instructions += stats.total_instructions;
-                st_audit.adrp_text_kept += stats.kept_text_adrp_count;
-                st_audit.adrp_data_rewritten += stats.rewritten_adrp_count;
-                st_audit.adrp_data_skipped += stats.skipped_adrp_count;
-                st_audit.adr_data_hits += stats.cross_segment_adr_count;
-                st_audit.ldr_literal_data_hits += stats.cross_segment_ldr_literal_count;
-                if stats.rewritten_adrp_count > 0 {
-                    modified = true;
-                }
-            }
-            for &(rn_start, rn_end) in &relptr_norm_ranges {
-                let start = rn_start.max(r.address);
-                let end = rn_end.min(r.address + r.size);
-                if end <= start {
-                    continue;
-                }
-                let lo = (start - r.address) as usize;
-                let hi = (end - r.address) as usize;
-                let (rw, sk) = rewrite_relptrs_chunked(&mut b[lo..hi], start, &mut st_pool)?;
-                total_relptr_rewritten += rw;
-                total_relptr_skipped += sk;
-                if rw > 0 {
-                    modified = true;
-                }
-            }
-            for &(fn_va, arg_reg) in &dyld_compact_arg_entries {
-                if fn_va >= r.address && fn_va + 4 <= r.address + r.size {
-                    let off = (fn_va - r.address) as usize;
-                    let orig_w = u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
-                    if let Ok((branch_w, _)) =
-                        st_pool.alloc_compact_arg_normalize_stub(fn_va, orig_w, arg_reg)
-                    {
-                        b[off..off + 4].copy_from_slice(&branch_w.to_le_bytes());
-                        modified = true;
-                        dyld_wrapped_count += 1;
-                    }
-                }
-            }
-            for &(fn_va, arg_reg) in &nominal_arg_entries {
-                if fn_va >= r.address && fn_va + 4 <= r.address + r.size {
-                    let off = (fn_va - r.address) as usize;
-                    let orig_w = u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
-                    if let Ok((branch_w, _)) =
-                        st_pool.alloc_nominal_arg_to_compact_stub(fn_va, orig_w, arg_reg)
-                    {
-                        b[off..off + 4].copy_from_slice(&branch_w.to_le_bytes());
-                        modified = true;
-                        nominal_arg_wrapped_count += 1;
-                    }
-                }
-            }
-            // Pattern-matched internal libswiftCore metadata-reader hotspots
-            // (version-independent, zero hardcoded offsets; account for ~75% of
-            // all SpringBoard SIGSEGVs during Shared-TEXT boot):
-            //   A: `mov x19, x8; ldr x8, [x0]` (`0xaa0803f3`, `0xf9400008`)
-            //   B: `mov x19, x0; ldr x8, [x0]; sub x8, x8, #0x800`
-            //      (`0xaa0003f3`, `0xf9400008`, `0xd1200108`)
-            // Patch at the `mov x19, ...` instruction so `x0` is normalized to
-            // compact BEFORE `x19` copies it (and before `ldr x8, [x0]`).
-            for &(rn_start, rn_end) in &relptr_norm_ranges {
-                let start = rn_start.max(r.address);
-                let end = (rn_end).min(r.address + r.size);
-                if end < start + 12 {
-                    continue;
-                }
-                let lo = ((start - r.address) as usize) & !3;
-                let hi = ((end - r.address) as usize) & !3;
-                let mut pos = lo;
-                while pos + 12 <= hi {
-                    let w0 = u32::from_le_bytes(b[pos..pos + 4].try_into().unwrap());
-                    let w1 = u32::from_le_bytes(b[pos + 4..pos + 8].try_into().unwrap());
-                    let w2 = u32::from_le_bytes(b[pos + 8..pos + 12].try_into().unwrap());
-                    let is_pat_a = w0 == 0xaa08_03f3 && w1 == 0xf940_0008;
-                    let is_pat_b = w0 == 0xaa00_03f3 && w1 == 0xf940_0008 && w2 == 0xd120_0108;
-                    // Pattern D (watchOS 27 libswiftCore Metadata::getKind:
-                    // `mov x16, #0; ldr x8, [x0]; cmp x8, #0x7ff`, 6M+ Carousel SIGSEGVs)
-                    // and Pattern E (`ldr x8, [x0]` followed by `cmp x8, #0x200` /
-                    // `cmp x8, #0x7ff` / `sub x8, x8, #1; cmp x8, #0x7fe`).
-                    let is_pat_d = w0 == 0xd280_0010 && w1 == 0xf940_0008 && w2 == 0xf11f_fd1f;
-                    let is_pat_e = w0 == 0xf940_0008
-                        && (w1 == 0xf108_011f
-                            || w1 == 0xf11f_fd1f
-                            || (w1 == 0xd100_0508 && w2 == 0xf11f_f91f));
-                    if is_pat_a || is_pat_b || is_pat_d || is_pat_e {
-                        let site_va = r.address + pos as u64;
-                        if let Ok((branch_w, _)) =
-                            st_pool.alloc_nominal_arg_to_compact_stub(site_va, w0, 0)
-                        {
-                            b[pos..pos + 4].copy_from_slice(&branch_w.to_le_bytes());
-                            modified = true;
-                            nominal_arg_wrapped_count += 1;
-                            pos += if is_pat_e { 4 } else { 8 };
-                            continue;
-                        }
-                    }
-                    pos += 4;
-                }
-            }
-            // Pattern C in libobjc.A.dylib (`add x8, x19, #0x18; cmp x0, #0;
-            // csel x8, x8, x0, eq; ldr x8, [x8]` — ~15% of SpringBoard boot
-            // SIGSEGVs). Patch `ldr x8, [x8]` with `arg_reg = 8` (flags are
-            // immediately overwritten by the following `ands x19, x8, #~3`).
-            for &(ob_start, ob_end) in &objc_text_ranges {
-                let start = ob_start.max(r.address);
-                let end = ob_end.min(r.address + r.size);
-                if end < start + 16 {
-                    continue;
-                }
-                let lo = ((start - r.address) as usize) & !3;
-                let hi = ((end - r.address) as usize) & !3;
-                let mut pos = lo;
-                while pos + 16 <= hi {
-                    let w0 = u32::from_le_bytes(b[pos..pos + 4].try_into().unwrap());
-                    let w1 = u32::from_le_bytes(b[pos + 4..pos + 8].try_into().unwrap());
-                    let w2 = u32::from_le_bytes(b[pos + 8..pos + 12].try_into().unwrap());
-                    let w3 = u32::from_le_bytes(b[pos + 12..pos + 16].try_into().unwrap());
-                    if w0 == 0x9100_6268
-                        && w1 == 0xf100_001f
-                        && w2 == 0x9a80_0108
-                        && w3 == 0xf940_0108
-                    {
-                        let site_va = r.address + (pos + 12) as u64;
-                        if let Ok((branch_w, _)) =
-                            st_pool.alloc_nominal_arg_to_compact_stub(site_va, w3, 8)
-                        {
-                            b[pos + 12..pos + 16].copy_from_slice(&branch_w.to_le_bytes());
-                            modified = true;
-                            nominal_arg_wrapped_count += 1;
-                            pos += 16;
-                            continue;
-                        }
-                    }
-                    pos += 4;
-                }
-            }
-            if modified {
-                r.packed_sha256 = hash(&b);
-                write(piece, &b)?;
-            }
-        }
-        eprintln!(
-            "Shared-TEXT relptr normalization: ranges={} rewritten={} skipped_x30_live={} dyld_swift_wrapped={} nominal_arg_wrapped={}",
-            relptr_norm_ranges.len(),
-            total_relptr_rewritten,
-            total_relptr_skipped,
-            dyld_wrapped_count,
-            nominal_arg_wrapped_count
-        );
-
-        st_audit.stub_bytes_total = st_pool.total_stub_bytes();
-        st_pool.reclaim_unused_chunk_tails();
-        // Capture the ~2.9 GB of remaining unmapped PrivateData VA gaps AFTER
-        // `st_pool` finishes (already excluding all RX ranges, `fast_svc_pool`
-        // pages, `all_data_const_va_ranges`, and `st_pool` chunks) so the
-        // post-Shared-TEXT CSSC pass can place 4 MiB stub chunks within +-120 MiB
-        // of EVERY subcache without ever overlapping.
-        let cssc_gaps: Vec<(u64, u64)> = st_pool
-            .remaining_free_gaps()
-            .iter()
-            .filter(|&&(s, e)| s >= c.preferred_base && e > s)
-            .map(|&(s, e)| (s - c.preferred_base, e - c.preferred_base))
-            .collect();
-        let mut stub_chunks_meta = Vec::new();
-        for (k, mut chunk) in st_pool.into_chunks().into_iter().enumerate() {
-            if chunk.stub_count == 0 {
-                continue;
-            }
-            let used_aligned = round(chunk.next_offset as u64) as usize;
-            chunk.bytes.truncate(used_aligned);
-            let cache_offset = chunk.vmaddr - c.preferred_base;
-            let sha = hash(&chunk.bytes);
-            let piece = out.join(format!("pages-sharedtext-stub-{k:02}.bin"));
-            write(&piece, &chunk.bytes)?;
-            stub_chunks_meta.push(StubChunkDescriptor {
-                cache_offset,
-                size: chunk.bytes.len() as u64,
-                stub_count: chunk.stub_count,
-            });
-            range_pieces.push((
-                Range {
-                    address: chunk.vmaddr,
-                    offset: cache_offset,
-                    size: chunk.bytes.len() as u64,
-                    path: PathBuf::from("<shared-text-adrp-stub>"),
-                    file_offset: 0,
-                    protection: 5,
-                    initial_protection: 5,
-                    data_offset: None,
-                    original_sha256: sha.clone(),
-                    packed_sha256: sha,
-                },
-                piece,
-            ));
-        }
-
-        // Post-Shared-TEXT best-effort global FEAT_CSSC lowering pass: runs
-        // AFTER `st_pool` so CSSC trampolines can never starve Shared-TEXT
-        // ADRP stub gaps within +-127 MiB, while consuming leftover VA gaps
-        // and PHDR slots to eliminate ARMv8.9 CSSC SIGILL traps on Kirin CPUs.
-        if pac_mode == pacstrip::PacMode::Strip {
-            let used_exec = range_pieces
-                .iter()
-                .filter(|(r, _)| r.data_offset.is_none())
-                .count()
-                + fast_svc_pool.pages.len();
-            let max_cssc_pages = limit
-                .map(|m| ((m.saturating_sub(64) / 56) as usize).saturating_sub(used_exec + 12))
-                .unwrap_or(16);
-            if max_cssc_pages > 0 {
-                let mut cssc_pool = FastSvcStubPool::from_gaps(cssc_gaps, max_cssc_pages);
-                let mut st_cssc_rewritten: usize = 0;
-                let mut st_cssc_skipped: usize = 0;
-                for (r, piece) in &mut range_pieces {
-                    if r.protection & 4 == 0
-                        || r.data_offset.is_some()
-                        || r.path.to_str().is_some_and(|s| s.starts_with('<'))
-                    {
-                        continue;
-                    }
-                    let mut b = std::fs::read(&*piece).map_err(|e| e.to_string())?;
-                    let mut modified = false;
-                    for &(a, n, _) in &code {
-                        let start = a.max(r.address);
-                        let end = (a + n).min(r.address + r.size);
-                        if end <= start {
-                            continue;
-                        }
-                        let lo = ((start - r.address) as usize) & !3;
-                        let hi = ((end - r.address) as usize) & !3;
-                        let mut pos = lo;
-                        while pos + 4 <= hi {
-                            let w = u32::from_le_bytes(b[pos..pos + 4].try_into().unwrap());
-                            if (w & 0x7fe0_f000) == 0x1ac0_6000
-                                || (w & 0x7ff0_0000) == 0x11c0_0000
-                                || (w & 0x7fff_fc00) == 0x5ac0_1800
-                                || (w & 0x7fff_fc00) == 0x5ac0_1c00
-                                || (w & 0x7fff_fc00) == 0x5ac0_2000
-                            {
-                                let site_off = (r.address + pos as u64) - c.preferred_base;
-                                match cssc_pool.alloc_cssc_stub(site_off, w) {
-                                    Some((branch_insn, _)) => {
-                                        b[pos..pos + 4].copy_from_slice(&branch_insn.to_le_bytes());
-                                        modified = true;
-                                        st_cssc_rewritten += 1;
-                                    }
-                                    None => {
-                                        st_cssc_skipped += 1;
-                                    }
-                                }
-                            }
-                            pos += 4;
-                        }
-                    }
-                    if modified {
-                        r.packed_sha256 = hash(&b);
-                        write(piece, &b)?;
-                    }
-                }
-                eprintln!(
-                    "Shared-TEXT post-CSSC lowering: maxPages={max_cssc_pages} usedPages={} rewritten={st_cssc_rewritten} skipped={st_cssc_skipped}",
-                    cssc_pool.pages.len()
-                );
-                for (k, mut p) in cssc_pool.pages.into_iter().enumerate() {
-                    let used_aligned = round(p.next_slot as u64).max(PAGE) as usize;
-                    p.bytes.truncate(used_aligned);
-                    let sha = hash(&p.bytes);
-                    let piece = out.join(format!("pages-post-cssc-{k:02}.bin"));
-                    write(&piece, &p.bytes)?;
-                    range_pieces.push((
-                        Range {
-                            address: c.preferred_base + p.offset,
-                            offset: p.offset,
-                            size: p.bytes.len() as u64,
-                            path: PathBuf::from("<post-cssc-stub>"),
-                            file_offset: 0,
-                            protection: 5,
-                            initial_protection: 5,
-                            data_offset: None,
-                            original_sha256: sha.clone(),
-                            packed_sha256: sha,
-                        },
-                        piece,
-                    ));
-                }
-            }
-        }
-
-        let tls_delta_x18_offset = match st_opts.tls_source {
-            SharedTextTlsSource::X18Offset(off) => off,
-            SharedTextTlsSource::AppleTpidrroSlot(slot) => slot,
-        };
-        let ro_const_mirror_required = st_audit.swift_relative.requires_ro_const_mirror
-            || !domain_layout.all_data_const_va_ranges.is_empty();
-
-        Some(SharedTextLayoutMetadata {
-            enabled: true,
-            version: 1,
-            global_text_base: domain_layout.global_text_base,
-            nominal_data_base: domain_layout.nominal_data_base,
-            private_data_span: domain_layout.private_data_span,
-            tls_delta_x18_offset,
-            stub_mode: st_opts.stub_mode.as_metadata_str(),
-            ro_const_mirror_required,
-            private_data_ranges: domain_layout.private_data_ranges,
-            shareable_data_const_ranges: domain_layout.shareable_data_const_ranges,
-            stub_chunks: stub_chunks_meta,
-            audit: st_audit,
-        })
-    } else {
-        None
-    };
-
     for (k, stub_page) in fast_svc_pool.pages.into_iter().enumerate() {
         let sha = hash(&stub_page.bytes);
         let piece = out.join(format!("pages-fastsvc-{k:02}.bin"));
@@ -2309,10 +1588,6 @@ pub fn pack_with_shared_text(
     let mut manifest = manifest;
     manifest["pacTransformVersion"] = j!(pacstrip::TRANSFORM_VERSION);
     manifest["elfPacModeExport"] = j!(true);
-    if let Some(st_meta) = shared_text_layout_meta {
-        manifest["sharedTextLayout"] =
-            serde_json::to_value(&st_meta).map_err(|e| e.to_string())?;
-    }
     write_json(&out.join("package.json"), &manifest)?;
     Ok(manifest)
 }
@@ -2573,16 +1848,7 @@ pub fn build_standard_ioscache(primary: &Path, out: &Path, overrides: Option<&Va
     let demand = derive_standard_demand(primary, overrides)?;
     let demand_path = out.join("demand.json");
     write_json(&demand_path, &demand)?;
-    let enable_shared_text = overrides
-        .and_then(|v| v.get("sharedText"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-        || std::env::var("HM_SHARED_TEXT_CACHE")
-            .ok()
-            .as_deref()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let shared_opts = enable_shared_text.then(SharedTextPackOptions::default);
-    pack_with_shared_text(
+    pack(
         primary,
         out,
         Path::new("pure-rust"),
@@ -2590,7 +1856,6 @@ pub fn build_standard_ioscache(primary: &Path, out: &Path, overrides: Option<&Va
         false,
         pacstrip::PacMode::Strip,
         "libhm_ioscache.so",
-        shared_opts.as_ref(),
     )
 }
 
@@ -3305,515 +2570,6 @@ mod tests {
             None,
         )
         .expect("elf_verify must accept coalesced contiguous same-perm PT_LOADs");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn shared_text_domain_layout_and_package_json_schema_match_ios27_contract() {
-        let base = 0x1_8000_0000u64;
-        let c = CacheSet {
-            architecture: "arm64e".into(),
-            platform: 2,
-            os_version: 27 << 16,
-            preferred_base: base,
-            region_size: 0x1_0000_0000,
-            dyld_header_address: base,
-            dyld_entry_address: base + 0x1000,
-            images: vec![],
-            files: vec![harmonios_format::cache::CacheFile {
-                path: PathBuf::from("cache"),
-                uuid: "3530c0a00a3e381199eee499e34f2e4c".into(),
-                size: 0x100000,
-                mappings: vec![
-                    harmonios_format::cache::Mapping {
-                        address: base,
-                        size: 0x07c0_0000, // 124 MiB __TEXT
-                        file_offset: 0,
-                        max_protection: 5,
-                        protection: 5,
-                        slide_info_offset: 0,
-                        slide_info_size: 0,
-                        flags: 0,
-                        slide_version: None,
-                    },
-                    harmonios_format::cache::Mapping {
-                        address: base + 0x6000_0000,
-                        size: 0x1_0000, // __DATA_CONST (flags=4, no slide info -> shareable)
-                        file_offset: 0,
-                        max_protection: 3,
-                        protection: 3,
-                        slide_info_offset: 0,
-                        slide_info_size: 0,
-                        flags: 4,
-                        slide_version: None,
-                    },
-                    harmonios_format::cache::Mapping {
-                        address: base + 0x6001_0000,
-                        size: 0x2_0000, // __DATA (flags=0 -> private)
-                        file_offset: 0,
-                        max_protection: 3,
-                        protection: 3,
-                        slide_info_offset: 0,
-                        slide_info_size: 0,
-                        flags: 0,
-                        slide_version: None,
-                    },
-                    harmonios_format::cache::Mapping {
-                        address: base + 0xe800_0000,
-                        size: 0x1_0000, // sparse Group 2 __AUTH (flags=1 -> private)
-                        file_offset: 0,
-                        max_protection: 3,
-                        protection: 3,
-                        slide_info_offset: 0,
-                        slide_info_size: 0,
-                        flags: 1,
-                        slide_version: None,
-                    },
-                ],
-            }],
-        };
-
-        let layout = build_shared_text_domain_layout(&c).unwrap();
-        assert_eq!(layout.global_text_base, base);
-        assert_eq!(layout.shareable_data_const_ranges.len(), 1);
-        assert_eq!(layout.shareable_data_const_ranges[0].start, 0x6000_0000);
-        assert_eq!(layout.shareable_data_const_ranges[0].end, 0x6001_0000);
-        assert_eq!(layout.private_data_ranges.len(), 2);
-        assert_eq!(layout.private_data_ranges[0].compact_offset, 0);
-        assert_eq!(layout.private_data_ranges[1].compact_offset, 0x2_0000);
-        assert_eq!(layout.private_data_span, 0x3_0000);
-
-        let opts = SharedTextPackOptions::default();
-        let meta = SharedTextLayoutMetadata {
-            enabled: true,
-            version: 1,
-            global_text_base: layout.global_text_base,
-            nominal_data_base: layout.nominal_data_base,
-            private_data_span: layout.private_data_span,
-            tls_delta_x18_offset: super::super::shared_text_aot::DEFAULT_OHOS_X18_DATA_DELTA_OFFSET,
-            stub_mode: opts.stub_mode.as_metadata_str(),
-            ro_const_mirror_required: true,
-            private_data_ranges: layout.private_data_ranges,
-            shareable_data_const_ranges: layout.shareable_data_const_ranges,
-            stub_chunks: vec![],
-            audit: Default::default(),
-        };
-        let v = serde_json::to_value(&meta).unwrap();
-        assert_eq!(v["globalTextBase"], base);
-        assert_eq!(v["nominalDataBase"], base + 0x6001_0000);
-        assert_eq!(v["privateDataSpan"], 0x3_0000);
-        assert_eq!(v["tlsDeltaX18Offset"], 0x0ff0);
-        assert_eq!(v["stubMode"], "safe_spill");
-        assert_eq!(v["roConstMirrorRequired"], true);
-        assert_eq!(v["privateDataRanges"][1]["start"], 0xe800_0000u64);
-        assert_eq!(v["privateDataRanges"][1]["compactOffset"], 0x2_0000u64);
-        assert_eq!(v["shareableDataConstRanges"][0]["kind"], "data_const");
-    }
-
-    #[test]
-    fn private_data_ranges_segment_granularity_avoids_swiss_cheese_holes() {
-        use super::super::shared_text_aot::{
-            CacheSegmentKind, CacheSegmentSpan, SharedTextDomainLayout,
-        };
-        let base = 0x1_8000_0000u64;
-        let dc_va = base + 0x6000_0000;
-        let data_va = base + 0x6001_0000;
-        // 4 pages of __DATA_CONST where only page 0 and page 3 have private rebases
-        // (pages 1 and 2 have no private rebases — old page-granularity logic split
-        // this into Swiss-cheese holes!). Segment-granularity must keep the entire
-        // 64 KiB __DATA_CONST contiguous in private_data_ranges.
-        let layout = SharedTextDomainLayout::build_from_segments(
-            base,
-            &[
-                CacheSegmentSpan {
-                    start: base,
-                    end: base + 0x0100_0000,
-                    kind: CacheSegmentKind::Text,
-                },
-                CacheSegmentSpan {
-                    start: dc_va,
-                    end: dc_va + 4 * PAGE,
-                    kind: CacheSegmentKind::DataConst,
-                },
-                CacheSegmentSpan {
-                    start: data_va,
-                    end: data_va + 2 * PAGE,
-                    kind: CacheSegmentKind::Data,
-                },
-            ],
-            &[
-                (dc_va + 0x10, data_va + 0x100),
-                (dc_va + 3 * PAGE + 0x20, data_va + 0x200),
-            ],
-            PAGE,
-        );
-        assert!(
-            layout.shareable_data_const_ranges.is_empty(),
-            "__DATA_CONST containing private rebases must not be split into Swiss-cheese shareable holes"
-        );
-        assert_eq!(layout.private_data_ranges.len(), 2);
-        assert_eq!(layout.private_data_ranges[0].start, 0x6000_0000);
-        assert_eq!(layout.private_data_ranges[0].end, 0x6001_0000);
-        assert_eq!(layout.private_data_ranges[1].start, 0x6001_0000);
-        assert_eq!(layout.private_data_ranges[1].end, 0x6001_8000);
-        assert_eq!(layout.private_data_span, 6 * PAGE);
-        // Every page inside __DATA_CONST must translate contiguously with identical delta
-        let delta0 = layout.remap_private_target(dc_va).unwrap() as i64 - dc_va as i64;
-        for p in 1..4u64 {
-            let va = dc_va + p * PAGE;
-            let remapped = layout.remap_private_target(va).unwrap();
-            assert_eq!(remapped as i64 - va as i64, delta0);
-        }
-    }
-
-    #[test]
-    fn shared_text_stub_chunks_never_overlap_headers_text_or_data() {
-        use super::super::shared_text_aot::{
-            encode_adrp, rewrite_text_chunked, CacheSegmentKind, CacheSegmentSpan,
-            SharedTextDomainLayout, SharedTextStubMode, SharedTextStubPool, SharedTextTlsSource,
-            DEFAULT_OHOS_X18_DATA_DELTA_OFFSET,
-        };
-        let base = 0x1_8000_0000u64;
-        let occupied: Vec<(u64, u64)> = vec![
-            (base, base + 0x0002_0000),              // dyld cache header + dylib 0
-            (base + 0x0010_0000, base + 0x0012_0000), // dylib 1
-            (base + 0x0020_0000, base + 0x0022_0000), // dylib 2
-            (base + 0x0100_0000, base + 0x0104_0000), // __DATA_CONST
-            (base + 0x0104_0000, base + 0x0108_0000), // __DATA
-        ];
-        // Compute free gaps between occupied intervals (mirrors pack_with_shared_text)
-        let mut gaps = Vec::new();
-        let mut cur = base + PAGE;
-        for &(s, e) in &occupied {
-            if s > cur && s - cur >= PAGE {
-                gaps.push((cur, s));
-            }
-            cur = cur.max(e);
-        }
-        let layout = SharedTextDomainLayout::build_from_segments(
-            base,
-            &[
-                CacheSegmentSpan {
-                    start: base,
-                    end: base + 0x0030_0000,
-                    kind: CacheSegmentKind::Text,
-                },
-                CacheSegmentSpan {
-                    start: base + 0x0100_0000,
-                    end: base + 0x0104_0000,
-                    kind: CacheSegmentKind::DataConst,
-                },
-                CacheSegmentSpan {
-                    start: base + 0x0104_0000,
-                    end: base + 0x0108_0000,
-                    kind: CacheSegmentKind::Data,
-                },
-            ],
-            &[],
-            PAGE,
-        );
-        let mut pool = SharedTextStubPool::new(
-            gaps,
-            SharedTextTlsSource::X18Offset(DEFAULT_OHOS_X18_DATA_DELTA_OFFSET),
-            SharedTextStubMode::SafeSpill,
-            16,
-        )
-        .unwrap();
-        for &text_va in &[base + 0x0001_0000, base + 0x0010_0000, base + 0x0020_0000] {
-            let mut code = encode_adrp(8, text_va, base + 0x0104_0000)
-                .unwrap()
-                .to_le_bytes()
-                .to_vec();
-            let stats = rewrite_text_chunked(&mut code, text_va, &layout, &mut pool).unwrap();
-            assert_eq!(stats.rewritten_adrp_count, 1);
-        }
-        let chunks = pool.into_chunks();
-        assert!(!chunks.is_empty());
-        for c in &chunks {
-            let cs = c.vmaddr;
-            let ce = c.vmaddr + c.bytes.len() as u64;
-            for &(os, oe) in &occupied {
-                assert!(
-                    ce <= os || cs >= oe,
-                    "stub chunk [{cs:#x}..{ce:#x}) overlaps occupied [{os:#x}..{oe:#x})"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn libobjc_msgsend_stubs_retains_full_executable_stub_islands() {
-        let base = 0x1_8000_0000u64;
-        let c = CacheSet {
-            architecture: "arm64e".into(),
-            platform: 2,
-            os_version: 27 << 16,
-            preferred_base: base,
-            region_size: 0x1_8000_0000,
-            dyld_header_address: base,
-            dyld_entry_address: base + 0x1000,
-            images: vec![
-                harmonios_format::cache::CachedImage {
-                    address: base + 0x0800_0000,
-                    path: "/usr/lib/objc/libobjcMsgSend.dylib".into(),
-                },
-                harmonios_format::cache::CachedImage {
-                    address: base + 0x0840_4000,
-                    path: "/System/Library/Frameworks/Foundation.framework/Foundation".into(),
-                },
-                // Shard at end of subcache 0 before a large non-exec __DATA gap
-                harmonios_format::cache::CachedImage {
-                    address: base + 0x6000_0000,
-                    path: "/usr/lib/objc/libobjcMsgSend11.dylib".into(),
-                },
-                harmonios_format::cache::CachedImage {
-                    address: base + 0x8040_4000,
-                    path: "/System/Library/Frameworks/UIKit.framework/UIKit".into(),
-                },
-                // Shard matching iOS 27.3 SpringBoard indirect BLR target (+0xb7240)
-                harmonios_format::cache::CachedImage {
-                    address: base + 0xd000_0000,
-                    path: "/usr/lib/objc/libobjcMsgSend21.dylib".into(),
-                },
-                harmonios_format::cache::CachedImage {
-                    address: base + 0xd040_4000,
-                    path: "/System/Library/Frameworks/Matter.framework/Matter".into(),
-                },
-                // Final image in cache (no following image)
-                harmonios_format::cache::CachedImage {
-                    address: base + 0x1_5800_0000,
-                    path: "/usr/lib/objc/libobjcMsgSend35.dylib".into(),
-                },
-            ],
-            files: vec![harmonios_format::cache::CacheFile {
-                path: PathBuf::from("synthetic-cache"),
-                uuid: "0123456789abcdef0123456789abcdef".into(),
-                size: 0x10000,
-                mappings: vec![
-                    harmonios_format::cache::Mapping {
-                        address: base,
-                        size: 0x6040_4000, // ends right after libobjcMsgSend11 island
-                        file_offset: 0,
-                        max_protection: 5,
-                        protection: 5,
-                        slide_info_offset: 0,
-                        slide_info_size: 0,
-                        flags: 0,
-                        slide_version: None,
-                    },
-                    harmonios_format::cache::Mapping {
-                        address: base + 0xd000_0000,
-                        size: 0x0400_0000,
-                        file_offset: 0,
-                        max_protection: 5,
-                        protection: 5,
-                        slide_info_offset: 0,
-                        slide_info_size: 0,
-                        flags: 0,
-                        slide_version: None,
-                    },
-                    harmonios_format::cache::Mapping {
-                        address: base + 0x1_5800_0000,
-                        size: 0x0040_4000,
-                        file_offset: 0,
-                        max_protection: 5,
-                        protection: 5,
-                        slide_info_offset: 0,
-                        slide_info_size: 0,
-                        flags: 0,
-                        slide_version: None,
-                    },
-                ],
-            }],
-        };
-
-        // Pass empty `instructions`: even with ZERO direct B/BL callers scanned,
-        // every libobjcMsgSend shard's full executable stub island must be retained.
-        let spans = stubs(&c, &[]).unwrap();
-        assert_eq!(
-            spans,
-            vec![
-                (base + 0x0800_0000, base + 0x0840_4000),
-                // Must clamp to subcache mapping end (0x6040_4000), NOT 0x8040_4000!
-                (base + 0x6000_0000, base + 0x6040_4000),
-                // Must cover indirect BLR target base + 0xd00b_7240
-                (base + 0xd000_0000, base + 0xd040_4000),
-                // Must cover final shard even with no following image
-                (base + 0x1_5800_0000, base + 0x1_5840_4000),
-            ]
-        );
-        let springboard_target = base + 0xd00b_7240;
-        assert!(
-            spans
-                .iter()
-                .any(|&(s, e)| springboard_target >= s && springboard_target < e),
-            "indirect BLR stub target must be covered by retained stub island"
-        );
-    }
-
-    #[test]
-    fn synthetic_cache_pack_with_shared_text_end_to_end_roundtrip() {
-        use super::super::shared_text_aot::encode_adrp;
-        let dir = std::env::temp_dir().join(format!(
-            "hm_synthetic_shared_text_pack_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let base = 0x1_8000_0000u64;
-        let text_va = base;
-        let text_sz = 0x2_0000u64; // 128 KiB (__TEXT: cache header + synthetic dylib)
-        let dylib_va = base + PAGE; // 0x1_8000_4000
-        let dc_va = base + 0x0010_0000;
-        let dc_sz = PAGE;
-        let data_va = base + 0x0010_4000;
-        let data_sz = PAGE;
-        let file_total = (text_sz + dc_sz + data_sz) as usize;
-        let mut img = vec![0u8; file_total];
-
-        // 1. Minimal valid dyld_v1arm64e shared cache header at offset 0
-        img[0..16].copy_from_slice(b"dyld_v1  arm64e\0");
-        let mapping_off = 0x200u32;
-        let mapping_cnt = 3u32;
-        let images_off = 0x300u32;
-        let images_cnt = 1u32;
-        let path_off = 0x340u32;
-        img[16..20].copy_from_slice(&mapping_off.to_le_bytes());
-        img[20..24].copy_from_slice(&mapping_cnt.to_le_bytes());
-        img[24..28].copy_from_slice(&images_off.to_le_bytes());
-        img[28..32].copy_from_slice(&images_cnt.to_le_bytes());
-        img[448..452].copy_from_slice(&images_off.to_le_bytes());
-        img[452..456].copy_from_slice(&images_cnt.to_le_bytes());
-        img[32..40].copy_from_slice(&base.to_le_bytes()); // dyldBaseAddress
-        // uuid at +88..104
-        img[88..104].copy_from_slice(&[0x42u8; 16]);
-        // dyldInCacheMH (+120), dyldInCacheEntry (+128)
-        img[120..128].copy_from_slice(&dylib_va.to_le_bytes());
-        img[128..136].copy_from_slice(&(dylib_va + 0x1000).to_le_bytes());
-        // platform = 2 (iOS) at +216
-        img[216..220].copy_from_slice(&2u32.to_le_bytes());
-        // sharedRegionStart (+224), sharedRegionSize (+232)
-        img[224..232].copy_from_slice(&base.to_le_bytes());
-        img[232..240].copy_from_slice(&(0x0020_0000u64).to_le_bytes());
-        // os_version at +364, synthetic non-zero swiftOptsOffset/Size at +376..392
-        img[364..368].copy_from_slice(&(27u32 << 16).to_le_bytes());
-        img[376..384].copy_from_slice(&0x1000u64.to_le_bytes());
-        img[384..392].copy_from_slice(&0x68u64.to_le_bytes());
-
-        // 3 dyld_cache_mapping_info entries (32 bytes each) at mapping_off
-        let mappings = [
-            (text_va, text_sz, 0u64, 5u32, 5u32),
-            (dc_va, dc_sz, text_sz, 3u32, 3u32),
-            (data_va, data_sz, text_sz + dc_sz, 3u32, 3u32),
-        ];
-        for (i, &(addr, sz, foff, maxp, initp)) in mappings.iter().enumerate() {
-            let o = mapping_off as usize + i * 32;
-            img[o..o + 8].copy_from_slice(&addr.to_le_bytes());
-            img[o + 8..o + 16].copy_from_slice(&sz.to_le_bytes());
-            img[o + 16..o + 24].copy_from_slice(&foff.to_le_bytes());
-            img[o + 24..o + 28].copy_from_slice(&maxp.to_le_bytes());
-            img[o + 28..o + 32].copy_from_slice(&initp.to_le_bytes());
-        }
-
-        // 1 dyld_cache_image_info (32 bytes) at images_off
-        img[images_off as usize..images_off as usize + 8].copy_from_slice(&dylib_va.to_le_bytes());
-        img[images_off as usize + 24..images_off as usize + 28]
-            .copy_from_slice(&path_off.to_le_bytes());
-        let dylib_path = b"/usr/lib/dyld\0";
-        img[path_off as usize..path_off as usize + dylib_path.len()].copy_from_slice(dylib_path);
-
-        // 2. Minimal valid Mach-O 64-bit dylinker header at dylib_va (file offset PAGE)
-        let mo = PAGE as usize;
-        img[mo..mo + 4].copy_from_slice(&0xfeed_facfu32.to_le_bytes()); // MH_MAGIC_64
-        img[mo + 4..mo + 8].copy_from_slice(&0x0100_000cu32.to_le_bytes()); // CPU_TYPE_ARM64
-        img[mo + 8..mo + 12].copy_from_slice(&0x0000_0002u32.to_le_bytes()); // CPU_SUBTYPE_ARM64E
-        img[mo + 12..mo + 16].copy_from_slice(&7u32.to_le_bytes()); // MH_DYLINKER
-        img[mo + 16..mo + 20].copy_from_slice(&1u32.to_le_bytes()); // ncmds = 1
-        let seg_cmd_size = (72 + 80) as u32; // LC_SEGMENT_64 + 1 section (__text)
-        img[mo + 20..mo + 24].copy_from_slice(&seg_cmd_size.to_le_bytes());
-        // LC_SEGMENT_64 __TEXT
-        let lc = mo + 32;
-        img[lc..lc + 4].copy_from_slice(&25u32.to_le_bytes()); // LC_SEGMENT_64
-        img[lc + 4..lc + 8].copy_from_slice(&seg_cmd_size.to_le_bytes());
-        img[lc + 8..lc + 14].copy_from_slice(b"__TEXT");
-        img[lc + 24..lc + 32].copy_from_slice(&dylib_va.to_le_bytes());
-        img[lc + 32..lc + 40].copy_from_slice(&PAGE.to_le_bytes());
-        img[lc + 40..lc + 48].copy_from_slice(&PAGE.to_le_bytes());
-        img[lc + 48..lc + 56].copy_from_slice(&PAGE.to_le_bytes());
-        img[lc + 56..lc + 60].copy_from_slice(&5u32.to_le_bytes()); // maxprot
-        img[lc + 60..lc + 64].copy_from_slice(&5u32.to_le_bytes()); // initprot
-        img[lc + 64..lc + 68].copy_from_slice(&1u32.to_le_bytes()); // nsects = 1
-        // Section __text at dylib_va + 0x1000, size 16 bytes
-        let sc = lc + 72;
-        img[sc..sc + 6].copy_from_slice(b"__text");
-        img[sc + 16..sc + 22].copy_from_slice(b"__TEXT");
-        img[sc + 32..sc + 40].copy_from_slice(&(dylib_va + 0x1000).to_le_bytes());
-        img[sc + 40..sc + 48].copy_from_slice(&16u64.to_le_bytes());
-        img[sc + 48..sc + 52].copy_from_slice(&((PAGE + 0x1000) as u32).to_le_bytes());
-        img[sc + 64..sc + 68].copy_from_slice(&0x8000_0400u32.to_le_bytes()); // S_ATTR_PURE_INSTRUCTIONS
-
-        // Code at dylib_va + 0x1000: ADRP x8, data_va; ADD x8, x8, #0x10; RET
-        let code_va = dylib_va + 0x1000;
-        let code_off = mo + 0x1000;
-        let adrp = encode_adrp(8, code_va, data_va).unwrap();
-        img[code_off..code_off + 4].copy_from_slice(&adrp.to_le_bytes());
-        img[code_off + 4..code_off + 8].copy_from_slice(&0x9100_4108u32.to_le_bytes());
-        img[code_off + 8..code_off + 12].copy_from_slice(&0xd65f_03c0u32.to_le_bytes());
-        // Seed __DATA page with recognizable bytes
-        img[(text_sz + dc_sz) as usize..(text_sz + dc_sz) as usize + 8]
-            .copy_from_slice(b"SYNTHDAT");
-
-        let cache_path = dir.join("dyld_shared_cache_arm64e");
-        std::fs::write(&cache_path, &img).unwrap();
-
-        let cfg_path = dir.join("demand.json");
-        std::fs::write(
-            &cfg_path,
-            serde_json::json!({
-                "primaryUUID": "42424242424242424242424242424242",
-                "images": ["/usr/lib/dyld"],
-                "lazyData": true,
-                "objcSelectors": false,
-                "stubs": false,
-                "headers": false,
-                "tlv": false,
-                "maxProgramHeaderBytes": 16384
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let out_dir = dir.join("out");
-        let manifest = pack_with_shared_text(
-            &cache_path,
-            &out_dir,
-            Path::new("pure-rust"),
-            Some(&cfg_path),
-            false,
-            pacstrip::PacMode::Strip,
-            "libhm_ioscache.so",
-            Some(&SharedTextPackOptions::default()),
-        )
-        .expect("synthetic pack_with_shared_text round-trip must succeed");
-
-        assert!(out_dir.join("libhm_ioscache.so").is_file());
-        assert!(out_dir.join("package.json").is_file());
-        assert_eq!(manifest["dataPaging"], true);
-        assert_eq!(manifest["sharedTextLayout"]["enabled"], true);
-        assert!(
-            manifest["sharedTextLayout"]["privateDataRanges"]
-                .as_array()
-                .map_or(false, |a| !a.is_empty()),
-            "manifest must contain privateDataRanges"
-        );
-        assert!(
-            manifest["sharedTextLayout"]["stubChunks"]
-                .as_array()
-                .map_or(false, |a| !a.is_empty()),
-            "ADRP targeting __DATA must emit at least one stub chunk"
-        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

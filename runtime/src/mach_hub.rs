@@ -104,16 +104,10 @@ const ROLE_SECURITYD: u8 = 1 << 3;
 const ROLE_MOBILEACTIVATIOND: u8 = 1 << 4;
 const ROLE_CHECKED: u8 = 1 << 7;
 
-/// Explicit toggle for Tier-1 in-process native service interception (`logd`,
-/// `cfprefsd`). `notifyd` and `timed` are enabled unconditionally; `logd` and
-/// `cfprefsd` remain gated until Firehose/shmem parity is complete.
-static NATIVE_TIER1_INTERCEPTION_ENABLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Enables or disables Tier-1 in-process native service interception
-/// (`logd`, `notifyd`, `cfprefsd`).
+/// Enables or disables legacy Tier-1 override (`logd`, `notifyd`, `cfprefsd`,
+/// `containermanagerd`). Prefer per-service toggles in `services::profile`.
 pub fn set_native_tier1_interception(enabled: bool) {
-    NATIVE_TIER1_INTERCEPTION_ENABLED.store(enabled, Ordering::Release);
+    crate::services::profile::set_legacy_tier1_override(enabled);
 }
 
 static PROMOTED_FG_SERVICES: OnceLock<Mutex<HashMap<String, std::time::Instant>>> =
@@ -274,6 +268,7 @@ enum NativeServiceKind {
     Notifyd,
     Cfprefsd,
     Timed,
+    Containermanagerd,
 }
 
 #[derive(Default)]
@@ -424,6 +419,7 @@ pub struct MachHub {
     native_notifyd: crate::services::NativeNotifydEngine,
     native_cfprefsd: crate::services::NativeCfprefsdEngine,
     native_timed: crate::services::NativeTimedEngine,
+    native_containermanager: crate::services::ContainerManagerService,
 }
 
 unsafe impl Send for MachHub {}
@@ -949,6 +945,7 @@ impl MachHub {
             native_notifyd: crate::services::NativeNotifydEngine::new(),
             native_cfprefsd: crate::services::NativeCfprefsdEngine::new(),
             native_timed: crate::services::NativeTimedEngine::new(),
+            native_containermanager: crate::services::ContainerManagerService::default(),
         }
     }
 
@@ -3011,40 +3008,24 @@ impl MachHub {
         let name = crate::xpc::XpcDecoder::dictionary_get(root, b"name")
             .and_then(crate::xpc::XpcDecoder::string)?
             .trim_end_matches('\0');
-        let tier1_enabled = NATIVE_TIER1_INTERCEPTION_ENABLED.load(Ordering::Acquire);
+        // First consult the centralized NativeServiceProfile registry (single
+        // source of truth shared with `vpm_proc::hm_vpm_prune_uncompiled_launchd_jobs`).
+        if let Some((canonical, route)) = crate::services::profile::resolve_mach_service(name) {
+            let kind = match route {
+                crate::services::profile::NativeServiceRoute::Timed => NativeServiceKind::Timed,
+                crate::services::profile::NativeServiceRoute::Notifyd => NativeServiceKind::Notifyd,
+                crate::services::profile::NativeServiceRoute::Cfprefsd => {
+                    NativeServiceKind::Cfprefsd
+                }
+                crate::services::profile::NativeServiceRoute::Logd => NativeServiceKind::Logd,
+                crate::services::profile::NativeServiceRoute::Containermanagerd => {
+                    NativeServiceKind::Containermanagerd
+                }
+                crate::services::profile::NativeServiceRoute::Parked => NativeServiceKind::Parked,
+            };
+            return Some((canonical.to_string(), kind));
+        }
         match name {
-            // `com.apple.system.notification_center` and `com.apple.timed.xpc`
-            // are served in-process by slotless Rust engines (`NativeNotifydEngine`
-            // and `NativeTimedEngine`), reclaiming 2 full 6.1 GiB VA slots and
-            // eliminating cross-process MIG/XPC boot round-trips.
-            // `com.apple.logd*` and `com.apple.cfprefsd.*` stay on the Apple
-            // daemons by default (`tier1_enabled == false`) until Firehose/shmem
-            // parity is complete.
-            "com.apple.logd"
-            | "com.apple.logd.events"
-            | "com.apple.logd.admin"
-            | "com.apple.logd.watchdog"
-                if tier1_enabled =>
-            {
-                Some(("com.apple.logd".to_string(), NativeServiceKind::Logd))
-            }
-            "com.apple.system.notification_center" if tier1_enabled => Some((
-                "com.apple.system.notification_center".to_string(),
-                NativeServiceKind::Notifyd,
-            )),
-            "com.apple.cfprefsd.daemon"
-            | "com.apple.cfprefsd.agent"
-            | "com.apple.cfprefsd.daemon.system"
-                if tier1_enabled =>
-            {
-                Some((
-                    "com.apple.cfprefsd.daemon".to_string(),
-                    NativeServiceKind::Cfprefsd,
-                ))
-            }
-            "com.apple.timed.xpc" => {
-                Some(("com.apple.timed.xpc".to_string(), NativeServiceKind::Timed))
-            }
             "com.apple.DeviceAccess.xpc" => Some((
                 "com.apple.DeviceAccess.xpc".to_string(),
                 NativeServiceKind::Parked,
@@ -3069,7 +3050,6 @@ impl MachHub {
             | "com.apple.uiintelligencesupport.agent"
             | "com.apple.email.maild"
             | "com.apple.wirelessperception.session"
-            | "com.apple.mobilegestalt.xpc"
             | "com.apple.MobileInstallationHelperService"
             | "com.apple.security.octagon"
             | "com.apple.wifianalyticsd"
@@ -4126,6 +4106,39 @@ impl MachHub {
                         Self::queue_parked_xpc_reply(sender, reply_port, reply, 0);
                     }
                 }
+                NativeServiceKind::Containermanagerd => {
+                    if reply_port != 0 {
+                        let inline_payload = Self::extract_xpc_payload(&bytes, complex);
+                        let ool_payload = if inline_payload.is_none() {
+                            pre_ool_payloads.iter().find(|buf| {
+                                buf.len() >= 4
+                                    && read_u32(buf, 0) == crate::xpc::XPC_MAGIC
+                            })
+                        } else {
+                            None
+                        };
+                        let payload_opt: Option<&[u8]> =
+                            inline_payload.or_else(|| ool_payload.map(|v| v.as_slice()));
+                        let mut handled = false;
+                        if let Some(payload) = payload_opt {
+                            if let Some(reply) = self
+                                .native_containermanager
+                                .handle_in_process_xpc(payload, reply_port, msg_id, sender)
+                            {
+                                handled = true;
+                                Self::queue_parked_xpc_reply(sender, reply_port, reply, 0);
+                            }
+                        }
+                        if !handled {
+                            let _ = crate::darwin::xpc::enqueue_kernel_notification(
+                                sender,
+                                reply_port,
+                                71,
+                                None,
+                            );
+                        }
+                    }
+                }
                 NativeServiceKind::Notifyd => {
                     let outcome = self.native_notifyd.handle_mig(sender, &bytes);
                     if let Some(reply) = outcome.reply {
@@ -4412,19 +4425,39 @@ impl MachHub {
                             }
                         }
                     } else if reply_port != 0 {
-                        let mut reply_buf = [0u8; 128];
-                        if let Some(mut builder) =
-                            crate::xpc::XpcReplyBuilder::new_simple(&mut reply_buf, reply_port)
-                        {
-                            builder.set_message_id(0x2000_0000);
-                            if let Some(len) = builder.finish() {
-                                parked_handled = true;
-                                Self::queue_parked_xpc_reply(
-                                    sender,
-                                    reply_port,
-                                    reply_buf[..len].to_vec(),
-                                    0,
-                                );
+                        let is_nsxpc = Self::extract_xpc_payload(&bytes, complex)
+                            .and_then(crate::xpc::XpcDecoder::parse_root)
+                            .is_some_and(|r| {
+                                crate::xpc::XpcDecoder::dictionary_get(r, b"proxynum").is_some()
+                                    || crate::xpc::XpcDecoder::dictionary_get(r, b"root").is_some()
+                            });
+                        if is_nsxpc {
+                            // NSXPCConnection expects a `root` bplist17 payload; replying with
+                            // an empty XPC dict `{}` causes `-[NSXPCDecoder beginReadingFromXPCObject:]`
+                            // to throw `NSInvalidArgumentException`. Sending `MACH_NOTIFY_SEND_ONCE`
+                            // delivers a clean `NSXPCConnectionInterrupted` error instead.
+                            let _ = crate::darwin::xpc::enqueue_kernel_notification(
+                                sender,
+                                reply_port,
+                                71,
+                                None,
+                            );
+                            parked_handled = true;
+                        } else {
+                            let mut reply_buf = [0u8; 128];
+                            if let Some(mut builder) =
+                                crate::xpc::XpcReplyBuilder::new_simple(&mut reply_buf, reply_port)
+                            {
+                                builder.set_message_id(0x2000_0000);
+                                if let Some(len) = builder.finish() {
+                                    parked_handled = true;
+                                    Self::queue_parked_xpc_reply(
+                                        sender,
+                                        reply_port,
+                                        reply_buf[..len].to_vec(),
+                                        0,
+                                    );
+                                }
                             }
                         }
                     }

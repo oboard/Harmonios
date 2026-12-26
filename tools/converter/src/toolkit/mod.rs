@@ -226,30 +226,7 @@ pub fn dispatch(a: Vec<String>) -> Result<()> {
                     .ok_or_else(|| "--pac expects one of: strip, none".to_string())?,
                 None => pacstrip::PacMode::Strip,
             };
-            let shared_text = if a.iter().any(|v| v == "--shared-text") {
-                let mut opts = cache_pack::SharedTextPackOptions::default();
-                if let Some(mode_str) = option(&a, "--shared-text-mode") {
-                    opts.stub_mode = cache_pack::SharedTextStubMode::parse(mode_str).ok_or_else(
-                        || "--shared-text-mode expects: safe, fast, or reg:<N>".to_string(),
-                    )?;
-                }
-                if let Some(off_str) = option(&a, "--shared-text-x18-offset") {
-                    let parsed = if let Some(hex) = off_str
-                        .strip_prefix("0x")
-                        .or_else(|| off_str.strip_prefix("0X"))
-                    {
-                        u16::from_str_radix(hex, 16)
-                    } else {
-                        off_str.parse::<u16>()
-                    }
-                    .map_err(|e| format!("invalid --shared-text-x18-offset: {e}"))?;
-                    opts.tls_source = cache_pack::SharedTextTlsSource::X18Offset(parsed);
-                }
-                Some(opts)
-            } else {
-                None
-            };
-            let manifest = cache_pack::pack_with_shared_text(
+            let manifest = cache_pack::pack(
                 Path::new(arg(&a, 1)?),
                 Path::new(arg(&a, 2)?),
                 &clang,
@@ -257,7 +234,6 @@ pub fn dispatch(a: Vec<String>) -> Result<()> {
                 a.iter().any(|v| v == "--full"),
                 pac_mode,
                 option(&a, "--soname").unwrap_or("libhm_ioscache.so"),
-                shared_text.as_ref(),
             )?;
             let mut summary = serde_json::json!({
                 "library": manifest["library"],

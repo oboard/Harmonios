@@ -3998,35 +3998,32 @@ impl OhosInstallerEngine {
                     let _ = fs::remove_file(&shard_path);
                     continue;
                 }
-                // Fast single-file standard EROFS path: push directly into `<remote_root>/rootfs.erofs`
-                // in one `hdc file send` with zero `tar -xmof` and zero small-file creation!
+                // Fast single-file standard EROFS path: push into `<remote_root>/rootfs.erofs`
+                // with automatic 512 MiB chunked streaming for >1 GiB images (avoids hdcd's 4 GiB
+                // u32 file-send truncation!) and remote size verification.
                 if shard_path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n == "rootfs.erofs")
                 {
                     let remote_pack = format!("{remote_root_owned}/rootfs.erofs");
-                    let shard_str = shard_path.to_string_lossy().to_string();
                     let _ = engine.run_hdc(
                         Some(&addr_owned),
                         &["shell", "-b", &bundle_owned, &format!("mkdir -p '{remote_root_owned}'")],
                     );
-                    let send_res = engine.run_hdc(
-                        Some(&addr_owned),
-                        &["file", "send", "-b", &bundle_owned, &shard_str, &remote_pack],
+                    let send_res = engine.push_large_file_chunked(
+                        &addr_owned,
+                        &bundle_owned,
+                        &shard_path,
+                        &remote_pack,
                     );
                     let _ = fs::remove_file(&shard_path);
                     match send_res {
-                        Ok(out) if !out.contains("[Fail]") => {
+                        Ok(sent_bytes) => {
                             engine.push_log(format!(
-                                "synced standard EROFS {log_tag} -> {remote_pack} ({entries} entries, {:.1} MB)",
-                                bytes as f64 / (1024.0 * 1024.0)
+                                "synced standard EROFS {log_tag} -> {remote_pack} ({entries} entries, {:.1} MB verified)",
+                                sent_bytes as f64 / (1024.0 * 1024.0)
                             ));
-                        }
-                        Ok(out) => {
-                            let err = format!("推送 rootfs.erofs 失败: {}", out.trim());
-                            engine.push_log(format!("[ERROR] {err}"));
-                            upload_err = Some(err);
                         }
                         Err(e) => {
                             let err = format!("推送 rootfs.erofs 失败: {e}");
@@ -4086,6 +4083,161 @@ impl OhosInstallerEngine {
         (tx, handle)
     }
 
+    /// Push a potentially >4 GiB file (such as `rootfs.erofs`) into the target bundle's
+    /// sandbox via `hdc file send`. HarmonyOS `hdcd` truncates single `file send` transfers
+    /// above ~3.6–4 GiB without returning `[Fail]`, so files > 512 MiB are streamed in
+    /// 512 MiB slices, appended remotely via `cat`, and verified against exact byte size.
+    fn push_large_file_chunked(
+        &self,
+        addr: &str,
+        bundle: &str,
+        local_path: &Path,
+        remote_path: &str,
+    ) -> Result<u64, String> {
+        use std::io::{Read, Write};
+        const CHUNK_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB per hdc file send
+
+        let total_len = fs::metadata(local_path)
+            .map_err(|e| format!("stat {}: {e}", local_path.display()))?
+            .len();
+
+        let verify_remote_size = |expected: u64| -> Result<(), String> {
+            let out = self.run_hdc(
+                Some(addr),
+                &[
+                    "shell",
+                    "-b",
+                    bundle,
+                    &format!("wc -c < '{remote_path}' 2>/dev/null || echo 0"),
+                ],
+            )?;
+            let actual: u64 = out
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            if actual != expected {
+                return Err(format!(
+                    "远端文件大小校验失败 ({remote_path}): 期望 {expected} 字节，实际 {actual} 字节"
+                ));
+            }
+            Ok(())
+        };
+
+        if total_len <= CHUNK_BYTES {
+            let local_str = local_path.to_string_lossy().to_string();
+            let out = self.run_hdc(
+                Some(addr),
+                &["file", "send", "-b", bundle, &local_str, remote_path],
+            )?;
+            if out.contains("[Fail]") {
+                return Err(out.trim().to_string());
+            }
+            verify_remote_size(total_len)?;
+            return Ok(total_len);
+        }
+
+        let num_chunks = total_len.div_ceil(CHUNK_BYTES);
+        self.push_log(format!(
+            "分片传输大文件 {} ({:.2} GB, 共 {num_chunks} 片 × 512 MB) -> {remote_path}",
+            local_path.display(),
+            total_len as f64 / (1024.0 * 1024.0 * 1024.0)
+        ));
+
+        let remote_part = format!("{remote_path}.part");
+        let _ = self.run_hdc(
+            Some(addr),
+            &[
+                "shell",
+                "-b",
+                bundle,
+                &format!("rm -f '{remote_path}' '{remote_part}'"),
+            ],
+        );
+
+        let local_chunk = local_path.with_extension("erofs.chunk.tmp");
+        let mut src = fs::File::open(local_path)
+            .map_err(|e| format!("open {}: {e}", local_path.display()))?;
+        let mut buf = vec![0u8; 4 * 1024 * 1024];
+        let mut remaining = total_len;
+        let mut chunk_idx = 0u64;
+
+        let res: Result<(), String> = (|| {
+            while remaining > 0 {
+                chunk_idx += 1;
+                let want = remaining.min(CHUNK_BYTES);
+                {
+                    let mut dst = fs::File::create(&local_chunk)
+                        .map_err(|e| format!("create chunk {}: {e}", local_chunk.display()))?;
+                    let mut copied = 0u64;
+                    while copied < want {
+                        let to_read = (want - copied).min(buf.len() as u64) as usize;
+                        let n = src
+                            .read(&mut buf[..to_read])
+                            .map_err(|e| format!("read {}: {e}", local_path.display()))?;
+                        if n == 0 {
+                            return Err(format!(
+                                "unexpected EOF in {} at chunk {chunk_idx}",
+                                local_path.display()
+                            ));
+                        }
+                        dst.write_all(&buf[..n])
+                            .map_err(|e| format!("write chunk {chunk_idx}: {e}"))?;
+                        copied += n as u64;
+                    }
+                    dst.flush().map_err(|e| format!("flush chunk {chunk_idx}: {e}"))?;
+                }
+                let local_chunk_str = local_chunk.to_string_lossy().to_string();
+                let send_out = self.run_hdc(
+                    Some(addr),
+                    &["file", "send", "-b", bundle, &local_chunk_str, &remote_part],
+                )?;
+                let _ = fs::remove_file(&local_chunk);
+                if send_out.contains("[Fail]") {
+                    return Err(format!("chunk {chunk_idx}/{num_chunks}: {}", send_out.trim()));
+                }
+                let seek_mb = (chunk_idx - 1) * (CHUNK_BYTES / (1024 * 1024));
+                // Note: HarmonyOS SELinux denies `O_APPEND` (`>>`) and `rename`/`mv` on
+                // debug_hap paths, while `rm -f` + `dd conv=notrunc seek=<MiB>` succeeds cleanly.
+                let append_cmd = format!(
+                    "dd if='{remote_part}' of='{remote_path}' bs=1048576 seek={seek_mb} conv=notrunc 2>&1 && rm -f '{remote_part}' && echo HM_CHUNK_OK"
+                );
+                let append_out = self.run_hdc(Some(addr), &["shell", "-b", bundle, &append_cmd])?;
+                if append_out.contains("[Fail]") || !append_out.contains("HM_CHUNK_OK") {
+                    return Err(format!(
+                        "append chunk {chunk_idx}/{num_chunks} failed: {}",
+                        append_out.trim()
+                    ));
+                }
+                remaining -= want;
+                if chunk_idx % 4 == 0 || remaining == 0 {
+                    self.push_log(format!(
+                        "已传输 rootfs.erofs 分片 {chunk_idx}/{num_chunks} ({:.2}/{:.2} GB)",
+                        (total_len - remaining) as f64 / (1024.0 * 1024.0 * 1024.0),
+                        total_len as f64 / (1024.0 * 1024.0 * 1024.0)
+                    ));
+                }
+            }
+            verify_remote_size(total_len)?;
+            Ok(())
+        })();
+
+        let _ = fs::remove_file(&local_chunk);
+        if res.is_err() {
+            let _ = self.run_hdc(
+                Some(addr),
+                &[
+                    "shell",
+                    "-b",
+                    bundle,
+                    &format!("rm -f '{remote_path}' '{remote_part}'"),
+                ],
+            );
+        }
+        res?;
+        Ok(total_len)
+    }
+
     /// Stream-sync `ios_root_dir` into `fun.oboard.harmonios`'s `data/storage/el2/base/files/ios-root`
     /// in 128 MiB tar shards (unpacking and deleting each shard immediately via `/bin/tar -xf`),
     /// avoiding any multi-GB `ios-root.tar` on disk and eliminating the ~100s first-boot unpack.
@@ -4105,16 +4257,8 @@ impl OhosInstallerEngine {
         let shard_str = shard_path.to_string_lossy().to_string();
         if is_erofs {
             let remote_erofs = format!("{active_root_dev}/rootfs.erofs");
-            let send_out = self.run_hdc(
-                Some(addr),
-                &["file", "send", "-b", bundle, &shard_str, &remote_erofs],
-            )?;
-            if send_out.contains("[Fail]") {
-                return Err(format!(
-                    "推送 EROFS 只读镜像 (rootfs.erofs) 失败: {}",
-                    send_out.trim()
-                ));
-            }
+            self.push_large_file_chunked(addr, bundle, shard_path, &remote_erofs)
+                .map_err(|e| format!("推送 EROFS 只读镜像 (rootfs.erofs) 失败: {e}"))?;
             return Ok(());
         }
         let remote_shard = "data/storage/el2/base/files/.ios-root-shard.tar";
