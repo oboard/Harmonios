@@ -3077,6 +3077,10 @@ impl MachHub {
                 name.to_string(),
                 NativeServiceKind::Parked,
             )),
+            // SVAS preference requests require a value or an error. The generic
+            // parked reply supplies neither, trapping the Settings continuation.
+            // Let launchd resolve this domain or report an unavailable service.
+            _ if name.starts_with("com.apple.assistant.domain.system.settings.") => None,
             _ if name.starts_with("com.apple.assistant.") => {
                 Some((name.to_string(), NativeServiceKind::Parked))
             }
