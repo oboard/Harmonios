@@ -1289,3 +1289,106 @@ fn no_senders_honors_sync_cancellation_and_client_exit() {
     hub.unregister_process(client.pid);
     assert!(owner.vpm_inbox.pop_matching(&owner.ports, notify).is_some());
 }
+
+#[test]
+fn parked_service_interrupts_async_nsxpc_and_replies_to_mig() {
+    let hub = Arc::new(MachHub::new());
+    let mut launchd_vm = FakeVm::new();
+    let mut client_vm = FakeVm::new();
+    let launchd = make_virtual_process(1, hub.clone(), &mut launchd_vm);
+    let client = make_virtual_process(49, hub.clone(), &mut client_vm);
+
+    let _launchd_recv = hub
+        .check_in_service(&launchd, "com.apple.xpc.launchd.parked_nsxpc_test")
+        .expect("launchd check_in");
+    let to_launchd = hub
+        .lookup_service(&client, "com.apple.xpc.launchd.parked_nsxpc_test")
+        .expect("client->launchd");
+
+    // 1. Lookup a parked service (`com.apple.uiintelligencesupport.agent`).
+    let lookup_reply = client.ports.construct(0).unwrap();
+    let mut req_buf = [0u8; 256];
+    let mut lb = crate::xpc::XpcReplyBuilder::new_simple(&mut req_buf, lookup_reply).unwrap();
+    lb.put_string(b"name", b"com.apple.uiintelligencesupport.agent")
+        .unwrap();
+    lb.put_uint64(b"routine", 207).unwrap();
+    let req_len = lb.finish().unwrap();
+    write_u32(&mut req_buf, 0, 0x1513);
+    write_u32(&mut req_buf, 8, to_launchd);
+    write_u32(&mut req_buf, 12, lookup_reply);
+    write_u32(&mut req_buf, 20, 0x4000_0324);
+    client_vm.mem[0x200..0x200 + req_len].copy_from_slice(&req_buf[..req_len]);
+    assert_eq!(
+        hub.try_route_send_with_mode(&client, 0x200, req_len, &[], None, true),
+        Some(0)
+    );
+    let reply = client
+        .vpm_inbox
+        .pop_matching(&client.ports, lookup_reply)
+        .unwrap();
+    let parked_svc = read_u32(&reply.bytes, 28);
+    assert_ne!(parked_svc, 0);
+
+    // 2. Perform `w00t` handshake with conn_port (desc 0) + client_event_recv (desc 1).
+    let conn_port = client.ports.construct(0x10).unwrap();
+    let client_event_recv = client.ports.construct(0).unwrap();
+    let w00t_addr = 0x500usize;
+    write_u32(&mut client_vm.mem, w00t_addr, 0x8000_0013);
+    write_u32(&mut client_vm.mem, w00t_addr + 4, 52);
+    write_u32(&mut client_vm.mem, w00t_addr + 8, parked_svc);
+    write_u32(&mut client_vm.mem, w00t_addr + 20, 0x7730_3074);
+    write_u32(&mut client_vm.mem, w00t_addr + 24, 2);
+    write_u32(&mut client_vm.mem, w00t_addr + 28, conn_port);
+    client_vm.mem[w00t_addr + 38] = MACH_MSG_TYPE_MOVE_RECEIVE as u8;
+    client_vm.mem[w00t_addr + 39] = MACH_MSG_PORT_DESCRIPTOR;
+    write_u32(&mut client_vm.mem, w00t_addr + 40, client_event_recv);
+    client_vm.mem[w00t_addr + 50] = MACH_MSG_TYPE_MAKE_SEND as u8;
+    client_vm.mem[w00t_addr + 51] = MACH_MSG_PORT_DESCRIPTOR;
+    assert_eq!(
+        hub.try_route_send_with_mode(&client, w00t_addr as u64, 52, &[], None, true),
+        Some(0)
+    );
+
+    // 3. Send async NSXPC message (`reply_port == 0`, contains `proxynum`) -> must trigger
+    //    `MACH_NOTIFY_NO_SENDERS` (70) on `client_event_recv`.
+    let mut nsxpc_buf = [0u8; 128];
+    let mut nb = crate::xpc::XpcReplyBuilder::new_simple(&mut nsxpc_buf, 0).unwrap();
+    nb.put_uint64(b"f", 0x21).unwrap();
+    nb.put_uint64(b"proxynum", 1).unwrap();
+    nb.put_uint64(b"sequence", 1).unwrap();
+    let nsxpc_len = nb.finish().unwrap();
+    write_u32(&mut nsxpc_buf, 0, 0x0013);
+    write_u32(&mut nsxpc_buf, 8, conn_port);
+    write_u32(&mut nsxpc_buf, 12, 0);
+    write_u32(&mut nsxpc_buf, 20, 0x1000_0000);
+    client_vm.mem[0x700..0x700 + nsxpc_len].copy_from_slice(&nsxpc_buf[..nsxpc_len]);
+    assert_eq!(
+        hub.try_route_send_with_mode(&client, 0x700, nsxpc_len, &[], None, true),
+        Some(0)
+    );
+    let ev_msg = client
+        .vpm_inbox
+        .pop_matching(&client.ports, client_event_recv)
+        .expect("async NSXPC on parked service must deliver MACH_NOTIFY_NO_SENDERS");
+    assert_eq!(read_u32(&ev_msg.bytes, 20), 70);
+
+    // 4. Send sync MIG request (`msg_id = 1234`, `reply_port != 0`) -> must return 36-byte MIG error.
+    let mig_reply_port = client.ports.construct(0).unwrap();
+    let mig_addr = 0x900usize;
+    write_u32(&mut client_vm.mem, mig_addr, 0x1513);
+    write_u32(&mut client_vm.mem, mig_addr + 4, 24);
+    write_u32(&mut client_vm.mem, mig_addr + 8, parked_svc);
+    write_u32(&mut client_vm.mem, mig_addr + 12, mig_reply_port);
+    write_u32(&mut client_vm.mem, mig_addr + 20, 1234);
+    assert_eq!(
+        hub.try_route_send_with_mode(&client, mig_addr as u64, 24, &[], None, true),
+        Some(0)
+    );
+    let mig_reply = client
+        .vpm_inbox
+        .pop_matching(&client.ports, mig_reply_port)
+        .expect("MIG request on parked service must receive MIG error reply");
+    assert_eq!(mig_reply.bytes.len(), 36);
+    assert_eq!(read_u32(&mig_reply.bytes, 20), 1334);
+    assert_eq!(read_u32(&mig_reply.bytes, 32), 5);
+}

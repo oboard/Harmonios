@@ -291,6 +291,11 @@ struct HubState {
     parked_ports: HashSet<GlobalPortId>,
     /// Native in-process service handler kind associated with each parked/native port.
     native_port_kinds: FxHashMap<GlobalPortId, NativeServiceKind>,
+    /// Client-side event receive port (descriptor 1 of XPC `w00t` handshake) for
+    /// parked connection ports, used to deliver `MACH_NOTIFY_NO_SENDERS` (70) when
+    /// an async `NSXPCConnection` RPC (`reply_port == 0`) arrives so callers receive
+    /// `XPC_ERROR_CONNECTION_INTERRUPTED` instead of hanging forever.
+    parked_client_event_ports: FxHashMap<GlobalPortId, u32>,
     /// Multi-process proxy ports resolved through `hub.sock`, mapping local
     /// `GlobalPortId` -> `(remote_pid, service_name)`.
     remote_services: FxHashMap<GlobalPortId, (u32, String)>,
@@ -1567,6 +1572,7 @@ impl MachHub {
             state.memory_entries.remove(&id);
             state.parked_ports.remove(&id);
             state.native_port_kinds.remove(&id);
+            state.parked_client_event_ports.remove(&id);
             state.parked_services.retain(|_, v| *v != id);
             if let Some(surf_id) = state.iosurface_ports.remove(&id) {
                 released_surfaces.push(surf_id);
@@ -3916,13 +3922,11 @@ impl MachHub {
                 && complex
                 && bytes.len() >= 40
             {
-                let desc_count = if msg_id == 0x2d50 {
-                    read_u32(&bytes, 24).min(8) as usize
-                } else {
-                    1
-                };
+                let desc_count = read_u32(&bytes, 24).min(8) as usize;
                 let mut off = 28usize;
                 let mut fh_mem: Option<(u64, u64)> = None;
+                let mut created_conn_gid: Option<GlobalPortId> = None;
+                let mut client_event_port: u32 = 0;
                 for di in 0..desc_count {
                     if off + 12 > bytes.len() {
                         break;
@@ -3946,6 +3950,7 @@ impl MachHub {
                             let _ = sender.ports.revoke_receive_keep_send(conn_port);
                         }
                         let conn_gid = self.alloc_global_id();
+                        created_conn_gid = Some(conn_gid);
                         let kept_send = sender.ports.has_send(conn_port);
                         state.ports.insert(
                             conn_gid,
@@ -3986,6 +3991,19 @@ impl MachHub {
                                 },
                             );
                         }
+                    } else if (msg_id == 0x7730_3074 || msg_id == 0x7749_4e74)
+                        && desc_type == MACH_MSG_PORT_DESCRIPTOR
+                        && matches!(
+                            desc_disp,
+                            MACH_MSG_TYPE_MAKE_SEND
+                                | MACH_MSG_TYPE_COPY_SEND
+                                | MACH_MSG_TYPE_MOVE_SEND
+                        )
+                        && conn_port != 0
+                        && client_event_port == 0
+                        && sender.ports.has_receive(conn_port)
+                    {
+                        client_event_port = conn_port;
                     }
                     match desc_type {
                         MACH_MSG_PORT_DESCRIPTOR => off += 12,
@@ -3994,6 +4012,13 @@ impl MachHub {
                         | MACH_MSG_OOL_VOLATILE_DESCRIPTOR
                         | MACH_MSG_OOL_PORTS_DESCRIPTOR => off += 16,
                         _ => break,
+                    }
+                }
+                if svc_kind == NativeServiceKind::Parked && client_event_port != 0 {
+                    if let Some(conn_gid) = created_conn_gid {
+                        state
+                            .parked_client_event_ports
+                            .insert(conn_gid, client_event_port);
                     }
                 }
                 drop(state);
@@ -4424,40 +4449,93 @@ impl MachHub {
                                 );
                             }
                         }
-                    } else if reply_port != 0 {
-                        let is_nsxpc = Self::extract_xpc_payload(&bytes, complex)
+                    } else {
+                        let inline_payload = Self::extract_xpc_payload(&bytes, complex);
+                        let ool_payload = if inline_payload.is_none() {
+                            pre_ool_payloads.iter().find(|buf| {
+                                buf.len() >= 4
+                                    && read_u32(buf, 0) == crate::xpc::XPC_MAGIC
+                            })
+                        } else {
+                            None
+                        };
+                        let xpc_payload = inline_payload
+                            .or_else(|| ool_payload.map(|v| v.as_slice()));
+                        let is_nsxpc = xpc_payload
                             .and_then(crate::xpc::XpcDecoder::parse_root)
                             .is_some_and(|r| {
                                 crate::xpc::XpcDecoder::dictionary_get(r, b"proxynum").is_some()
                                     || crate::xpc::XpcDecoder::dictionary_get(r, b"root").is_some()
                             });
-                        if is_nsxpc {
-                            // NSXPCConnection expects a `root` bplist17 payload; replying with
-                            // an empty XPC dict `{}` causes `-[NSXPCDecoder beginReadingFromXPCObject:]`
-                            // to throw `NSInvalidArgumentException`. Sending `MACH_NOTIFY_SEND_ONCE`
-                            // delivers a clean `NSXPCConnectionInterrupted` error instead.
-                            let _ = crate::darwin::xpc::enqueue_kernel_notification(
-                                sender,
-                                reply_port,
-                                71,
-                                None,
-                            );
-                            parked_handled = true;
-                        } else {
-                            let mut reply_buf = [0u8; 128];
-                            if let Some(mut builder) =
-                                crate::xpc::XpcReplyBuilder::new_simple(&mut reply_buf, reply_port)
-                            {
-                                builder.set_message_id(0x2000_0000);
-                                if let Some(len) = builder.finish() {
-                                    parked_handled = true;
-                                    Self::queue_parked_xpc_reply(
-                                        sender,
-                                        reply_port,
-                                        reply_buf[..len].to_vec(),
-                                        0,
-                                    );
+                        if reply_port != 0 {
+                            if is_nsxpc {
+                                // NSXPCConnection expects a `root` bplist17 payload; replying with
+                                // an empty XPC dict `{}` causes `-[NSXPCDecoder beginReadingFromXPCObject:]`
+                                // to throw `NSInvalidArgumentException`. Sending `MACH_NOTIFY_SEND_ONCE`
+                                // delivers a clean `NSXPCConnectionInterrupted` error instead.
+                                let _ = crate::darwin::xpc::enqueue_kernel_notification(
+                                    sender,
+                                    reply_port,
+                                    71,
+                                    None,
+                                );
+                                parked_handled = true;
+                            } else if msg_id != 0 && msg_id < 0x1000_0000 {
+                                // Synchronous MIG RPC (e.g. `com.apple.FSEvents` or
+                                // `com.apple.PowerManagement.control`): return a 36-byte MIG
+                                // error reply (`RetCode = KERN_FAILURE`) rather than a bogus
+                                // `0x2000_0000` XPC dictionary.
+                                let mut mig_reply = [0u8; 36];
+                                mig_reply[0..4].copy_from_slice(&0x1200u32.to_le_bytes());
+                                mig_reply[4..8].copy_from_slice(&36u32.to_le_bytes());
+                                mig_reply[12..16].copy_from_slice(&reply_port.to_le_bytes());
+                                mig_reply[20..24]
+                                    .copy_from_slice(&msg_id.wrapping_add(100).to_le_bytes());
+                                mig_reply[24..32].copy_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0]);
+                                mig_reply[32..36].copy_from_slice(&5u32.to_le_bytes());
+                                parked_handled = Self::queue_parked_xpc_reply(
+                                    sender,
+                                    reply_port,
+                                    mig_reply.to_vec(),
+                                    0,
+                                );
+                            } else {
+                                let mut reply_buf = [0u8; 128];
+                                if let Some(mut builder) =
+                                    crate::xpc::XpcReplyBuilder::new_simple(&mut reply_buf, reply_port)
+                                {
+                                    builder.set_message_id(0x2000_0000);
+                                    if let Some(len) = builder.finish() {
+                                        parked_handled = true;
+                                        Self::queue_parked_xpc_reply(
+                                            sender,
+                                            reply_port,
+                                            reply_buf[..len].to_vec(),
+                                            0,
+                                        );
+                                    }
                                 }
+                            }
+                        } else if is_nsxpc {
+                            // Async `NSXPCConnection` calls carry `reply_port == 0` and wait
+                            // for a peer reply on `client_event_recv` (or connection interruption).
+                            // Deliver `MACH_NOTIFY_NO_SENDERS` (70) to the connection's client
+                            // event receive port so `libxpc` raises `XPC_ERROR_CONNECTION_INTERRUPTED`
+                            // and unblocks pending reply/error handlers instead of hanging forever.
+                            let client_ev = {
+                                let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                st.parked_client_event_ports
+                                    .remove(&remote_binding.global_id)
+                            };
+                            if let Some(ev_port) = client_ev {
+                                let count = sender.ports.mscount(ev_port).unwrap_or(1).max(1);
+                                let _ = sender.ports.take_no_senders(ev_port, ev_port);
+                                parked_handled = crate::darwin::xpc::enqueue_kernel_notification(
+                                    sender,
+                                    ev_port,
+                                    70,
+                                    Some(count),
+                                );
                             }
                         }
                     }

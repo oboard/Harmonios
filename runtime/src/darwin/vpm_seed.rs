@@ -1459,25 +1459,6 @@ systemusers:*:299:mobile\n",
             mobile_gp_changed = true;
         }
     }
-    let has_keyboards = mobile_gp
-        .get("AppleKeyboards")
-        .and_then(plist::Value::as_array)
-        .map(|a| !a.is_empty())
-        .unwrap_or(false);
-    if !has_keyboards {
-        mobile_gp.insert(
-            "AppleKeyboards".into(),
-            plist::Value::Array(vec![
-                plist::Value::String("en_US".into()),
-                plist::Value::String("emoji@sw=Emoji".into()),
-            ]),
-        );
-        mobile_gp.insert(
-            "AppleKeyboardsExpanded".into(),
-            plist::Value::Integer(1.into()),
-        );
-        mobile_gp_changed = true;
-    }
     let buddy_lang = mobile_gp
         .get("AppleLanguages")
         .and_then(plist::Value::as_array)
@@ -1490,6 +1471,64 @@ systemusers:*:299:mobile\n",
         .and_then(plist::Value::as_string)
         .map(str::to_string)
         .unwrap_or_else(|| "en_US".to_string());
+    let preferred_extra_kb: Option<&str> = if buddy_lang.starts_with("zh-Hans")
+        || buddy_locale.starts_with("zh_CN")
+        || buddy_locale.starts_with("zh-Hans")
+    {
+        Some("zh_Hans-Pinyin@sw=Pinyin-Simplified;hw=Automatic")
+    } else if buddy_lang.starts_with("zh-Hant")
+        || buddy_locale.starts_with("zh_TW")
+        || buddy_locale.starts_with("zh_HK")
+        || buddy_locale.starts_with("zh-Hant")
+    {
+        Some("zh_Hant-Pinyin@sw=Pinyin-Traditional;hw=Automatic")
+    } else {
+        None
+    };
+    let existing_kbs: Vec<String> = mobile_gp
+        .get("AppleKeyboards")
+        .and_then(plist::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_string().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if existing_kbs.is_empty() {
+        let mut kbs: Vec<plist::Value> = Vec::new();
+        if let Some(extra) = preferred_extra_kb {
+            kbs.push(plist::Value::String(extra.into()));
+        }
+        kbs.push(plist::Value::String("en_US@sw=QWERTY;hw=Automatic".into()));
+        kbs.push(plist::Value::String("emoji@sw=Emoji".into()));
+        mobile_gp.insert("AppleKeyboards".into(), plist::Value::Array(kbs));
+        mobile_gp.insert(
+            "AppleKeyboardsExpanded".into(),
+            plist::Value::Integer(1.into()),
+        );
+        mobile_gp_changed = true;
+    } else if let Some(extra) = preferred_extra_kb {
+        // Upgrade earlier default-only ["en_US", "emoji@sw=Emoji"] seeds on Chinese
+        // locales so Simplified/Traditional Pinyin is available out of the box.
+        let is_legacy_en_only = existing_kbs.len() == 2
+            && existing_kbs[0].starts_with("en_US")
+            && existing_kbs[1] == "emoji@sw=Emoji";
+        if is_legacy_en_only {
+            mobile_gp.insert(
+                "AppleKeyboards".into(),
+                plist::Value::Array(vec![
+                    plist::Value::String(extra.into()),
+                    plist::Value::String("en_US@sw=QWERTY;hw=Automatic".into()),
+                    plist::Value::String("emoji@sw=Emoji".into()),
+                ]),
+            );
+            mobile_gp.insert(
+                "AppleKeyboardsExpanded".into(),
+                plist::Value::Integer(1.into()),
+            );
+            mobile_gp_changed = true;
+        }
+    }
     if mobile_gp_changed {
         let _ = plist::Value::Dictionary(mobile_gp).to_file_binary(&mobile_gp_path);
     }
@@ -1620,26 +1659,27 @@ systemusers:*:299:mobile\n",
         }
     }
 
-    // 7b. Enable iOS AssistiveTouch by default when absent so users can always
-    // return to the Home Screen / invoke Control Center without fighting host gestures.
+    // 7b. Disable iOS built-in AssistiveTouch when it was previously auto-seeded
+    // by Harmonios (`AssistiveTouchEnabledByiTunes == true`). Harmonios now
+    // renders its own zero-slot ArkUI AssistiveTouch floating ball, reclaiming
+    // `assistivetouchd`'s VA slot and RAM while still respecting manual user
+    // toggles in iOS Settings.
     let ax_plist = mobile_prefs.join("com.apple.Accessibility.plist");
-    let mut ax_dict = plist::Value::from_file(&ax_plist)
-        .ok()
-        .and_then(plist::Value::into_dictionary)
-        .unwrap_or_default();
-    let mut ax_changed = false;
-    for key in [
-        "AssistiveTouchEnabled",
-        "AssistiveTouchEnabledByiTunes",
-        "AssistiveTouchUIEnabled",
-    ] {
-        if !ax_dict.contains_key(key) {
-            ax_dict.insert(key.into(), plist::Value::Boolean(true));
-            ax_changed = true;
+    if let Ok(plist::Value::Dictionary(mut ax_dict)) = plist::Value::from_file(&ax_plist) {
+        let was_auto_seeded = ax_dict
+            .get("AssistiveTouchEnabledByiTunes")
+            .and_then(plist::Value::as_boolean)
+            .unwrap_or(false);
+        if was_auto_seeded {
+            for key in [
+                "AssistiveTouchEnabled",
+                "AssistiveTouchEnabledByiTunes",
+                "AssistiveTouchUIEnabled",
+            ] {
+                ax_dict.insert(key.into(), plist::Value::Boolean(false));
+            }
+            let _ = plist::Value::Dictionary(ax_dict).to_file_binary(&ax_plist);
         }
-    }
-    if ax_changed {
-        let _ = plist::Value::Dictionary(ax_dict).to_file_binary(&ax_plist);
     }
 
     // 7c. Move optional auto-removable wallpaper proxy apps out of `/Applications`

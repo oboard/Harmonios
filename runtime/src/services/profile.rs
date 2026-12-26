@@ -130,7 +130,10 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         id: "distnoted",
         tier: 2,
         env_var: "HM_NATIVE_DISTNOTED",
-        default_enabled: true,
+        // Keep real distnoted: TextInput (kbd), InputUI, pasted, and Spotlight
+        // exchange distributed notifications (e.g. keyboard/input-mode/pasteboard
+        // state changes) that break when distnoted is parked.
+        default_enabled: false,
         route: NativeServiceRoute::Parked,
         canonical_service: "com.apple.distributed_notifications@1v3",
         mach_services: &[
@@ -180,7 +183,10 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         id: "tccd",
         tier: 2,
         env_var: "HM_NATIVE_TCCD",
-        default_enabled: true,
+        // Keep real tccd: pasted (UIPasteboard) and UIKit synchronously query
+        // com.apple.tccd for kTCCServicePasteboard authorization when opening
+        // the edit menu / Paste action; empty parked replies stall/deny paste.
+        default_enabled: false,
         route: NativeServiceRoute::Parked,
         canonical_service: "com.apple.tccd",
         mach_services: &["com.apple.tccd", "com.apple.tccd.system"],
@@ -243,7 +249,7 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         id: "mobiletimerd",
         tier: 2,
         env_var: "HM_NATIVE_MOBILETIMERD",
-        default_enabled: true,
+        default_enabled: false,
         route: NativeServiceRoute::Parked,
         canonical_service: "com.apple.MobileTimer.alarmserver",
         mach_services: &[
@@ -283,7 +289,10 @@ pub const NATIVE_SERVICE_PROFILES: &[NativeServiceSpec] = &[
         id: "appprotectiond",
         tier: 2,
         env_var: "HM_NATIVE_APPPROTECTIOND",
-        default_enabled: true,
+        // Keep real appprotectiond: iOS 27 Spotlight, InputUI, and UIKit query
+        // com.apple.appprotectiond.* over NSXPCConnection for app-lock/visibility
+        // checks during text input and edit menu presentation.
+        default_enabled: false,
         route: NativeServiceRoute::Parked,
         canonical_service: "com.apple.appprotectiond.read",
         mach_services: &[
@@ -309,10 +318,16 @@ pub fn legacy_tier1_override() -> bool {
 }
 
 /// Evaluate whether a given `NativeServiceSpec` is currently enabled.
-/// Priority: explicit `HM_NATIVE_<ID>` env var > legacy tier1 override (for tier 1) > `default_enabled`.
+/// Priority: explicit `HM_NATIVE_<ID>` env var > watchOS guard > legacy tier1 override (for tier 1) > `default_enabled`.
 pub fn is_spec_enabled(spec: &NativeServiceSpec) -> bool {
     if let Ok(val) = std::env::var(spec.env_var) {
         return !matches!(val.trim(), "0" | "false" | "off" | "no" | "FALSE");
+    }
+    // On watchOS, Carousel (BulletinDistributorGizmo -> NanoRegistry) blocks its
+    // main thread synchronously on `com.apple.nano.nanoregistry.paireddeviceregistry`,
+    // so `nanoregistryd` must run natively on watchOS while remaining parked on iOS.
+    if spec.id == "nanoregistry" && crate::darwin::sysctl::is_watchos() {
+        return false;
     }
     if spec.tier == 1 && LEGACY_TIER1_OVERRIDE.load(Ordering::Acquire) {
         return true;

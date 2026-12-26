@@ -3437,7 +3437,6 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.dasd",
         "com.apple.iconservices.iconservicesagent",
         "com.apple.pluginkit.pkd",
-        "com.apple.assistivetouchd",
         // Guaranteed-every-boot SpringBoard sync-XPC dependencies: launch in
         // parallel at t=1.8s across all 12 cores instead of serially blocking
         // SpringBoard for ~15s (zero extra VA slots or RAM).
@@ -3470,7 +3469,6 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.lsd",
         "com.apple.iconservices.iconservicesagent",
         "com.apple.pluginkit.pkd",
-        "com.apple.assistivetouchd",
         "com.apple.PosterBoard",
         "com.apple.distnoted.xpc.daemon",
         "com.apple.powerd",
