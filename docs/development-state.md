@@ -135,6 +135,13 @@
     - **启动耗时与 `SpringBoard` 尾段**：`SpringBoard` 因残余名义指针陷入（`dfReq=4.28M`，主要在 `libobjc` `0x610042254c`/`0x6100432028` 与 `libswiftCore` `0x6101c7009c`/`0x6101c70130`）导致冷启耗时拉长，并在 `SwiftUI` 尾段 `0x1c57e98`（`ldur x8, [x16, #-0x10]`，`x16=0x10`，紧随 `NSInvalidArgumentException: -[NSXPCDecoder beginReadingFromXPCObject:]`）触发最后 1 处崩溃，尚未达到 `BOOT_READY`。
     - **后续三项精准优化**：① `HmDataPager` Shared-`__TEXT` 启用 `ShareableDataConst` 只读共享页 + `memfd` 去重（将 `RssAnon`/`VmSwap` 压回 `< 1 GB`）；② `shared_text_aot.rs` 预留 `iossystm` overlay VA（解除 `SessionCore`/`liveactivitiesd` 碰撞）并补全 `0x6101c7009c`/`0x610042254c` AOT 重写；③ 定位 `NSXPCDecoder` 空 payload 根因使 `SpringBoard` 达成 `BOOT_READY` 后实测 100+ 并发 App。
 
+### 2026-12-26 Pura X Max 上的 Duo 窗口适配
+
+- **问题**：Duo 面板方向变化会触发显示服务和桌面的重启。HOP-AL00 上曾在内外屏切换后出现黑屏和桌面进程反复退出。
+- **处理**：只在系统识别为可折叠的 HOP-AL00 上为 Duo 保留启动面板。半折叠启动选择内屏。窗口可用面积变化时，以来宾帧方向和启动面板比例居中缩放同一个 XComponent。WebView 位置和尺寸按来宾点换算到宿主 vp。其他设备沿用原有铰链和面板处理。
+- **限制**：跨方向会保留黑边，切换内外屏不会让 iOS 重新排布为另一套逻辑分辨率，也不在这个兼容路径中实时模拟折痕。
+- **验证**：`node --experimental-strip-types --test tests/duo_viewport.mjs`（Node 22.6+）检查型号门控、窗口往返、两套来宾尺寸、旋转和网页边缘。7 项通过。实体开合、触控和 WebView 仍需在目标机验证。
+
 ### 2026-12-25 主模拟器（iOS 27.3 `24C69` / `v1001415`）性能优化实测（线程 `-29.1%`、匿名内存 `-26.5%`、热启 `-11.8%`）与 iPhone Duo `2853×2007 @3x` 真展开验证
 
 - **真机验证环境**：`MRT-AL10`（`10.0.0.140:37269`），完整运行环境重建后部署 `v1001415`（`hmruntime payloadSha256=2dff648a3d29749d`、`harmonios payloadSha256=f32255c49169f288`）。

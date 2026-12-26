@@ -42,12 +42,6 @@ export interface DuoCreaseRectPt {
   height: number;
 }
 
-export interface DuoViewportRect {
-  width: number;
-  height: number;
-  scale: number;
-}
-
 export interface DuoHostCallbacks {
   onFoldAngleChange?: (angleDeg: number, posture: number) => void;
   onFoldStatusChange?: (posture: number) => void;
@@ -180,28 +174,6 @@ export function queryCreaseRectsGuestPt(
   } catch (_) {
     return [];
   }
-}
-
-export function computeDuoViewport(
-  availW: number,
-  availH: number,
-  targetW: number,
-  targetH: number
-): DuoViewportRect {
-  const safeAvailW = Math.max(1, availW);
-  const safeAvailH = Math.max(1, availH);
-  if (targetW <= 0 || targetH <= 0) {
-    return { width: safeAvailW, height: safeAvailH, scale: 1 };
-  }
-  const scale = Math.min(safeAvailW / targetW, safeAvailH / targetH);
-  if (!Number.isFinite(scale) || scale <= 0) {
-    return { width: safeAvailW, height: safeAvailH, scale: 1 };
-  }
-  return {
-    width: Math.max(1, targetW * scale),
-    height: Math.max(1, targetH * scale),
-    scale: scale,
-  };
 }
 
 export function portraitRotationForSize(physicalWidth: number, physicalHeight: number): SensorRotation {
