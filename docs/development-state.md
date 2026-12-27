@@ -1,3 +1,21 @@
+### 2026-12-27 安装器接入 Apple TV 4K（完整 OTA `.aea`）与 HomeView（`.ipsw`）内置下载及端侧解包（仅单测与构建验证）
+
+- **改动内容**：
+  1. **镜像目录与在线获取**（[IpswCatalog.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/IpswCatalog.ets)）：
+     - 为 `SUPPORTED_IPSW_RULES` 与 `IPSW_DEVICE_PRESETS` 新增 `HomeAccessory17,1`（HomeView 27+）与 `AppleTV14,1`（tvOS 27+ 完整 OTA）。
+     - **HomeView**：复用 `https://api.ipsw.me/v4/device/HomeAccessory17,1?type=ipsw` 实时拉取官方 `.ipsw`（并内置 `27.3 24V669` 与 `27.3.1 24V690` 离线回退，与 iDroid `Device.java` 对齐）。
+     - **Apple TV 4K**：因 Apple 仅发布完整 OTA `.aea` 而不提供 `.ipsw`，新增 `fetchTvosFullOtaFromAppleDb` 从 `api.appledb.dev/ios/tvOS/main.json` + `tvOS;<build>.json` 拉取无 `prerequisiteBuild` 的完整 OTA `.aea`（并内置 `27.3 24K312` 与 `27.3.1 24K330` 离线回退）。
+  2. **下载器与安装器 UI**（[IpswDownloader.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/model/IpswDownloader.ets)、[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)、[IpswDownloadPanel.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/components/IpswDownloadPanel.ets)）：
+     - 移除 `Index.ets` 中针对 `isTvGuest` 屏蔽在线下载面板与版本选择器的特判，使 Apple TV 4K 与 HomeView 均支持多连接断点续传下载、切换版本、外部下载/复制链接以及本地导入（tvOS 本地选择器同时放行 `.ipsw` 与 `.aea`）。
+     - `IpswDownloader` 新增 `.aea` 完整性校验（文件大小 + `AEA1` 文件头魔数）。
+  3. **端侧原生 `.aea` 完整 OTA 解包**（[lzraven.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/lzraven.rs)、[ota_aea.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ota_aea.rs)、[ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs)、[mod.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/mod.rs)）：
+     - 参照 `external_refs/iDroid/tools/fwprep/{lzraven,aar.go,ota.go}` 移植纯 Rust `LZRaven` 解码器、`AA01`/`YAA1` Apple Archive 流式解析器与 `pbzm` 分块读取器，复用已有 `AeaRandomAccess` 按 `AEA1` 魔数识别（兼容 `/proc/self/fd/N`）并接入 `validate_tv_firmware`、`build_unified_environment_from_ipsw_streaming_impl` 与 `rebuild_ioscache_from_ipsw`。
+- **验证证据（未做真机下载、打包部署与实机启动验证）**：
+  - Apple CDN 实时 `HTTP 200` `HEAD` 校验：`HomeAccessory17,1` `27.3 24V669`（`8,534,079,936` B）与 `AppleTV14,1` `27.3 24K312`（`4,966,055,936` B，确认 `AEA1` profile 1 + `wkms` FCS key 封装）；`api.ipsw.me` 返回 `HomeAccessory17,1` `27.3.1`/`27.3`；`api.appledb.dev` 返回 `tvOS 24K312`/`24K330` 完整 OTA。
+  - Rust 单测：`tools/converter` `lzraven` + `ota_aea` + `tv_firmware` + `combined_homeview` **8/8 passed**（含 `external_refs/iDroid` 全部 9 组真实 `.rav` 参考向量：`byte`/`noise`/`text`/`mixed`/`blocks`/`arm64`/`arm64-phase2`/`x86`/`both`）；`ohos-installer/rust` **7/7 passed**。
+  - ArkTS 构建：`ohos-installer` `hvigorw assembleHap` **BUILD SUCCESSFUL**。
+  - 真机部署时需通过 `ohos-installer/scripts/package_installer.sh` 重新交叉编译 `libhm_installer.so` 并签名安装，真机端侧完整下载/解包/启动待实测。
+
 ### 2026-12-27 移植 `tiann/iDroid` 核心性能优化（系统路径无锁缓存、`madvise`/`fcntl` 内核预读、`ulock_wake` 无锁空唤醒跳过与 `metal2vulkan` 管线/命令池优化）
 
 - **本轮从 `tiann/iDroid`（`#5179`、`#5198`、`#3663`、`#5020`）移植并经单测验证的 6 项性能优化**：
