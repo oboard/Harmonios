@@ -36,7 +36,9 @@ void *targetHandle = nullptr;
 void *runtimeHandle = nullptr;
 
 using SimTouchCFn = void (*)(uint32_t, uint32_t, float, float, uint64_t);
+using DuoTouchRectCFn = bool (*)(float *);
 std::atomic<SimTouchCFn> g_simTouchFn {nullptr};
+std::atomic<DuoTouchRectCFn> g_duoTouchRectFn {nullptr};
 std::atomic<uint64_t> g_xcSurfaceW {1272};
 std::atomic<uint64_t> g_xcSurfaceH {2860};
 int32_t g_xcFingerSlots[5] = {-1, -1, -1, -1, -1};
@@ -123,13 +125,23 @@ void OnXcDispatchTouchEvent(OH_NativeXComponent *component, void *window)
         const uint32_t phase = MapXcTouchPhase(type);
         const int32_t slot = AllocXcFingerSlot(id, phase == 0 || phase == 1);
         if (slot < 0) return;
-        const float nx = std::max(0.0f, std::min(1.0f, x / w));
-        const float ny = std::max(0.0f, std::min(1.0f, y / h));
+        float nx = std::max(0.0f, std::min(1.0f, x / w));
+        float ny = std::max(0.0f, std::min(1.0f, y / h));
+        if (auto rectFn = g_duoTouchRectFn.load(std::memory_order_acquire)) {
+            float rect[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+            if (rectFn(rect)) {
+                const float rw = std::max(0.01f, rect[2] - rect[0]);
+                const float rh = std::max(0.01f, rect[3] - rect[1]);
+                nx = std::max(0.0f, std::min(1.0f, (nx - rect[0]) / rw));
+                ny = std::max(0.0f, std::min(1.0f, (ny - rect[1]) / rh));
+            }
+        }
         // backboardd always receives portrait digitizer coordinates; when HarmonyOS
         // rotates the XComponent window into landscape (w > h), rotate touch back
         // 90 degrees into portrait digitizer space so hit-testing stays 1:1.
-        const float outX = (w > h) ? (1.0f - ny) : nx;
-        const float outY = (w > h) ? nx : ny;
+        const bool duoActive = g_duoTouchRectFn.load(std::memory_order_acquire) != nullptr;
+        const float outX = (!duoActive && w > h) ? (1.0f - ny) : nx;
+        const float outY = (!duoActive && w > h) ? nx : ny;
         touchFn(static_cast<uint32_t>(slot), phase, outX, outY, ts);
         if (phase == 2 || phase == 3) {
             ReleaseXcFingerSlot(slot);
@@ -381,6 +393,9 @@ napi_value Load(napi_env env, napi_callback_info info)
     }
     if (auto *sym = dlsym(runtimeHandle, "hm_ios_simulator_touch_c")) {
         g_simTouchFn.store(reinterpret_cast<SimTouchCFn>(sym), std::memory_order_release);
+    }
+    if (auto *sym = dlsym(runtimeHandle, "hm_iokit_get_duo_touch_rect")) {
+        g_duoTouchRectFn.store(reinterpret_cast<DuoTouchRectCFn>(sym), std::memory_order_release);
     }
     napi_value exports;
     if (napi_load_module_with_info(env, HM_RUNTIME_LIBRARY_NAME, HM_RUNTIME_MODULE_PATH, &exports) != napi_ok) {

@@ -644,24 +644,28 @@ struct SimulatorRunner {
     this.duoAnimTargetAngle = clampedTarget;
     this.duoAnimTargetPosture = targetPosture;
     this.duoAnimStartMs = Date.now();
-    // Scale duration slightly by angle travel for natural physical weight.
+    // Match Xcode DeviceHub critically-damped spring kinematics:
+    // ~250ms swing through 90° and ~780ms silky ease-out settle for a full 180° fold/unfold.
     const delta = Math.abs(clampedTarget - startAngle);
-    this.duoAnimDurationMs = Math.max(260, Math.min(540, Math.round(240 + (delta / 180) * 300)));
+    this.duoAnimDurationMs = Math.max(420, Math.min(820, Math.round(360 + (delta / 180) * 460)));
 
     this.duoAnimTimer = setInterval(() => {
       const elapsed = Date.now() - this.duoAnimStartMs;
       const p = Math.max(0, Math.min(1, elapsed / this.duoAnimDurationMs));
-      // Nonlinear cubic ease-in-out curve for physical hinge momentum.
-      const eased = p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2;
+      // Critically-damped spring: 1 - (1 + omega * t) * exp(-omega * t), normalized to [0, 1]
+      const omega = 6.8;
+      const raw = 1 - (1 + omega * p) * Math.exp(-omega * p);
+      const norm = 1 - (1 + omega) * Math.exp(-omega);
+      const eased = Math.max(0, Math.min(1, raw / norm));
       const curAngle = this.duoAnimStartAngle + (this.duoAnimTargetAngle - this.duoAnimStartAngle) * eased;
       const done = p >= 1;
       const nextAngle = done ? this.duoAnimTargetAngle : curAngle;
-      // Only commit native display geometry change once settled to avoid mid-animation snaps.
+      // Commit native display geometry right when settled so display switch never causes mid-flight snaps.
       this.applyDuoHingeAngle(nextAngle, done ? this.duoAnimTargetPosture : undefined, done, done);
       if (done) {
         this.stopDuoAnimation();
       }
-    }, 16);
+    }, 8);
   }
 
   private applyDuoHingeAngle(

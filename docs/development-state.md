@@ -1,3 +1,14 @@
+### 2026-12-27 `v1001574` `iPhone Duo` GPU 3D 外壳与 Xcode DeviceHub 级折展动画实机验证
+
+- **改动**：
+  1. [ohos_swapchain.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ohos_swapchain.rs)：重写 `DuoFoldRenderer` 与 `DUO_FOLD_MSL`，在单一 Vulkan 渲染通道中以完整 3D 挤压网格渲染双半机壳（圆角拉丝钛金属 3D 侧壁、中轴圆柱铰链、右侧电源键、背面外屏 `disp0` 非对称 `8pt/59pt` 圆角与铰链边轨、正面内屏 `disp1` 与折痕环境光遮蔽），严格对齐 Xcode DeviceHub 运动学（`rightTilt = 14°·sin(fold)`、`leftAngle = fold - rightTilt`、中轴 X 平移 + Z 后退、`#1B1A23` 画布底色、闭合态外框纵横比 `0.7222`），使用解析式片元背面剔除（`dot(N, V) <= 0 -> discard`）配合画家顺序实现 `0°..180°` 无深度缓冲精确遮挡。
+  2. [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)：缓存双屏最新 `IOSurface` ID（`disp0`/`disp1`），在 `hm_iokit_set_duo_hinge` 时通过无锁后台合并线程触发 GPU 重绘（静止桌面也能 60–120fps 流畅折展），并发布归一化触控区域 `hm_iokit_get_duo_touch_rect` 与 `hm_iokit_is_iphone_duo`。
+  3. [harmony_surface.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/harmony_surface.cpp) & [load_probe.cpp](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/load_probe.cpp)：Duo 模式下保持 Swapchain 为全舞台尺寸 `w×h`（折展全程零 Swapchain 重建），并在 `OnXcDispatchTouchEvent` 中将触控坐标映射至当前渲染屏幕矩形。
+  4. [DuoShell.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/components/DuoShell.ets) & [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)：`XComponent` 常驻全舞台尺寸、`#1B1A23` 统一画布底色、Xcode 风格底部姿态胶囊（闭合/半折/展开/角度滑块），并将折展插值升级为临界阻尼弹簧曲线（`1 - (1 + ωt)e^{-ωt}`, `ω = 6.8`, `8ms` tick）。
+- **验证**：
+  - macOS 单元测试：`cargo test --lib ohos_swapchain::tests` **6/6 passed**（含 `duo_fold_msl_compiles_to_valid_air_and_library`）。
+  - 真机验证（`MRT-AL10` / `v1001574` / `hmruntime payloadSha256: a500ec0a86f752ec` / `harmonios payloadSha256: d5a6fd03fed63c47`）：实拍 `0°` 闭合态（左侧拉丝钛金属铰链轨 + 右侧大圆角与电源键）、`90°` 半折态（3D 挤压金属侧壁、左叶 3D 透视弯曲状态栏/组件/Dock、14° 右叶反倾与折痕阴影）及 `180°` 展开态（无中缝无缝大屏与统一外框），与 Xcode DeviceHub 录屏一致。
+
 ### 2026-12-27 `v1001566` `iPhone Duo` 展开态比例 1:1 与闭合/半折/展开实机验证
 
 - **改动（[DuoShell.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/components/DuoShell.ets)）**：

@@ -249,110 +249,501 @@ fn boost_present_thread_qos() {
 #[cfg(not(target_os = "linux"))]
 fn boost_present_thread_qos() {}
 
-/// GPU 3D dual-quad perspective fold renderer for iPhone Duo.
-/// Compiles a tiny MSL shader in-process via `msl_compiler` -> LLVM AIR -> SPIR-V
-/// and renders two hinged quads:
-///   - Right half (side=0): completely flat and stationary on the table
-///   - Left half  (side=1): rotated in true 3D around the center spine (x=0)
-///     with perspective-correct UV interpolation and subtle directional shading.
+/// GPU 3D iPhone Duo Case + Live Screen renderer.
+/// Compiles a Metal shader in-process via `msl_compiler` -> LLVM AIR -> SPIR-V
+/// and renders the complete 3D hinged iPhone Duo hardware body:
+///   - Right half (`side=0`): inner display + black glass bezel + titanium lip
+///     + 3D extruded brushed-titanium side walls + Power/Touch ID side button.
+///   - Center hinge (`side=2`): cylindrical titanium hinge barrel along the spine.
+///   - Left half (`side=1`): inner display front face + 3D extruded titanium side walls
+///     + outer Cover Display back face (`disp0`) with asymmetric 8pt hinge / 59pt outer corners.
+///
+/// Uses exact Xcode DeviceHub kinematics (`rightTilt = 14° * sin(fold)`,
+/// `leftAngle = fold - rightTilt`, spine X glide + Z recession) and analytic
+/// per-fragment backface culling (`dot(N, V) <= 0 -> discard`) for 100%
+/// depth-exact occlusion across all angles 0°..180° with zero depth-buffer overhead.
 const DUO_FOLD_MSL: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
 struct DuoFoldVertexIn {
-    float2 pos [[attribute(0)]];
-    float2 uv [[attribute(1)]];
-    float side [[attribute(2)]];
+    float3 pos [[attribute(0)]];
+    float3 normal [[attribute(1)]];
+    float2 uv [[attribute(2)]];
+    float2 meta [[attribute(3)]]; // x = side (0 right, 1 left, 2 hinge), y = matId
 };
 
 struct DuoFoldVertexOut {
     float4 position [[position]];
-    float2 uv [[user(locn0)]];
-    float side [[user(locn1)]];
+    float3 worldPos [[user(locn0)]];
+    float3 worldNormal [[user(locn1)]];
+    float2 uv [[user(locn2)]];
+    float2 localXY [[user(locn3)]];
+    float2 meta [[user(locn4)]];
 };
 
 struct DuoFoldUniforms {
-    float cosFold;
-    float sinFold;
-    float foldRad;
+    float cosR;
+    float sinR;
+    float cosL;
+    float sinL;
+    float spineX;
+    float spineZ;
     float camD;
+    float invStageAspect;
+    float halfW;
+    float halfH;
+    float thickness;
+    float foldRad;
+    float outerAlpha;
+    float showBezel;
+    float cornerR;      // outer corner radius in world units
+    float bezelTotal;   // outer bezel width in world units
+    float bezelLip;     // metallic outer rim width in world units
+    float hingeRailW;   // folded left hinge rail width in world units
+    float hasOuterTex;  // 1.0 if outer cover texture is valid, else 0.0
+    float innerRotMode; // 0=none, 1=90, 2=180, 3=270
 };
+
+static inline float sdRoundedHalf(float2 p, float halfW, float halfH, float rOuter, float rInner, bool isLeft) {
+    // p.x in [0, halfW] (distance from spine toward outer edge), p.y in [-halfH, halfH].
+    float x = isLeft ? -p.x : p.x;
+    float cx = halfW * 0.5;
+    float2 q = float2(x - cx, p.y);
+    float r = (q.x >= 0.0) ? rOuter : rInner;
+    float2 b = float2(cx, halfH) - float2(r, r);
+    float2 d = abs(q) - b;
+    return min(max(d.x, d.y), 0.0) + length(max(d, float2(0.0, 0.0))) - r;
+}
+
+static inline float2 applyRotUv(float2 uv, float rotMode) {
+    if (rotMode > 0.5 && rotMode < 1.5) {
+        return float2(uv.y, 1.0 - uv.x);
+    } else if (rotMode > 1.5 && rotMode < 2.5) {
+        return float2(1.0 - uv.x, 1.0 - uv.y);
+    } else if (rotMode > 2.5) {
+        return float2(1.0 - uv.y, uv.x);
+    }
+    return uv;
+}
 
 vertex DuoFoldVertexOut duoFoldVert(
     DuoFoldVertexIn in [[stage_in]],
     constant DuoFoldUniforms& u [[buffer(1)]]
 ) {
     DuoFoldVertexOut out;
-    out.uv = in.uv;
-    out.side = in.side;
-    if (in.side < 0.5) {
-        // Stationary right half: completely flat on the table (z = 0).
-        out.position = float4(in.pos.x, in.pos.y, 0.0, 1.0);
+    float side = in.meta.x;
+    float lx = in.pos.x * u.halfW;
+    float ly = in.pos.y * u.halfH;
+    float lz = in.pos.z * u.thickness;
+
+    float3 n = in.normal;
+    float wx = 0.0;
+    float wy = ly;
+    float wz = 0.0;
+    float wnx = n.x;
+    float wny = n.y;
+    float wnz = n.z;
+
+    if (side < 0.5) {
+        // Right half: rotates inward toward +Z by +rightTilt
+        wx = u.spineX + lx * u.cosR - lz * u.sinR;
+        wz = u.spineZ + lx * u.sinR + lz * u.cosR;
+        wnx = n.x * u.cosR - n.z * u.sinR;
+        wnz = n.x * u.sinR + n.z * u.cosR;
+    } else if (side < 1.5) {
+        // Left half: swings forward toward +Z and across to +X by leftAngle
+        wx = u.spineX + lx * u.cosL + lz * u.sinL;
+        wz = u.spineZ - lx * u.sinL + lz * u.cosL;
+        wnx = n.x * u.cosL + n.z * u.sinL;
+        wnz = -n.x * u.sinL + n.z * u.cosL;
     } else {
-        // Folding left half hinged at the center spine (x = 0, z = 0).
-        float rx = in.pos.x * u.cosFold;
-        float rz = -in.pos.x * u.sinFold;
-        float w = max(0.35, u.camD - rz);
-        out.position = float4(rx * u.camD, in.pos.y * u.camD, 0.0, w);
+        // Center titanium hinge barrel: sits right on spine
+        float midCos = 0.5 * (u.cosR + u.cosL);
+        float midSin = 0.5 * (u.sinL - u.sinR);
+        float len = max(0.001, sqrt(midCos * midCos + midSin * midSin));
+        midCos /= len;
+        midSin /= len;
+        wx = u.spineX + lx * midCos + lz * midSin;
+        wz = u.spineZ - lx * midSin + lz * midCos;
+        wnx = n.x * midCos + n.z * midSin;
+        wnz = -n.x * midSin + n.z * midCos;
     }
+
+    float w = max(0.35, u.camD - wz);
+    out.position = float4(wx * u.camD * u.invStageAspect, wy * u.camD, 0.0, w);
+    out.worldPos = float3(wx, wy, wz);
+    out.worldNormal = float3(wnx, wny, wnz);
+    out.uv = in.uv;
+    out.localXY = float2(lx, ly);
+    out.meta = in.meta;
     return out;
 }
 
 fragment float4 duoFoldFrag(
     DuoFoldVertexOut in [[stage_in]],
     constant DuoFoldUniforms& u [[buffer(1)]],
-    texture2d<float> srcTex [[texture(0)]],
+    texture2d<float> innerTex [[texture(0)]],
+    texture2d<float> outerTex [[texture(1)]],
     sampler samp [[sampler(0)]]
 ) {
-    float4 col = srcTex.sample(samp, in.uv);
-    float halfPi = 1.5707963;
-    float pi = 3.1415927;
-    if (in.side < 0.5) {
-        // Subtle crease AO on the stationary right edge right next to the spine.
-        float dist = max(0.0, (in.uv.x - 0.5) / 0.07);
-        float ao = 1.0 - (1.0 - min(1.0, dist)) * 0.28 * sin(u.foldRad);
-        return float4(col.rgb * ao, 1.0);
-    } else {
-        // Directional shading + specular sweep on the tilting left cardboard leaf.
-        float dist = max(0.0, (0.5 - in.uv.x) / 0.5);
-        float foldNorm = min(1.0, u.foldRad / halfPi);
-        float shade = 1.0 - foldNorm * (0.12 + 0.28 * (1.0 - dist));
-        float sheen = exp(-pow((in.uv.x - (0.38 - foldNorm * 0.22)) / 0.14, 2.0)) * 0.09 * sin(u.foldRad);
-        float3 lit = col.rgb * shade + float3(sheen, sheen, sheen);
-        if (u.foldRad > halfPi) {
-            // Closing past vertical: blend translucent dark titanium cover glass sheen
-            // that fades smoothly back out as it lands flat on the outer display.
-            float closeT = min(1.0, (u.foldRad - halfPi) / (pi - halfPi));
-            float coverAlpha = sin(closeT * pi) * 0.62;
-            float3 coverCol = float3(0.11, 0.12, 0.16);
-            lit = lit * (1.0 - coverAlpha) + coverCol * coverAlpha;
-        }
-        return float4(lit, 1.0);
+    float3 N = normalize(in.worldNormal);
+    float3 V = normalize(float3(0.0, 0.0, u.camD) - in.worldPos);
+    float ndotv = dot(N, V);
+    if (ndotv <= -0.015) {
+        discard_fragment();
     }
+
+    float side = in.meta.x;
+    float matId = in.meta.y;
+
+    // Studio 2-point titanium lighting (matches Xcode DeviceHub soft top-front key light)
+    float3 L1 = normalize(float3(-0.32, 0.48, 0.82));
+    float3 L2 = normalize(float3(0.55, -0.25, 0.78));
+    float diff1 = max(0.0, dot(N, L1));
+    float diff2 = max(0.0, dot(N, L2));
+    float3 H1 = normalize(L1 + V);
+    float spec1 = pow(max(0.0, dot(N, H1)), 28.0);
+
+    // Mat 1: 3D Extruded Brushed Titanium Side Wall
+    if (matId > 0.5 && matId < 1.5) {
+        float edgeBevel = 1.0 - abs(in.uv.y * 2.0 - 1.0); // 0 at front/back edge, 1 at center of thickness
+        float bevelShade = mix(0.68, 1.04, smoothstep(0.0, 0.28, edgeBevel));
+        float brushed = 0.96 + 0.04 * sin(in.localXY.y * 140.0);
+        float3 baseTi = float3(0.185, 0.186, 0.198);
+        float3 litTi = baseTi * (0.58 + 0.88 * diff1 + 0.28 * diff2) * bevelShade * brushed
+            + float3(0.18, 0.185, 0.20) * spec1;
+        return float4(litTi, 1.0);
+    }
+
+    // Mat 3: Cylindrical Titanium Hinge Barrel
+    if (matId > 2.5 && matId < 3.5) {
+        float3 baseTi = float3(0.175, 0.178, 0.192);
+        float3 litTi = baseTi * (0.52 + 0.95 * diff1 + 0.30 * diff2)
+            + float3(0.22, 0.225, 0.24) * spec1;
+        return float4(litTi, 1.0);
+    }
+
+    // Mat 4: Right-Edge Power / Touch ID Side Button
+    if (matId > 3.5) {
+        float3 btnTi = float3(0.22, 0.225, 0.242);
+        float3 litBtn = btnTi * (0.62 + 0.85 * diff1 + 0.25 * diff2)
+            + float3(0.24, 0.245, 0.26) * spec1;
+        return float4(litBtn, 1.0);
+    }
+
+    // Mat 2: Left Half Back Face = Outer Cover Display (faces camera when folded!)
+    if (matId > 1.5 && matId < 2.5) {
+        // Left half localXY.x in [-halfW, 0]: 0 is hinge rail (left when closed), -halfW is outer edge (right when closed).
+        float rOuter = u.cornerR * 1.06;
+        float rHinge = u.cornerR * 0.15;
+        float dOuter = sdRoundedHalf(in.localXY, u.halfW, u.halfH, rOuter, rHinge, true);
+        if (dOuter > 0.001) {
+            discard_fragment();
+        }
+        float aa = max(0.0015, fwidth(dOuter) * 1.25);
+
+        // Brushed titanium hinge rail on the spine edge (localXY.x near 0)
+        float distFromSpine = abs(in.localXY.x);
+        float3 rimCol = float3(0.255, 0.258, 0.272) * (0.85 + 0.25 * diff1)
+            + float3(0.09, 0.092, 0.10) * spec1;
+        if (u.showBezel > 0.5 && distFromSpine < u.hingeRailW) {
+            float tRail = distFromSpine / max(0.0001, u.hingeRailW);
+            float railCurve = 0.78 + 0.34 * sin(tRail * 3.14159);
+            float3 railCol = float3(0.225, 0.226, 0.238) * railCurve;
+            // Thin dark seam between hinge rail and cover glass
+            if (tRail > 0.86) {
+                railCol = mix(railCol, float3(0.06, 0.06, 0.07), (tRail - 0.86) / 0.14);
+            }
+            return float4(railCol, 1.0);
+        }
+
+        // Outer metallic bezel lip
+        float bezelW = (u.showBezel > 0.5) ? u.bezelTotal : 0.0;
+        float lipW = (u.showBezel > 0.5) ? u.bezelLip : 0.0;
+        if (u.showBezel > 0.5 && dOuter > -lipW) {
+            return float4(rimCol, 1.0);
+        }
+
+        // Cover screen active rect (inset by hingeRailW on spine, bezelW on outer/top/bottom)
+        float screenMinX = -u.halfW + bezelW;
+        float screenMaxX = -u.hingeRailW - lipW * 0.5;
+        float screenMinY = -u.halfH + bezelW;
+        float screenMaxY = u.halfH - bezelW;
+        float su = (screenMaxX - in.localXY.x) / max(0.0001, screenMaxX - screenMinX); // 0 at left spine -> 1 at right edge
+        float sv = (screenMaxY - in.localXY.y) / max(0.0001, screenMaxY - screenMinY); // 0 at top -> 1 at bottom
+
+        // Inner screen rounded corner SDF (inset from outer bezel)
+        float dScreen = dOuter + bezelW;
+        float screenMask = 1.0 - smoothstep(-aa, aa, dScreen);
+        if (su < 0.0 || su > 1.0 || sv < 0.0 || sv > 1.0) {
+            screenMask = 0.0;
+        }
+
+        // Glossy dark cover glass when display is off/dimming during fold
+        float glassSheen = 0.032 * pow(max(0.0, 1.0 - ndotv), 2.2)
+            + 0.025 * exp(-pow((su - 0.35 + sv * 0.25) / 0.22, 2.0));
+        float3 glassCol = float3(0.014, 0.015, 0.019) + float3(glassSheen, glassSheen, glassSheen * 1.1);
+
+        float3 coverScreen = glassCol;
+        if (u.hasOuterTex > 0.5 && u.outerAlpha > 0.005 && screenMask > 0.001) {
+            float3 texCol = outerTex.sample(samp, clamp(float2(su, sv), float2(0.0), float2(1.0))).rgb;
+            coverScreen = mix(glassCol, texCol, u.outerAlpha);
+        }
+        float3 bezelCol = float3(0.015, 0.015, 0.018);
+        float3 col = mix(bezelCol, coverScreen, screenMask);
+        return float4(col, 1.0);
+    }
+
+    // Mat 0: Inner Display Front Face (Right Half side=0, Left Half side=1)
+    bool isLeft = (side > 0.5);
+    float dOuter = sdRoundedHalf(in.localXY, u.halfW, u.halfH, u.cornerR, 0.0, isLeft);
+    if (dOuter > 0.001) {
+        discard_fragment();
+    }
+    float aa = max(0.0015, fwidth(dOuter) * 1.25);
+    float bezelW = (u.showBezel > 0.5) ? u.bezelTotal : 0.0;
+    float lipW = (u.showBezel > 0.5) ? u.bezelLip : 0.0;
+
+    // Exclude the spine edge (localXY.x == 0) from bezel/lip so the two halves join seamlessly!
+    float distSpine = abs(in.localXY.x);
+    float distOuterX = u.halfW - distSpine;
+    float distOuterY = u.halfH - abs(in.localXY.y);
+    float distToOuterEdge = min(distOuterX, distOuterY);
+
+    // Outer boundary distance excluding spine (top, bottom, outer vertical edge, and rounded outer corners)
+    float dEdgeOuter = (distOuterX < u.cornerR && distOuterY < u.cornerR)
+        ? dOuter
+        : -distToOuterEdge;
+
+    // Metallic outer titanium lip on top/bottom/outer edges (never on spine!)
+    if (u.showBezel > 0.5 && dEdgeOuter > -lipW) {
+        float3 rimCol = float3(0.26, 0.265, 0.28) * (0.82 + 0.28 * diff1)
+            + float3(0.11, 0.112, 0.12) * spec1;
+        return float4(rimCol, 1.0);
+    }
+
+    // Inner live screen mask (inset on outer/top/bottom, flush at spine x=0)
+    float dScreen = dEdgeOuter + bezelW;
+    float screenMask = 1.0 - smoothstep(-aa, aa, dScreen);
+
+    // Map localXY cleanly into full inner screen UV [0..1, 0..1]
+    float usableW = max(0.0001, u.halfW - bezelW);
+    float usableH = max(0.0001, u.halfH - bezelW);
+    float iu = 0.5 + clamp(in.localXY.x / usableW, -1.0, 1.0) * 0.5;
+    float iv = 0.5 - clamp(in.localXY.y / usableH, -1.0, 1.0) * 0.5;
+    float2 sampleUv = applyRotUv(float2(iu, iv), u.innerRotMode);
+    float3 screenCol = innerTex.sample(samp, sampleUv).rgb;
+
+    // Subtle Xcode crease AO & leaf shading proportional to sin(foldRad)
+    float sinFold = sin(u.foldRad);
+    float creaseBand = exp(-pow(distSpine / max(0.001, u.halfW * 0.085), 1.6));
+    float creaseAo = 1.0 - creaseBand * 0.30 * sinFold;
+    float leafShade = isLeft ? (1.0 - 0.10 * sinFold) : (1.0 - 0.04 * sinFold);
+    float glassHighlight = isLeft
+        ? exp(-pow((distSpine / max(0.001, u.halfW) - 0.28) / 0.18, 2.0)) * 0.055 * sinFold
+        : 0.0;
+    screenCol = screenCol * creaseAo * leafShade + float3(glassHighlight);
+
+    float3 bezelCol = float3(0.012, 0.012, 0.015);
+    float3 finalCol = mix(bezelCol, screenCol, screenMask);
+    return float4(finalCol, 1.0);
 }
 "#;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct DuoFoldVertex {
-    pos: [f32; 2],
+    pos: [f32; 3],
+    normal: [f32; 3],
     uv: [f32; 2],
-    side: f32,
+    meta: [f32; 2],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct DuoFoldUniforms {
-    cos_fold: f32,
-    sin_fold: f32,
-    fold_rad: f32,
+    cos_r: f32,
+    sin_r: f32,
+    cos_l: f32,
+    sin_l: f32,
+    spine_x: f32,
+    spine_z: f32,
     cam_d: f32,
+    inv_stage_aspect: f32,
+    half_w: f32,
+    half_h: f32,
+    thickness: f32,
+    fold_rad: f32,
+    outer_alpha: f32,
+    show_bezel: f32,
+    corner_r: f32,
+    bezel_total: f32,
+    bezel_lip: f32,
+    hinge_rail_w: f32,
+    has_outer_tex: f32,
+    inner_rot_mode: f32,
+}
+
+fn push_quad(
+    verts: &mut Vec<DuoFoldVertex>,
+    a: DuoFoldVertex,
+    b: DuoFoldVertex,
+    c: DuoFoldVertex,
+    d: DuoFoldVertex,
+) {
+    verts.push(a);
+    verts.push(b);
+    verts.push(c);
+    verts.push(a);
+    verts.push(c);
+    verts.push(d);
+}
+
+/// Build the static 3D hinged iPhone Duo mesh in canonical half-panel coordinates:
+///   - Right half (`side=0`): x in [0, +1], y in [-1, +1], z in [-1, 0]
+///   - Hinge barrel (`side=2`): cylindrical spine at x=0, z in [-1, 0]
+///   - Left half (`side=1`): x in [-1, 0], y in [-1, +1], z in [-1, 0]
+/// Painter's order (Right -> Hinge -> Left) + analytic backface culling in fragment
+/// shader produces exact 3D occlusion across all angles 0°..180° without a depth buffer.
+fn build_duo_case_mesh() -> Vec<DuoFoldVertex> {
+    let mut verts = Vec::with_capacity(2048);
+
+    // Helper to build one half-body (front face, back face, 3D extruded rounded perimeter)
+    let build_half = |verts: &mut Vec<DuoFoldVertex>, is_left: bool| {
+        let side = if is_left { 1.0 } else { 0.0 };
+        let sign = if is_left { -1.0f32 } else { 1.0f32 };
+
+        // 1. Front face (z = 0, normal = +Z, matId = 0)
+        //    Right half: x in [0, 1]; Left half: x in [-1, 0]
+        let x0 = if is_left { -1.0 } else { 0.0 };
+        let x1 = if is_left { 0.0 } else { 1.0 };
+        push_quad(
+            verts,
+            DuoFoldVertex { pos: [x0, -1.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0, 1.0], meta: [side, 0.0] },
+            DuoFoldVertex { pos: [x1, -1.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [1.0, 1.0], meta: [side, 0.0] },
+            DuoFoldVertex { pos: [x1,  1.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [1.0, 0.0], meta: [side, 0.0] },
+            DuoFoldVertex { pos: [x0,  1.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0, 0.0], meta: [side, 0.0] },
+        );
+
+        // 2. Back face (z = -1, normal = -Z):
+        //    Left half back face is the Cover Display (matId = 2);
+        //    Right half back face is matte titanium housing (matId = 1, rarely seen).
+        let back_mat = if is_left { 2.0 } else { 1.0 };
+        push_quad(
+            verts,
+            DuoFoldVertex { pos: [x0, -1.0, -1.0], normal: [0.0, 0.0, -1.0], uv: [0.0, 0.5], meta: [side, back_mat] },
+            DuoFoldVertex { pos: [x0,  1.0, -1.0], normal: [0.0, 0.0, -1.0], uv: [0.0, 0.5], meta: [side, back_mat] },
+            DuoFoldVertex { pos: [x1,  1.0, -1.0], normal: [0.0, 0.0, -1.0], uv: [1.0, 0.5], meta: [side, back_mat] },
+            DuoFoldVertex { pos: [x1, -1.0, -1.0], normal: [0.0, 0.0, -1.0], uv: [1.0, 0.5], meta: [side, back_mat] },
+        );
+
+        // 3. 3D Extruded Titanium Side Wall along top, outer rounded corners, outer edge, and bottom.
+        //    Rounded corner radius in normalized local units (matches Xcode iPhone Duo outer bezel)
+        let rx = 0.132f32;
+        let ry = 0.095f32;
+        let segs = 10usize;
+        let mut ring: Vec<([f32; 2], [f32; 2])> = Vec::with_capacity(segs * 2 + 6);
+
+        // Top straight edge (from spine toward outer corner)
+        ring.push(([0.0, 1.0], [0.0, 1.0]));
+        ring.push(([sign * (1.0 - rx), 1.0], [0.0, 1.0]));
+        // Top-outer rounded corner arc
+        for i in 1..=segs {
+            let a = (i as f32 / segs as f32) * std::f32::consts::FRAC_PI_2;
+            let px = sign * ((1.0 - rx) + rx * a.sin());
+            let py = (1.0 - ry) + ry * a.cos();
+            let nx = sign * a.sin();
+            let ny = a.cos();
+            ring.push(([px, py], [nx, ny]));
+        }
+        // Bottom-outer rounded corner arc
+        for i in 0..=segs {
+            let a = (i as f32 / segs as f32) * std::f32::consts::FRAC_PI_2;
+            let px = sign * ((1.0 - rx) + rx * a.cos());
+            let py = -(1.0 - ry) - ry * a.sin();
+            let nx = sign * a.cos();
+            let ny = -a.sin();
+            ring.push(([px, py], [nx, ny]));
+        }
+        // Bottom straight edge back to spine
+        ring.push(([0.0, -1.0], [0.0, -1.0]));
+
+        for w in ring.windows(2) {
+            let ([p0x, p0y], [n0x, n0y]) = w[0];
+            let ([p1x, p1y], [n1x, n1y]) = w[1];
+            push_quad(
+                verts,
+                DuoFoldVertex { pos: [p0x, p0y, 0.0], normal: [n0x, n0y, 0.0], uv: [0.0, 0.0], meta: [side, 1.0] },
+                DuoFoldVertex { pos: [p1x, p1y, 0.0], normal: [n1x, n1y, 0.0], uv: [1.0, 0.0], meta: [side, 1.0] },
+                DuoFoldVertex { pos: [p1x, p1y, -1.0], normal: [n1x, n1y, 0.0], uv: [1.0, 1.0], meta: [side, 1.0] },
+                DuoFoldVertex { pos: [p0x, p0y, -1.0], normal: [n0x, n0y, 0.0], uv: [0.0, 1.0], meta: [side, 1.0] },
+            );
+        }
+
+        // 4. Right-edge Power / Touch ID side button (side = 0 only, protruding on +X)
+        if !is_left {
+            let bx0 = 1.0f32;
+            let bx1 = 1.018f32;
+            let by0 = 0.20f32;
+            let by1 = 0.44f32;
+            let bz0 = -0.18f32;
+            let bz1 = -0.82f32;
+            // Front cap (+Z)
+            push_quad(
+                verts,
+                DuoFoldVertex { pos: [bx0, by0, bz0], normal: [0.0, 0.0, 1.0], uv: [0.0, 0.0], meta: [0.0, 4.0] },
+                DuoFoldVertex { pos: [bx1, by0, bz0], normal: [0.0, 0.0, 1.0], uv: [1.0, 0.0], meta: [0.0, 4.0] },
+                DuoFoldVertex { pos: [bx1, by1, bz0], normal: [0.0, 0.0, 1.0], uv: [1.0, 1.0], meta: [0.0, 4.0] },
+                DuoFoldVertex { pos: [bx0, by1, bz0], normal: [0.0, 0.0, 1.0], uv: [0.0, 1.0], meta: [0.0, 4.0] },
+            );
+            // Outer face (+X)
+            push_quad(
+                verts,
+                DuoFoldVertex { pos: [bx1, by0, bz0], normal: [1.0, 0.0, 0.0], uv: [0.0, 0.0], meta: [0.0, 4.0] },
+                DuoFoldVertex { pos: [bx1, by0, bz1], normal: [1.0, 0.0, 0.0], uv: [0.0, 1.0], meta: [0.0, 4.0] },
+                DuoFoldVertex { pos: [bx1, by1, bz1], normal: [1.0, 0.0, 0.0], uv: [1.0, 1.0], meta: [0.0, 4.0] },
+                DuoFoldVertex { pos: [bx1, by1, bz0], normal: [1.0, 0.0, 0.0], uv: [1.0, 0.0], meta: [0.0, 4.0] },
+            );
+        }
+    };
+
+    // Draw order: Right half first (always behind/beside Left half)
+    build_half(&mut verts, false);
+
+    // Cylindrical titanium hinge barrel along x=0 (side = 2, matId = 3)
+    let h_segs = 8usize;
+    let hr = 0.022f32;
+    let hz_center = -0.5f32;
+    for i in 0..h_segs {
+        let a0 = std::f32::consts::FRAC_PI_2 + (i as f32 / h_segs as f32) * std::f32::consts::PI;
+        let a1 = std::f32::consts::FRAC_PI_2 + ((i + 1) as f32 / h_segs as f32) * std::f32::consts::PI;
+        let x0 = hr * a0.cos();
+        let z0 = hz_center + 0.5 * a0.sin();
+        let x1 = hr * a1.cos();
+        let z1 = hz_center + 0.5 * a1.sin();
+        let n0 = [a0.cos(), 0.0, a0.sin()];
+        let n1 = [a1.cos(), 0.0, a1.sin()];
+        push_quad(
+            &mut verts,
+            DuoFoldVertex { pos: [x0, -0.985, z0], normal: n0, uv: [0.0, 0.0], meta: [2.0, 3.0] },
+            DuoFoldVertex { pos: [x1, -0.985, z1], normal: n1, uv: [1.0, 0.0], meta: [2.0, 3.0] },
+            DuoFoldVertex { pos: [x1,  0.985, z1], normal: n1, uv: [1.0, 1.0], meta: [2.0, 3.0] },
+            DuoFoldVertex { pos: [x0,  0.985, z0], normal: n0, uv: [0.0, 1.0], meta: [2.0, 3.0] },
+        );
+    }
+
+    // Left half last (swings in front of Right half across all 0°..180°)
+    build_half(&mut verts, true);
+
+    verts
 }
 
 struct DuoFoldRenderer {
     pipeline: RenderPipelineState,
     sampler: SamplerState,
     vertex_buffer: Buffer,
+    vertex_count: u32,
     output_texture: Option<Texture>,
     output_extent: (u32, u32),
 }
@@ -372,18 +763,10 @@ impl DuoFoldRenderer {
             .map_err(|e| format!("missing duoFoldFrag: {e}"))?;
 
         let mut vd = VertexDescriptor::new();
-        vd.attributes.insert(
-            0,
-            VertexAttributeDescriptor::new(VertexFormat::Float2, 0, 0),
-        );
-        vd.attributes.insert(
-            1,
-            VertexAttributeDescriptor::new(VertexFormat::Float2, 8, 0),
-        );
-        vd.attributes.insert(
-            2,
-            VertexAttributeDescriptor::new(VertexFormat::Float, 16, 0),
-        );
+        vd.attributes.insert(0, VertexAttributeDescriptor::new(VertexFormat::Float3, 0, 0));
+        vd.attributes.insert(1, VertexAttributeDescriptor::new(VertexFormat::Float3, 12, 0));
+        vd.attributes.insert(2, VertexAttributeDescriptor::new(VertexFormat::Float2, 24, 0));
+        vd.attributes.insert(3, VertexAttributeDescriptor::new(VertexFormat::Float2, 32, 0));
         let mut layout =
             VertexBufferLayoutDescriptor::new(Some(std::mem::size_of::<DuoFoldVertex>() as u32));
         layout.step_function = VertexStepFunction::PerVertex;
@@ -412,27 +795,12 @@ impl DuoFoldRenderer {
             .new_sampler_state(&sdesc)
             .map_err(|e| format!("duo fold sampler create failed: {e}"))?;
 
-        // Two hinged quads (12 vertices): right half (flat) + left half (pivoted at x=0).
-        let verts: [DuoFoldVertex; 12] = [
-            // Right half (x: 0..1, uv.x: 0.5..1.0, side: 0)
-            DuoFoldVertex { pos: [0.0, -1.0], uv: [0.5, 1.0], side: 0.0 },
-            DuoFoldVertex { pos: [1.0, -1.0], uv: [1.0, 1.0], side: 0.0 },
-            DuoFoldVertex { pos: [1.0,  1.0], uv: [1.0, 0.0], side: 0.0 },
-            DuoFoldVertex { pos: [0.0, -1.0], uv: [0.5, 1.0], side: 0.0 },
-            DuoFoldVertex { pos: [1.0,  1.0], uv: [1.0, 0.0], side: 0.0 },
-            DuoFoldVertex { pos: [0.0,  1.0], uv: [0.5, 0.0], side: 0.0 },
-            // Left half (x: -1..0, uv.x: 0.0..0.5, side: 1)
-            DuoFoldVertex { pos: [-1.0, -1.0], uv: [0.0, 1.0], side: 1.0 },
-            DuoFoldVertex { pos: [ 0.0, -1.0], uv: [0.5, 1.0], side: 1.0 },
-            DuoFoldVertex { pos: [ 0.0,  1.0], uv: [0.5, 0.0], side: 1.0 },
-            DuoFoldVertex { pos: [-1.0, -1.0], uv: [0.0, 1.0], side: 1.0 },
-            DuoFoldVertex { pos: [ 0.0,  1.0], uv: [0.5, 0.0], side: 1.0 },
-            DuoFoldVertex { pos: [-1.0,  1.0], uv: [0.0, 0.0], side: 1.0 },
-        ];
+        let verts = build_duo_case_mesh();
+        let vertex_count = verts.len() as u32;
         let vbytes: &[u8] = unsafe {
             std::slice::from_raw_parts(
                 verts.as_ptr() as *const u8,
-                std::mem::size_of_val(&verts),
+                verts.len() * std::mem::size_of::<DuoFoldVertex>(),
             )
         };
         let vertex_buffer = device
@@ -443,6 +811,7 @@ impl DuoFoldRenderer {
             pipeline,
             sampler,
             vertex_buffer,
+            vertex_count,
             output_texture: None,
             output_extent: (0, 0),
         })
@@ -452,14 +821,15 @@ impl DuoFoldRenderer {
         &mut self,
         device: &Device,
         queue: &CommandQueue,
-        src: &Texture,
+        inner_tex: &Texture,
+        outer_tex: Option<&Texture>,
+        dst_w: u32,
+        dst_h: u32,
         angle_deg: f32,
+        inner_rot_deg: u32,
     ) -> Result<Texture, String> {
-        let w = u32::try_from(src.width()).map_err(|_| "src width overflow")?;
-        let h = u32::try_from(src.height()).map_err(|_| "src height overflow")?;
-        if w == 0 || h == 0 {
-            return Err("duo fold src has zero extent".to_owned());
-        }
+        let w = dst_w.max(64);
+        let h = dst_h.max(64);
         if self.output_extent != (w, h) || self.output_texture.is_none() {
             let mut tdesc = TextureDescriptor::texture_2d(
                 PixelFormat::BGRA8Unorm,
@@ -477,12 +847,105 @@ impl DuoFoldRenderer {
         }
         let dst = self.output_texture.as_ref().expect("rt allocated").clone();
 
-        let fold_rad = (180.0 - angle_deg.clamp(0.0, 180.0)).to_radians();
+        let angle = angle_deg.clamp(0.0, 180.0);
+        let t_open = angle / 180.0;
+        let hinge_rad = angle.to_radians();
+        let fold_rad = (180.0 - angle).to_radians();
+
+        // Exact Xcode DeviceHub kinematics:
+        // - Right half gently counter-tilts inward (peak 14° at 90°, 0° at folded & unfolded)
+        // - Left half swings forward by (fold - rightTilt) so interior angle == hingeAngle
+        let right_tilt = 0.24435 * fold_rad.sin(); // 14 deg
+        let left_angle = fold_rad - right_tilt;
+
+        // Compute world-space halfW / halfH in isotropic NDC units (Y in [-1, +1], X in [-stageAspect, +stageAspect])
+        let stage_aspect = (w as f32) / (h as f32);
+        let raw_iw = inner_tex.width().max(1) as f32;
+        let raw_ih = inner_tex.height().max(1) as f32;
+        let (eff_iw, eff_ih) = if inner_rot_deg % 180 == 90 {
+            (raw_ih, raw_iw)
+        } else {
+            (raw_iw, raw_ih)
+        };
+        let open_aspect = (eff_iw / eff_ih).clamp(0.45, 2.2);
+        // Outer case aspect including titanium hinge rail + bezel (measured 273/378 = 0.7222 in Xcode)
+        let closed_aspect = 0.7222f32;
+
+        // Leave 7% margin so 3D perspective expansion (+4.5% at 90°) never clips.
+        // Note: Y spans [-half_h, +half_h] (total height = 2 * half_h),
+        // while each half's X spans [0, half_w] (1-half width = half_w, 2-half width = 2 * half_w).
+        let pad = 0.88f32;
+        let open_half_h = pad.min((pad * stage_aspect) / open_aspect);
+        let open_half_w = open_half_h * open_aspect;
+        let closed_half_h = pad.min((pad * stage_aspect) / closed_aspect);
+        let closed_half_w = 2.0 * closed_half_h * closed_aspect;
+
+        let half_w = closed_half_w + (open_half_w - closed_half_w) * t_open;
+        let half_h = closed_half_h + (open_half_h - closed_half_h) * t_open;
+
+        // Spine glides smoothly from -half_w/2 (centered closed) to 0 (centered unfolded)
+        let u_glide = 0.5 * (1.0 - hinge_rad.cos());
+        let spine_x = -half_w * 0.5 * (1.0 - u_glide);
+        let spine_z = -half_w * 0.14 * fold_rad.sin();
+        let cam_d = 4.2f32;
+        let thickness = half_w * 0.068;
+
+        // Bezel & corner metrics proportional to physical iPhone Duo dimensions
+        let corner_r = half_w * 0.132;
+        let bezel_total = half_w * 0.036;
+        let bezel_lip = half_w * 0.011;
+        let hinge_rail_w = half_w * 0.032;
+
+        // Cover display fades from full live screen at 0° to glossy black cover glass as it swings open (2°..28°)
+        let outer_alpha = if outer_tex.is_some() {
+            (1.0 - ((angle - 2.0) / 24.0).clamp(0.0, 1.0)).powf(1.4)
+        } else {
+            0.0
+        };
+        let inner_rot_mode = match inner_rot_deg % 360 {
+            90 => 1.0,
+            180 => 2.0,
+            270 => 3.0,
+            _ => 0.0,
+        };
+
+        // Publish exact normalized touch rect [u0, v0, u1, v1] inside XComponent so touches stay 1:1
+        if angle <= 2.0 {
+            let s = cam_d / (cam_d - thickness);
+            let u0 = 0.5 + ((spine_x + hinge_rail_w) * s / stage_aspect) * 0.5;
+            let u1 = 0.5 + ((spine_x + half_w - bezel_total) * s / stage_aspect) * 0.5;
+            let v0 = 0.5 - ((half_h - bezel_total) * s) * 0.5;
+            let v1 = 0.5 - ((-half_h + bezel_total) * s) * 0.5;
+            crate::darwin::iokit_sim::set_duo_touch_rect(u0, v0, u1, v1);
+        } else {
+            let u0 = 0.5 + ((-half_w + bezel_total) / stage_aspect) * 0.5;
+            let u1 = 0.5 + ((half_w - bezel_total) / stage_aspect) * 0.5;
+            let v0 = 0.5 - (half_h - bezel_total) * 0.5;
+            let v1 = 0.5 - (-half_h + bezel_total) * 0.5;
+            crate::darwin::iokit_sim::set_duo_touch_rect(u0, v0, u1, v1);
+        }
+
         let uniforms = DuoFoldUniforms {
-            cos_fold: fold_rad.cos(),
-            sin_fold: fold_rad.sin(),
+            cos_r: right_tilt.cos(),
+            sin_r: right_tilt.sin(),
+            cos_l: left_angle.cos(),
+            sin_l: left_angle.sin(),
+            spine_x,
+            spine_z,
+            cam_d,
+            inv_stage_aspect: 1.0 / stage_aspect.max(0.01),
+            half_w,
+            half_h,
+            thickness,
             fold_rad,
-            cam_d: 3.4,
+            outer_alpha,
+            show_bezel: 1.0,
+            corner_r,
+            bezel_total,
+            bezel_lip,
+            hinge_rail_w,
+            has_outer_tex: if outer_tex.is_some() { 1.0 } else { 0.0 },
+            inner_rot_mode,
         };
         let ubytes: &[u8] = unsafe {
             std::slice::from_raw_parts(
@@ -495,8 +958,9 @@ impl DuoFoldRenderer {
         pass.color_attachments[0].texture = Some(dst.clone());
         pass.color_attachments[0].load_action = LoadAction::Clear;
         pass.color_attachments[0].store_action = StoreAction::Store;
-        // Clear to exact studio backdrop #08090D so perspective corners blend seamlessly.
-        pass.color_attachments[0].clear_color = ClearColor::new(0.031, 0.035, 0.051, 1.0);
+        // Clear to exact Xcode DeviceHub canvas backdrop #1B1A23 (RGB 27, 26, 35)
+        pass.color_attachments[0].clear_color =
+            ClearColor::new(27.0 / 255.0, 26.0 / 255.0, 35.0 / 255.0, 1.0);
 
         let cmd = queue.command_buffer().map_err(|e| e.to_string())?;
         let mut enc = cmd.render_command_encoder(&pass).map_err(|e| e.to_string())?;
@@ -517,11 +981,13 @@ impl DuoFoldRenderer {
         enc.set_vertex_bytes(ubytes, 1).map_err(|e| e.to_string())?;
         enc.set_fragment_bytes(ubytes, 1)
             .map_err(|e| e.to_string())?;
-        enc.set_fragment_texture(Some(src), 0)
+        enc.set_fragment_texture(Some(inner_tex), 0)
+            .map_err(|e| e.to_string())?;
+        enc.set_fragment_texture(Some(outer_tex.unwrap_or(inner_tex)), 1)
             .map_err(|e| e.to_string())?;
         enc.set_fragment_sampler_state(Some(&self.sampler), 0)
             .map_err(|e| e.to_string())?;
-        enc.draw_primitives(PrimitiveType::Triangle, 0, 12, 1, 0)
+        enc.draw_primitives(PrimitiveType::Triangle, 0, self.vertex_count, 1, 0)
             .map_err(|e| e.to_string())?;
         enc.end_encoding().map_err(|e| e.to_string())?;
         cmd.commit().map_err(|e| e.to_string())?;
@@ -1488,8 +1954,10 @@ impl OhosSwapchain {
     fn try_render_duo_fold(
         &mut self,
         queue: &CommandQueue,
-        src: &Texture,
+        inner_tex: &Texture,
+        outer_tex: Option<&Texture>,
         angle_deg: f32,
+        inner_rot_deg: u32,
     ) -> Option<Texture> {
         if self.duo_fold_init_failed {
             return None;
@@ -1506,12 +1974,18 @@ impl OhosSwapchain {
                 }
             }
         }
-        match self
-            .duo_fold_renderer
-            .as_mut()
-            .unwrap()
-            .render_fold(&self.device, queue, src, angle_deg)
-        {
+        let dst_w = self.extent.width;
+        let dst_h = self.extent.height;
+        match self.duo_fold_renderer.as_mut().unwrap().render_fold(
+            &self.device,
+            queue,
+            inner_tex,
+            outer_tex,
+            dst_w,
+            dst_h,
+            angle_deg,
+            inner_rot_deg,
+        ) {
             Ok(tex) => Some(tex),
             Err(err) => {
                 eprintln!("[harmonios] duo fold 3D render failed, falling back: {err}");
@@ -2204,21 +2678,57 @@ pub unsafe extern "C" fn hm_metal_objc_swapchain_present_iosurface(
                 }
             }
         }
-        // If the device is actively folding (0.5°..179.5°), render the live screen through
-        // the GPU 3D dual-quad perspective fold shader so the left half genuinely warps in 3D
-        // around the center spine while the right half stays flat and stationary.
+        // On iPhone Duo, render the complete 3D hinged case + live inner & outer displays
+        // directly at swapchain resolution so bezel, 3D extruded titanium side walls,
+        // hinge rail, power button, and perspective-warped screens are 100% pixel-locked at 120fps.
+        let is_duo = crate::darwin::sysctl::is_iphone_duo();
         let (duo_angle, _duo_posture, _duo_crease) = crate::darwin::iokit_sim::duo_state_snapshot();
-        let fold_active = duo_angle > 0.5 && duo_angle < 179.5 && base_tex.width() > base_tex.height();
-        let effective_tex = if fold_active {
-            match swapchain.try_render_duo_fold(queue, &base_tex, duo_angle) {
-                Some(folded) => folded,
+        let mut duo_case_rendered = false;
+        let effective_tex = if is_duo {
+            let (outer_id, inner_id) = crate::darwin::iokit_sim::duo_panel_surface_ids();
+            let inner_tex_opt = if inner_id != 0 && inner_id != base_surface_id {
+                crate::metal_objc::scanout_texture(inner_id)
+            } else {
+                None
+            };
+            let outer_tex_opt = if outer_id != 0 && outer_id != base_surface_id {
+                crate::metal_objc::scanout_texture(outer_id)
+            } else if outer_id == base_surface_id {
+                Some(base_tex.clone())
+            } else {
+                None
+            };
+            let inner_ref: &Texture = inner_tex_opt.as_ref().unwrap_or(&base_tex);
+            let outer_ref: Option<&Texture> = outer_tex_opt.as_ref();
+            let explicit_rot = source_rotation_deg();
+            let inner_rot = if (explicit_rot == 90 || explicit_rot == 270)
+                && inner_ref.width() < inner_ref.height()
+                && swapchain.extent.width > swapchain.extent.height
+            {
+                explicit_rot
+            } else {
+                0
+            };
+            match swapchain.try_render_duo_fold(queue, inner_ref, outer_ref, duo_angle, inner_rot) {
+                Some(folded) => {
+                    duo_case_rendered = true;
+                    folded
+                }
                 None => base_tex,
             }
         } else {
             base_tex
         };
 
-        if !fold_active && direct_scanout && overlays.is_empty() {
+        if duo_case_rendered {
+            // Already rendered at exact swapchain resolution and orientation;
+            // temporarily clear rotation so present_iosurface_direct blits 1:1.
+            let prev_rot = source_rotation_deg();
+            set_source_rotation_deg(0);
+            let res = unsafe { swapchain.present_iosurface_direct(queue, &effective_tex) };
+            set_source_rotation_deg(prev_rot);
+            res
+        } else if direct_scanout && overlays.is_empty() {
             unsafe { swapchain.present_iosurface_direct(queue, &effective_tex) }
         } else {
             unsafe { swapchain.present_with_overlays(queue, &effective_tex, &overlays) }

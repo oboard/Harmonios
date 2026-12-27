@@ -218,6 +218,121 @@ static DUO_CREASE_RECT_BITS: [AtomicU32; 4] = [
     AtomicU32::new(0),
     AtomicU32::new(0),
 ];
+/// Normalized screen rect `[u0, v0, u1, v1]` inside the full-stage Duo XComponent,
+/// updated by `DuoFoldRenderer` on each frame so touch hits stay 1:1 pixel-accurate.
+static DUO_TOUCH_RECT_BITS: [AtomicU32; 4] = [
+    AtomicU32::new(0),          // 0.0
+    AtomicU32::new(0),          // 0.0
+    AtomicU32::new(0x3f80_0000), // 1.0
+    AtomicU32::new(0x3f80_0000), // 1.0
+];
+static DUO_TOUCH_RECT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DUO_OUTER_SURFACE_ID: AtomicU32 = AtomicU32::new(0);
+static DUO_INNER_SURFACE_ID: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_duo_touch_rect(u0: f32, v0: f32, u1: f32, v1: f32) {
+    if !(u0.is_finite() && v0.is_finite() && u1.is_finite() && v1.is_finite()) {
+        return;
+    }
+    let u0 = u0.clamp(0.0, 1.0);
+    let v0 = v0.clamp(0.0, 1.0);
+    let u1 = u1.clamp(u0 + 0.01, 1.0);
+    let v1 = v1.clamp(v0 + 0.01, 1.0);
+    DUO_TOUCH_RECT_BITS[0].store(u0.to_bits(), Ordering::Relaxed);
+    DUO_TOUCH_RECT_BITS[1].store(v0.to_bits(), Ordering::Relaxed);
+    DUO_TOUCH_RECT_BITS[2].store(u1.to_bits(), Ordering::Relaxed);
+    DUO_TOUCH_RECT_BITS[3].store(v1.to_bits(), Ordering::Relaxed);
+    DUO_TOUCH_RECT_ACTIVE.store(true, Ordering::Release);
+}
+
+pub fn duo_touch_rect() -> Option<[f32; 4]> {
+    if !DUO_TOUCH_RECT_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    Some([
+        f32::from_bits(DUO_TOUCH_RECT_BITS[0].load(Ordering::Relaxed)),
+        f32::from_bits(DUO_TOUCH_RECT_BITS[1].load(Ordering::Relaxed)),
+        f32::from_bits(DUO_TOUCH_RECT_BITS[2].load(Ordering::Relaxed)),
+        f32::from_bits(DUO_TOUCH_RECT_BITS[3].load(Ordering::Relaxed)),
+    ])
+}
+
+pub fn record_duo_panel_surface(display: u8, layers: &[u32]) {
+    if !crate::darwin::sysctl::is_iphone_duo() {
+        return;
+    }
+    if let Some(&sid) = layers.iter().find(|&&id| id != 0) {
+        if display == 0 {
+            DUO_OUTER_SURFACE_ID.store(sid, Ordering::Release);
+        } else {
+            DUO_INNER_SURFACE_ID.store(sid, Ordering::Release);
+        }
+    }
+}
+
+/// Returns `(outer_surface_id, inner_surface_id)` cached from Duo display swaps.
+pub fn duo_panel_surface_ids() -> (u32, u32) {
+    (
+        DUO_OUTER_SURFACE_ID.load(Ordering::Acquire),
+        DUO_INNER_SURFACE_ID.load(Ordering::Acquire),
+    )
+}
+
+#[cfg(not(test))]
+fn schedule_duo_case_represent() {
+    if !crate::darwin::sysctl::is_iphone_duo() {
+        return;
+    }
+    if PRESENT_GPU_CALLBACK.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    static WAKE: OnceLock<std::sync::Arc<(Mutex<bool>, Condvar)>> = OnceLock::new();
+    let pair = WAKE.get_or_init(|| {
+        let p = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+        let bg = p.clone();
+        let _ = std::thread::Builder::new()
+            .name("hm-duo-case".into())
+            .spawn(move || {
+                let (lock, cv) = &*bg;
+                loop {
+                    {
+                        let mut dirty = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*dirty {
+                            dirty = cv.wait(dirty).unwrap_or_else(|e| e.into_inner());
+                        }
+                        *dirty = false;
+                    }
+                    let raw_gpu_cb = PRESENT_GPU_CALLBACK.load(Ordering::Acquire);
+                    if raw_gpu_cb == 0 {
+                        continue;
+                    }
+                    let (outer_id, inner_id) = duo_panel_surface_ids();
+                    let sid = if INNER_PANEL_ON.load(Ordering::Acquire) {
+                        if inner_id != 0 {
+                            inner_id
+                        } else {
+                            FRONT_SURFACE_ID.load(Ordering::Acquire)
+                        }
+                    } else if outer_id != 0 {
+                        outer_id
+                    } else {
+                        FRONT_SURFACE_ID.load(Ordering::Acquire)
+                    };
+                    if sid != 0 {
+                        let gpu_cb: PresentGpuSurfaceCallback =
+                            unsafe { std::mem::transmute(raw_gpu_cb) };
+                        let _ = gpu_cb(0, sid, std::ptr::null(), 0, false);
+                    }
+                }
+            });
+        p
+    });
+    let (lock, cv) = &**pair;
+    if let Ok(mut dirty) = lock.lock() {
+        *dirty = true;
+        cv.notify_one();
+    }
+}
 
 /// Update iPhone Duo hinge angle (`0.0..=180.0` deg) and posture (`0..=2`).
 /// Lock-free and safe to call from NAPI or UI threads.
@@ -2424,7 +2539,9 @@ fn sync_display_timing(reg: &mut SimRegistry) {
             } else {
                 "00000000-0000-0000-0000-000000000002"
             };
-            dict_set(props, "DisplayID", OsValue::num32(p.index as u32));
+            // Xcode iPhone Duo screenIDs: outer LCD = 1 (main), inner LCD-1 = 3.
+            // ID 1 is the system main LCD, so it must belong to the outer panel.
+            dict_set(props, "DisplayID", OsValue::num32(if p.index == 0 { 1 } else { 3 }));
             dict_set(props, "IOMFBDisplayPrimary", OsValue::num32(u32::from(p.index == 0)));
             dict_set(props, "primary", OsValue::Bool(p.index == 0));
             dict_set(props, "DisplayUUID", OsValue::String(uuid.to_string()));
@@ -5293,6 +5410,7 @@ fn enqueue_async_swap(swap: PendingAsyncSwap) {
                             let _ = wait_shared_event(*ev_id, *wait_val, 1000);
                         }
                     }
+                    record_duo_panel_surface(item.display, &item.layers);
                     if is_active_duo_display(item.display) {
                         crate::ohos_swapchain::set_source_rotation_deg(u32::from(item.rotation_deg));
                         present_iosurface_layers(
@@ -5655,7 +5773,16 @@ fn serve_iokit_request(
             };
             let found = {
                 let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
-                match_all(&reg, &m)
+                let mut found = match_all(&reg, &m);
+                // backboardd treats the first framebuffer returned as the main
+                // LCD, so always list the outer panel (DisplayID 1) first.
+                if crate::darwin::sysctl::is_iphone_duo()
+                    && found.len() >= 2
+                    && found.iter().all(|&i| reg.nodes[i].cls == "IOMobileFramebufferShim")
+                {
+                    found.sort_by_key(|&i| dt_u32(&reg.nodes[i], "DisplayID").unwrap_or(u32::MAX));
+                }
+                found
             };
             if m.get("IOProviderClass").and_then(|v| v.as_str()).is_some_and(|s| s.contains("Framebuffer")) {
                 super::xpc::console_line(process, format_args!("SimFB match pid={} id={} {m:?} {found:?}", process.pid, rq.id));
@@ -8082,7 +8209,33 @@ pub extern "C" fn hm_iokit_hid_scroll(dx: f32, dy: f32, time_ns: u64) {
 pub extern "C" fn hm_iokit_set_duo_hinge(angle_deg: f32, posture: u32) {
     set_duo_hinge_state(angle_deg, posture);
     #[cfg(not(test))]
-    schedule_hinge_sample();
+    {
+        schedule_hinge_sample();
+        schedule_duo_case_represent();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_is_iphone_duo() -> bool {
+    crate::darwin::sysctl::is_iphone_duo()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_iokit_get_duo_touch_rect(out_rect: *mut f32) -> bool {
+    if out_rect.is_null() {
+        return false;
+    }
+    if let Some(rect) = duo_touch_rect() {
+        unsafe {
+            *out_rect.add(0) = rect[0];
+            *out_rect.add(1) = rect[1];
+            *out_rect.add(2) = rect[2];
+            *out_rect.add(3) = rect[3];
+        }
+        true
+    } else {
+        false
+    }
 }
 
 #[no_mangle]

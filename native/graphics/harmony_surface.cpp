@@ -48,6 +48,7 @@ float hm_sim_get_display_render_scale();
 void hm_iokit_on_vsync_tick(uint64_t timestamp_ns, uint64_t period_ns, uint64_t seq,
     bool hardware_backed);
 const char *hm_metal_objc_last_error();
+bool hm_iokit_is_iphone_duo();
 }
 
 namespace {
@@ -532,7 +533,9 @@ bool hm_harmony_surface_present_iosurface_gpu(uint32_t /*swap_id*/, uint32_t bas
 
     uint32_t swW = w, swH = h;
     uint32_t srcW = 0, srcH = 0;
-    const bool hasSrcExtent = hm_gpu_iosurface_get_extent(base_surface_id, &srcW, &srcH) &&
+    const bool isDuo = hm_iokit_is_iphone_duo();
+    const bool hasSrcExtent = !isDuo &&
+        hm_gpu_iosurface_get_extent(base_surface_id, &srcW, &srcH) &&
         srcW > 0 && srcH > 0;
     if (hasSrcExtent && srcW <= srcH && w <= h && srcW < w && srcH < h) {
         const double srcAspect = static_cast<double>(srcW) / static_cast<double>(srcH);
