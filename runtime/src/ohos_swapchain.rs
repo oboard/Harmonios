@@ -860,15 +860,9 @@ impl DuoFoldRenderer {
 
         // Compute world-space halfW / halfH in isotropic NDC units (Y in [-1, +1], X in [-stageAspect, +stageAspect])
         let stage_aspect = (w as f32) / (h as f32);
-        let raw_iw = inner_tex.width().max(1) as f32;
-        let raw_ih = inner_tex.height().max(1) as f32;
-        let (eff_iw, eff_ih) = if inner_rot_deg % 180 == 90 {
-            (raw_ih, raw_iw)
-        } else {
-            (raw_iw, raw_ih)
-        };
-        let open_aspect = (eff_iw / eff_ih).clamp(0.45, 2.2);
-        // Outer case aspect including titanium hinge rail + bezel (measured 273/378 = 0.7222 in Xcode)
+        // Unfolded iPhone Duo is ALWAYS wide landscape (951x669 pt = 1.4215,
+        // measured 531/379 = 1.4011 in Xcode DeviceHub); folded outer case is portrait (0.7222).
+        let open_aspect = 1.4215f32;
         let closed_aspect = 0.7222f32;
 
         // Leave 7% margin so 3D perspective expansion (+4.5% at 90°) never clips.
@@ -910,6 +904,8 @@ impl DuoFoldRenderer {
         };
 
         // Publish exact normalized touch rect [u0, v0, u1, v1] inside XComponent so touches stay 1:1
+        // Folded cover shows the outer panel unrotated; inner uses inner_rot_deg.
+        crate::darwin::iokit_sim::set_duo_touch_rotation(if angle <= 2.0 { 0 } else { inner_rot_deg % 360 });
         if angle <= 2.0 {
             let s = cam_d / (cam_d - thickness);
             let u0 = 0.5 + ((spine_x + hinge_rail_w) * s / stage_aspect) * 0.5;
@@ -2701,14 +2697,9 @@ pub unsafe extern "C" fn hm_metal_objc_swapchain_present_iosurface(
             let inner_ref: &Texture = inner_tex_opt.as_ref().unwrap_or(&base_tex);
             let outer_ref: Option<&Texture> = outer_tex_opt.as_ref();
             let explicit_rot = source_rotation_deg();
-            let inner_rot = if (explicit_rot == 90 || explicit_rot == 270)
-                && inner_ref.width() < inner_ref.height()
-                && swapchain.extent.width > swapchain.extent.height
-            {
-                explicit_rot
-            } else {
-                0
-            };
+            // Unfolded case geometry uses wide-landscape 1.4215 aspect matching Xcode DeviceHub,
+            // while backboardd/SpringBoard already rasterize upright in texture UV space (0°).
+            let inner_rot = 0u32;
             match swapchain.try_render_duo_fold(queue, inner_ref, outer_ref, duo_angle, inner_rot) {
                 Some(folded) => {
                     duo_case_rendered = true;

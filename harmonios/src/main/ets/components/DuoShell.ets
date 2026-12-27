@@ -57,12 +57,8 @@ export struct DuoShell {
     const fitW = Math.max(120, stageW * 0.88);
     const fitH = Math.max(160, stageH * 0.88);
     const isFolded = this.hingeAngle <= 2;
-    const targetW = isFolded
-      ? DUO_OUTER_DISPLAY.width
-      : (this.frameLandscape ? DUO_INNER_DISPLAY.width : DUO_INNER_DISPLAY.height);
-    const targetH = isFolded
-      ? DUO_OUTER_DISPLAY.height
-      : (this.frameLandscape ? DUO_INNER_DISPLAY.height : DUO_INNER_DISPLAY.width);
+    const targetW = isFolded ? DUO_OUTER_DISPLAY.width : DUO_INNER_DISPLAY.width;
+    const targetH = isFolded ? DUO_OUTER_DISPLAY.height : DUO_INNER_DISPLAY.height;
     const bootFit = computeDuoViewport(fitW, fitH, targetW, targetH);
     const vpPerPt = bootFit.scale * 3;
     const bootOuterR = Math.max(16, Math.min(44, 55 * vpPerPt));

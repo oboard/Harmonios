@@ -7,7 +7,9 @@
   4. [DuoShell.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/components/DuoShell.ets) & [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)：`XComponent` 常驻全舞台尺寸、`#1B1A23` 统一画布底色、Xcode 风格底部姿态胶囊（闭合/半折/展开/角度滑块），并将折展插值升级为临界阻尼弹簧曲线（`1 - (1 + ωt)e^{-ωt}`, `ω = 6.8`, `8ms` tick）。
 - **验证**：
   - macOS 单元测试：`cargo test --lib ohos_swapchain::tests` **6/6 passed**（含 `duo_fold_msl_compiles_to_valid_air_and_library`）。
-  - 真机验证（`MRT-AL10` / `v1001574` / `hmruntime payloadSha256: a500ec0a86f752ec` / `harmonios payloadSha256: d5a6fd03fed63c47`）：实拍 `0°` 闭合态（左侧拉丝钛金属铰链轨 + 右侧大圆角与电源键）、`90°` 半折态（3D 挤压金属侧壁、左叶 3D 透视弯曲状态栏/组件/Dock、14° 右叶反倾与折痕阴影）及 `180°` 展开态（无中缝无缝大屏与统一外框），与 Xcode DeviceHub 录屏一致。
+  - 真机验证（`MRT-AL10` / `v1001583` / `hmruntime payloadSha256: 9f6f4707b4576a1b` / `harmonios payloadSha256: e12edd9d4e2b87b8`）：
+    - 修正展开态 `open_aspect` 固定为宽横屏 `1.4215`（`951×669 pt`，闭合态竖屏 `0.7222`），并保持 `inner_rot = 0°` 正向采样；
+    - 实拍 `0°` 闭合态（竖屏 + 左侧拉丝钛金属铰链轨 + 右侧大圆角与电源键）、`90°` 半折态（3D 挤压金属侧壁、左叶 3D 透视折弯、14° 右叶反倾与折痕阴影）及 `180°` 展开态（宽横屏 `1.4215` 无中缝大屏与统一外框），与 Xcode DeviceHub 录屏比例一致。
 
 ### 2026-12-27 `v1001566` `iPhone Duo` 展开态比例 1:1 与闭合/半折/展开实机验证
 
