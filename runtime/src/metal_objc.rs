@@ -1634,6 +1634,22 @@ pub extern "C" fn hm_metal_objc_last_error() -> *const c_char {
 #[path = "pipeline_history.rs"]
 mod pipeline_history;
 
+const DEFAULT_PIPELINE_WARMUP_BUDGET_MB: u64 = 64;
+const MAX_PIPELINE_WARMUP_BUDGET_MB: u64 = 512;
+const PIPELINE_RECORD_CHANNEL_CAP: usize = 1024;
+
+static PIPELINE_RECORDS_LOADED: AtomicU64 = AtomicU64::new(0);
+static PIPELINE_RECORDS_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+fn pipeline_warmup_byte_budget() -> u64 {
+    let mb = std::env::var("HM_PIPELINE_WARMUP_BUDGET_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_PIPELINE_WARMUP_BUDGET_MB)
+        .min(MAX_PIPELINE_WARMUP_BUDGET_MB);
+    mb * 1024 * 1024
+}
+
 fn pipeline_profile_path() -> Option<PathBuf> {
     if std::env::var_os("HM_PIPELINE_WARMUP").as_deref() == Some(std::ffi::OsStr::new("0")) {
         return None;
@@ -1668,9 +1684,11 @@ fn start_pipeline_history(
                 false
             }
         });
-        if !records.is_empty() {
+        PIPELINE_RECORDS_LOADED.store(records.len() as u64, Ordering::Relaxed);
+        let budget = pipeline_warmup_byte_budget();
+        if !records.is_empty() && budget > 0 {
             // One background worker, lower priority than foreground pipeline requests.
-            device.warm(records, 16 * 1024 * 1024);
+            device.warm(records, budget);
         }
         drop(device);
         let mut history = pipeline_history::History::default();
@@ -1701,10 +1719,16 @@ pub unsafe extern "C" fn hm_metal_pipeline_report(buf: *mut c_char, cap: usize) 
     let w = dev.warm_statistics();
     let c = dev.shader_cache_statistics();
     let msg = format!(
-        "made={} unmade={} warmed={} translated={} unread={} failed={} skipped={} driverHits={} driverMisses={} renderHits={} renderMisses={} createUs={} maxUs={}",
+        "made={} unmade={} warmed={} translated={} unread={} failed={} notRun={} notWarm={} loaded={} drop={} warmB={} driverHits={} driverMisses={} dLoad={} dSave={} dFound={} dUnch={} wOnThr={} renderHits={} renderMisses={} createUs={} maxUs={}",
         w.records_made, w.records_unmade, w.records_warmed, w.records_translated,
-        w.records_unread, w.records_failed, w.records_not_run + w.records_not_warmable,
-        c.driver_pipeline_hits, c.driver_pipeline_misses, c.render_pipeline_hits, c.render_pipeline_misses,
+        w.records_unread, w.records_failed, w.records_not_run, w.records_not_warmable,
+        PIPELINE_RECORDS_LOADED.load(Ordering::Relaxed),
+        PIPELINE_RECORDS_DROPPED.load(Ordering::Relaxed),
+        w.pipeline_bytes,
+        c.driver_pipeline_hits, c.driver_pipeline_misses,
+        c.driver_loads, c.driver_saves, c.driver_data_found, c.driver_data_unchanged,
+        c.writes_on_thread,
+        c.render_pipeline_hits, c.render_pipeline_misses,
         RENDER_CREATE_US.load(Ordering::Relaxed), RENDER_CREATE_MAX_US.load(Ordering::Relaxed)
     );
     let n = msg.len().min(cap - 1);
@@ -1723,12 +1747,16 @@ fn get_or_create_shared_device() -> Result<Device, String> {
         return Ok(existing.clone());
     }
     let profile = pipeline_profile_path();
-    let (tx, rx) = std::sync::mpsc::sync_channel(256);
+    let (tx, rx) = std::sync::mpsc::sync_channel(PIPELINE_RECORD_CHANNEL_CAP);
     let options = |surface| {
         let mut options = device_options(surface);
         if profile.is_some() {
             let tx = tx.clone();
-            options.pipeline_records = Some(Arc::new(move |r| { let _ = tx.try_send(r); }));
+            options.pipeline_records = Some(Arc::new(move |r| {
+                if tx.try_send(r).is_err() {
+                    PIPELINE_RECORDS_DROPPED.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
         }
         options
     };

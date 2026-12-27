@@ -687,7 +687,9 @@ impl RgbaBlitRenderer {
         dst_h: u32,
         slot: usize,
         flip_180: bool,
-    ) -> Result<Texture, String> {
+        #[cfg_attr(target_os = "android", allow(unused_variables))]
+        signal_sem: Option<vk::Semaphore>,
+    ) -> Result<(Texture, CommandBuffer), String> {
         if dst_w == 0 || dst_h == 0 {
             return Err("rgba blit zero extent".to_owned());
         }
@@ -776,8 +778,12 @@ impl RgbaBlitRenderer {
         enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0)
             .map_err(|e| e.to_string())?;
         enc.end_encoding().map_err(|e| e.to_string())?;
+        #[cfg(not(target_os = "android"))]
+        if let Some(sem) = signal_sem {
+            unsafe { cmd.encode_signal_vk_semaphore(sem) }.map_err(|e| e.to_string())?;
+        }
         cmd.commit().map_err(|e| e.to_string())?;
-        Ok(dst)
+        Ok((dst, cmd))
     }
 }
 
@@ -1363,7 +1369,7 @@ impl OhosSwapchain {
         let is_landscape = src_width > src_height;
         let flip_180 = is_landscape && !crate::darwin::sysctl::is_iphone_duo();
         record_source_orientation(is_landscape);
-        let (effective_tex, eff_w, eff_h, src_matches_swapchain) = if self.needs_blit
+        let (effective_tex, eff_w, eff_h, src_matches_swapchain, prebuilt_sync_cmd) = if self.needs_blit
             && !self.rgba_blit_init_failed
         {
             if self.rgba_blit_renderer.is_none() {
@@ -1376,6 +1382,10 @@ impl OhosSwapchain {
                 }
             }
             if let Some(renderer) = self.rgba_blit_renderer.as_mut() {
+                #[cfg(not(target_os = "android"))]
+                let sig = Some(self.src_ready_semaphores[slot]);
+                #[cfg(target_os = "android")]
+                let sig = None;
                 match renderer.blit_to_rgba(
                     &self.device,
                     queue,
@@ -1384,27 +1394,36 @@ impl OhosSwapchain {
                     self.extent.height,
                     slot,
                     flip_180,
+                    sig,
                 ) {
-                    Ok(rgba_tex) => (rgba_tex, self.extent.width, self.extent.height, true),
+                    Ok((rgba_tex, blit_cmd)) => {
+                        (rgba_tex, self.extent.width, self.extent.height, true, Some(blit_cmd))
+                    }
                     Err(err) => {
                         eprintln!("[harmonios] rgba blit render failed: {err}");
-                        (texture.clone(), src_width, src_height, false)
+                        (texture.clone(), src_width, src_height, false, None)
                     }
                 }
             } else {
-                (texture.clone(), src_width, src_height, false)
+                (texture.clone(), src_width, src_height, false, None)
             }
         } else {
-            (texture.clone(), src_width, src_height, false)
+            (texture.clone(), src_width, src_height, false, None)
         };
         let src_image = unsafe { effective_tex.vk_image() }
             .ok_or_else(|| "IOSurface texture has no raw VkImage".to_owned())?;
 
-        let sync_cmd = queue.command_buffer().map_err(|e| e.to_string())?;
-        #[cfg(not(target_os = "android"))]
-        unsafe { sync_cmd.encode_signal_vk_semaphore(self.src_ready_semaphores[slot]) }
-            .map_err(|e| e.to_string())?;
-        sync_cmd.commit().map_err(|e| e.to_string())?;
+        let sync_cmd = match prebuilt_sync_cmd {
+            Some(cmd) => cmd,
+            None => {
+                let cmd = queue.command_buffer().map_err(|e| e.to_string())?;
+                #[cfg(not(target_os = "android"))]
+                unsafe { cmd.encode_signal_vk_semaphore(self.src_ready_semaphores[slot]) }
+                    .map_err(|e| e.to_string())?;
+                cmd.commit().map_err(|e| e.to_string())?;
+                cmd
+            }
+        };
 
         let status = {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1535,6 +1554,23 @@ impl PresentCore {
         let vk_device = handles.device;
         let fence = self.in_flight_fences[slot];
 
+        // Wait until `sync_cmd` is scheduled BEFORE waiting on `fence[slot]`
+        // and BEFORE acquiring a swapchain image:
+        // 1. Overlapping the CPU lowering/scheduler wait (`sync_cmd`) with the
+        //    GPU execution of slot `slot-2` (`fence[slot]`) avoids serializing
+        //    `swS + swF`.
+        // 2. Keeping both waits before `acquire_next_image` guarantees we never
+        //    hold a HarmonyOS 4-buffer BufferQueue slot while shaders compile
+        //    or GPU work is still queued.
+        let t_sched = std::time::Instant::now();
+        #[cfg(target_os = "android")]
+        sync_cmd.wait_until_completed().map_err(|e| e.to_string())?;
+        #[cfg(not(target_os = "android"))]
+        let src_ready_sem = self.src_ready_semaphores[slot];
+        #[cfg(not(target_os = "android"))]
+        sync_cmd.wait_until_scheduled().map_err(|e| e.to_string())?;
+        let sched_us = t_sched.elapsed().as_micros() as u64;
+
         let t_enter = std::time::Instant::now();
         // Wait for the previous use of this slot (2 frames ago) so its
         // acquire semaphore, src_ready semaphore, and command buffer are idle.
@@ -1546,18 +1582,6 @@ impl PresentCore {
                 .map_err(|e| format!("vkWaitForFences(slot) failed: {e:?}"))?;
         }
         let fence_us = t_enter.elapsed().as_micros() as u64;
-
-        // Wait until `sync_cmd` is scheduled/completed BEFORE acquiring a
-        // swapchain image so we never hold a BufferQueue slot while shaders
-        // compile or GPU work is still queued.
-        let t_sched = std::time::Instant::now();
-        #[cfg(target_os = "android")]
-        sync_cmd.wait_until_completed().map_err(|e| e.to_string())?;
-        #[cfg(not(target_os = "android"))]
-        let src_ready_sem = self.src_ready_semaphores[slot];
-        #[cfg(not(target_os = "android"))]
-        sync_cmd.wait_until_scheduled().map_err(|e| e.to_string())?;
-        let sched_us = t_sched.elapsed().as_micros() as u64;
 
         let t_acq = std::time::Instant::now();
         let acquire_sem = self.acquire_semaphores[slot];

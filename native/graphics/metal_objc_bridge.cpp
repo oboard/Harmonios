@@ -238,10 +238,27 @@ struct FastSlot {
     FacadeKind kind = FacadeKind::Count;
     uint64_t gen = 0;
     bool hasNoCopy = false;
+    const uint8_t *noCopySrcPtr = nullptr;
+    uint64_t noCopyBufHandle = 0;
+    uint64_t noCopyCopyOffset = 0;
+    uint64_t noCopyCopyLen = 0;
+    uint64_t syncedEpoch = 0;
 };
 constexpr size_t kFastCacheSize = 256;
 std::array<std::atomic<uint64_t>, static_cast<size_t>(FacadeKind::Count)> gKindCacheGen {};
 thread_local std::array<FastSlot, kFastCacheSize> t_fastCache {};
+// Per-thread epochs for deduplicating redundant noCopy CPU->VkBuffer copies:
+// - t_noCopyPassEpoch bumps on encoder begin/end and command buffer commit
+//   (textures backed by noCopy buffers only need one sync per render pass).
+// - t_noCopyDrawEpoch also bumps on every draw so repeated buffer binds before
+//   a draw sync once while CPU writes between draws are still picked up.
+thread_local uint64_t t_noCopyPassEpoch = 1;
+thread_local uint64_t t_noCopyDrawEpoch = 1;
+
+inline void BumpNoCopyEpochs() {
+    ++t_noCopyPassEpoch;
+    ++t_noCopyDrawEpoch;
+}
 
 inline void InitKindCacheGensOnce() {
     static std::once_flag s_once;
@@ -269,11 +286,23 @@ inline size_t FastCacheSlot(void *obj) {
     return ((p >> 4) ^ (p >> 12)) & (kFastCacheSize - 1);
 }
 
-bool LookupHandle(void *obj, uint64_t &outHandle, FacadeKind &outKind, bool *outHasNoCopy = nullptr) {
+inline void UpdateFastSlotNoCopy(void *obj, const HandleEntry &e) {
+    if (!obj) return;
+    FastSlot &slot = t_fastCache[FastCacheSlot(obj)];
+    if (slot.obj == obj) {
+        const bool hasNoCopy = (e.noCopyPtr != nullptr && e.noCopyBufHandle != 0 && e.noCopyCopyLen > 0);
+        slot.hasNoCopy = hasNoCopy;
+        slot.noCopySrcPtr = reinterpret_cast<const uint8_t *>(e.noCopyPtr);
+        slot.noCopyBufHandle = e.noCopyBufHandle;
+        slot.noCopyCopyOffset = e.noCopyCopyOffset;
+        slot.noCopyCopyLen = e.noCopyCopyLen;
+        slot.syncedEpoch = 0;
+    }
+}
+
+bool LookupHandleSlot(void *obj, FastSlot *&outSlot) {
     if (!obj) {
-        outHandle = 0;
-        outKind = FacadeKind::Count;
-        if (outHasNoCopy) *outHasNoCopy = false;
+        outSlot = nullptr;
         return false;
     }
     InitKindCacheGensOnce();
@@ -282,76 +311,90 @@ bool LookupHandle(void *obj, uint64_t &outHandle, FacadeKind &outKind, bool *out
         const size_t kIdx = static_cast<size_t>(slot.kind);
         if (kIdx < gKindCacheGen.size() &&
             slot.gen == gKindCacheGen[kIdx].load(std::memory_order_acquire)) {
-            outHandle = slot.handle;
-            outKind = slot.kind;
-            if (outHasNoCopy) *outHasNoCopy = slot.hasNoCopy;
+            outSlot = &slot;
             return true;
         }
     }
+    uint64_t handle = 0;
+    FacadeKind kind = FacadeKind::Count;
     bool hasNoCopy = false;
+    const uint8_t *noCopySrcPtr = nullptr;
+    uint64_t noCopyBufHandle = 0;
+    uint64_t noCopyCopyOffset = 0;
+    uint64_t noCopyCopyLen = 0;
     {
         std::lock_guard<std::mutex> lock(R().handleMutex);
         auto it = R().handles.find(obj);
         if (it == R().handles.end()) {
-            outHandle = 0;
-            outKind = FacadeKind::Count;
-            if (outHasNoCopy) *outHasNoCopy = false;
+            outSlot = nullptr;
             return false;
         }
-        outHandle = it->second.handle;
-        outKind = it->second.kind;
+        handle = it->second.handle;
+        kind = it->second.kind;
         hasNoCopy = (it->second.noCopyPtr != nullptr && it->second.noCopyBufHandle != 0 && it->second.noCopyCopyLen > 0);
+        if (hasNoCopy) {
+            noCopySrcPtr = reinterpret_cast<const uint8_t *>(it->second.noCopyPtr);
+            noCopyBufHandle = it->second.noCopyBufHandle;
+            noCopyCopyOffset = it->second.noCopyCopyOffset;
+            noCopyCopyLen = it->second.noCopyCopyLen;
+        }
     }
-    const size_t kIdx = static_cast<size_t>(outKind);
+    const size_t kIdx = static_cast<size_t>(kind);
     const uint64_t gen = (kIdx < gKindCacheGen.size())
         ? gKindCacheGen[kIdx].load(std::memory_order_acquire)
         : 0;
-    slot = {obj, outHandle, outKind, gen, hasNoCopy};
-    if (outHasNoCopy) *outHasNoCopy = hasNoCopy;
+    slot = {
+        obj, handle, kind, gen, hasNoCopy,
+        noCopySrcPtr, noCopyBufHandle, noCopyCopyOffset, noCopyCopyLen, 0
+    };
+    outSlot = &slot;
+    return true;
+}
+
+bool LookupHandle(void *obj, uint64_t &outHandle, FacadeKind &outKind, bool *outHasNoCopy = nullptr) {
+    FastSlot *slot = nullptr;
+    if (!LookupHandleSlot(obj, slot)) {
+        outHandle = 0;
+        outKind = FacadeKind::Count;
+        if (outHasNoCopy) *outHasNoCopy = false;
+        return false;
+    }
+    outHandle = slot->handle;
+    outKind = slot->kind;
+    if (outHasNoCopy) *outHasNoCopy = slot->hasNoCopy;
     return true;
 }
 
 uint64_t HandleOf(void *obj) {
-    uint64_t h = 0;
-    FacadeKind k = FacadeKind::Count;
-    return LookupHandle(obj, h, k) ? h : 0;
+    FastSlot *slot = nullptr;
+    return LookupHandleSlot(obj, slot) ? slot->handle : 0;
 }
 
-void SyncNoCopyIfNeeded(void *obj, bool hasNoCopy) {
-    if (__builtin_expect(!hasNoCopy || !obj, 1)) return;
-    const uint8_t *srcPtr = nullptr;
-    uint64_t bufH = 0;
-    uint64_t off = 0;
-    uint64_t copyLen = 0;
-    {
-        std::lock_guard<std::mutex> lock(R().handleMutex);
-        auto it = R().handles.find(obj);
-        if (it == R().handles.end() || !it->second.noCopyPtr || !it->second.noCopyBufHandle || it->second.noCopyCopyLen == 0) {
-            return;
-        }
-        srcPtr = reinterpret_cast<const uint8_t *>(it->second.noCopyPtr);
-        bufH = it->second.noCopyBufHandle;
-        off = it->second.noCopyCopyOffset;
-        copyLen = it->second.noCopyCopyLen;
+void SyncNoCopyFromSlot(FastSlot &slot, bool allowDedup) {
+    if (__builtin_expect(!slot.hasNoCopy || !slot.noCopySrcPtr || !slot.noCopyBufHandle || slot.noCopyCopyLen == 0, 0)) {
+        return;
     }
-    uint8_t *dstPtr = reinterpret_cast<uint8_t *>(hm_metal_objc_buffer_contents(bufH));
-    const uint64_t dstLen = hm_metal_objc_buffer_length(bufH);
-    if (!dstPtr || off >= dstLen) return;
-    const uint64_t clamped = std::min<uint64_t>(copyLen, dstLen - off);
+    const uint64_t curEpoch = (slot.kind == FacadeKind::Texture) ? t_noCopyPassEpoch : t_noCopyDrawEpoch;
+    if (allowDedup && slot.syncedEpoch == curEpoch) {
+        return;
+    }
+    uint8_t *dstPtr = reinterpret_cast<uint8_t *>(hm_metal_objc_buffer_contents(slot.noCopyBufHandle));
+    const uint64_t dstLen = hm_metal_objc_buffer_length(slot.noCopyBufHandle);
+    if (!dstPtr || slot.noCopyCopyOffset >= dstLen) return;
+    const uint64_t clamped = std::min<uint64_t>(slot.noCopyCopyLen, dstLen - slot.noCopyCopyOffset);
     if (clamped > 0) {
-        std::memcpy(dstPtr + off, srcPtr + off, static_cast<size_t>(clamped));
+        std::memcpy(dstPtr + slot.noCopyCopyOffset, slot.noCopySrcPtr + slot.noCopyCopyOffset, static_cast<size_t>(clamped));
     }
+    slot.syncedEpoch = curEpoch;
 }
 
-uint64_t HandleOfSynced(void *obj) {
-    uint64_t h = 0;
-    FacadeKind k = FacadeKind::Count;
-    bool hasNoCopy = false;
-    if (!LookupHandle(obj, h, k, &hasNoCopy)) return 0;
-    if (__builtin_expect(hasNoCopy, 0)) {
-        SyncNoCopyIfNeeded(obj, true);
+uint64_t HandleOfSynced(void *obj, bool allowDedup = true) {
+    FastSlot *slot = nullptr;
+    if (!LookupHandleSlot(obj, slot)) return 0;
+    if (__builtin_expect(slot->hasNoCopy, 0)) {
+        SyncNoCopyFromSlot(*slot, allowDedup);
     }
-    return h;
+    return slot->handle;
 }
 
 FacadeKind KindOf(void *obj) {
@@ -967,6 +1010,7 @@ void *DeviceNewBufferNoCopy(void *self, void *, void *bytes, uint64_t len, uint6
             it->second.noCopyBufHandle = it->second.handle;
             it->second.noCopyCopyOffset = 0;
             it->second.noCopyCopyLen = len;
+            UpdateFastSlotNoCopy(obj, it->second);
         }
     }
     return obj;
@@ -1942,6 +1986,7 @@ void *BufferNewTexture(void *self, void *, void *desc, uint64_t offset, uint64_t
                 const uint64_t avail = bufIt->second.noCopyLen - offset;
                 const uint64_t sliceBytes = (bpr > 0 && h > 0) ? (bpr * h) : avail;
                 dstIt->second.noCopyCopyLen = std::min<uint64_t>(sliceBytes, avail);
+                UpdateFastSlotNoCopy(obj, dstIt->second);
             }
         }
     }
@@ -1977,6 +2022,7 @@ void *BufferNewLinearTexture(void *self, void *, void *desc, uint64_t offset, ui
                 const uint64_t avail = bufIt->second.noCopyLen - offset;
                 const uint64_t sliceBytes = (bpr > 0 && h > 0) ? (bpr * h) : avail;
                 dstIt->second.noCopyCopyLen = std::min<uint64_t>(sliceBytes, avail);
+                UpdateFastSlotNoCopy(obj, dstIt->second);
             }
         }
     }
@@ -2060,6 +2106,7 @@ void *WrapTexView(void *self, uint64_t viewHandle) {
             dstIt->second.noCopyBufHandle = srcIt->second.noCopyBufHandle;
             dstIt->second.noCopyCopyOffset = srcIt->second.noCopyCopyOffset;
             dstIt->second.noCopyCopyLen = srcIt->second.noCopyCopyLen;
+            UpdateFastSlotNoCopy(obj, dstIt->second);
         }
     }
     return obj;
@@ -2268,6 +2315,7 @@ void BoostCurrentThreadQoS(uint32_t pid) {
 }
 
 void CBCommit(void *self, void *) {
+    BumpNoCopyEpochs();
     const uint32_t curPid = CurrentPid();
     ScopedBbTimer bbTimer(curPid, g_bbCommitUs);
     BoostCurrentThreadQoS(curPid);
@@ -2563,6 +2611,7 @@ void *CBRenderEncoder(void *self, void *, void *desc) {
         return nullptr;
     }
     RecordGpuPidPass(CurrentPid());
+    BumpNoCopyEpochs();
     void *facade = MakeFacade(FacadeKind::RenderEncoder, encH, self);
     return Autorelease(facade);
 }
@@ -2588,14 +2637,16 @@ void EncSetScissor(void *self, void *, MTLScissorRect r) {
     hm_metal_objc_encoder_set_scissor(HandleOf(self), r.x, r.y, r.width, r.height);
 }
 void EncSetVertexBuffer(void *self, void *, void *buf, uint64_t off, uint64_t idx) {
-    ScopedBbTimer bbTimer(CurrentPid(), g_bbSetUs);
+    const uint32_t curPid = CurrentPid();
+    ScopedBbTimer bbTimer(curPid, g_bbSetUs);
     const uint64_t bh = HandleOfSynced(buf);
-    if (CurrentPid() > 50) {
+    if (curPid > 50) {
         static std::atomic<uint32_t> s_vbLogs {0};
-        if (s_vbLogs.fetch_add(1, std::memory_order_relaxed) < 12) {
+        if (__builtin_expect(s_vbLogs.load(std::memory_order_relaxed) < 12, 0) &&
+            s_vbLogs.fetch_add(1, std::memory_order_relaxed) < 12) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
                 "AppSetVertexBuf pid=%{public}u idx=%{public}llu off=%{public}llu bh=%{public}llu",
-                CurrentPid(), (unsigned long long)idx, (unsigned long long)off, (unsigned long long)bh);
+                curPid, (unsigned long long)idx, (unsigned long long)off, (unsigned long long)bh);
         }
     }
     hm_metal_objc_encoder_set_buffer(HandleOf(self), bh, off, idx, 0);
@@ -2741,6 +2792,7 @@ bool TryBindDummyMissingVertexBuffer(uint64_t eh, const char *err) {
 }
 
 void EncDrawBaseInst(void *self, void *, uint64_t prim, uint64_t start, uint64_t count, uint64_t inst, uint64_t baseInst) {
+    ++t_noCopyDrawEpoch;
     const uint32_t curPid = CurrentPid();
     ScopedBbTimer bbTimer(curPid, g_bbDrawUs);
     RecordGpuPidDraw(curPid);
@@ -2763,6 +2815,7 @@ void EncDraw(void *s, void *, uint64_t p, uint64_t st, uint64_t c) { EncDrawBase
 void EncDrawIdxBase(void *self, void *, uint64_t prim, uint64_t count, uint64_t idxType,
     void *idxBuf, uint64_t idxOff, uint64_t inst, int64_t baseVtx, uint64_t baseInst)
 {
+    ++t_noCopyDrawEpoch;
     const uint32_t curPid = CurrentPid();
     ScopedBbTimer bbTimer(curPid, g_bbDrawUs);
     RecordGpuPidDraw(curPid);
@@ -2790,6 +2843,7 @@ void EncDrawIdx(void *s, void *, uint64_t p, uint64_t c, uint64_t t, void *b, ui
 
 void EncEnd(void *self, void *) {
     ScopedBbTimer bbTimer(CurrentPid(), g_bbEndUs);
+    BumpNoCopyEpochs();
     const uint64_t h = TakeHandle(self, FacadeKind::RenderEncoder);
     if (h) hm_metal_objc_encoder_end(h);
 }
@@ -2798,17 +2852,18 @@ void EncEnd(void *self, void *) {
 // MTLBlitCommandEncoder & MTLComputeCommandEncoder
 // ============================================================================
 void *CBBlitEncoder(void *self, void *) {
+    BumpNoCopyEpochs();
     return Autorelease(MakeFacade(FacadeKind::BlitEncoder, hm_metal_objc_command_buffer_blit_encoder(HandleOf(self)), self));
 }
 void *CBBlitEncoderDesc(void *self, void *, void *) { return CBBlitEncoder(self, nullptr); }
 
 void BlitBufToBuf(void *s, void *, void *src, uint64_t so, void *dst, uint64_t doff, uint64_t sz) {
-    hm_metal_objc_blit_copy_buffer_to_buffer(HandleOf(s), HandleOfSynced(src), so, HandleOf(dst), doff, sz);
+    hm_metal_objc_blit_copy_buffer_to_buffer(HandleOf(s), HandleOfSynced(src, false), so, HandleOf(dst), doff, sz);
 }
 void BlitBufToTex(void *s, void *, void *src, uint64_t so, uint64_t bpr, uint64_t bpi, MTLSize sz,
     void *dst, uint64_t slc, uint64_t lvl, MTLOrigin orig)
 {
-    const uint64_t srcH = HandleOfSynced(src);
+    const uint64_t srcH = HandleOfSynced(src, false);
     const uint64_t dstH = HandleOf(dst);
     if (sz.width == 2 && sz.height == 2) {
         const uint64_t slen = hm_metal_objc_buffer_length(srcH);
@@ -2838,7 +2893,7 @@ void BlitBufToTexOpts(void *s, void *, void *src, uint64_t so, uint64_t bpr, uin
 void BlitTexToBuf(void *s, void *, void *src, uint64_t slc, uint64_t lvl, MTLOrigin orig, MTLSize sz,
     void *dst, uint64_t doff, uint64_t bpr, uint64_t bpi)
 {
-    hm_metal_objc_blit_copy_texture_to_buffer(HandleOf(s), HandleOfSynced(src), slc, lvl,
+    hm_metal_objc_blit_copy_texture_to_buffer(HandleOf(s), HandleOfSynced(src, false), slc, lvl,
         orig.x, orig.y, orig.z, sz.width, sz.height, sz.depth, HandleOf(dst), doff, bpr, bpi);
 }
 void BlitTexToBufOpts(void *s, void *, void *src, uint64_t slc, uint64_t lvl, MTLOrigin orig, MTLSize sz,
@@ -2851,7 +2906,7 @@ void BlitTexToTex(void *s, void *, void *src, uint64_t ss, uint64_t sl, MTLOrigi
 {
     const uint64_t dstH = HandleOf(dst);
     hm_gpu_cb_note_texture_write(HandleOf(CommonParent(s, nullptr)), dstH);
-    hm_metal_objc_blit_copy_texture_to_texture(HandleOf(s), HandleOfSynced(src), ss, sl,
+    hm_metal_objc_blit_copy_texture_to_texture(HandleOf(s), HandleOfSynced(src, false), ss, sl,
         so.x, so.y, so.z, sz.width, sz.height, sz.depth, dstH, ds, dl, dorig.x, dorig.y, dorig.z);
 }
 void BlitTexWhole(void *s, void *, void *src, void *dst) {
@@ -2880,6 +2935,7 @@ void BlitFillBuf(void *s, void *, void *buf, NSRange r, uint8_t val) {
 }
 void BlitGenMips(void *s, void *, void *tex) { hm_metal_objc_blit_generate_mipmaps(HandleOf(s), HandleOf(tex)); }
 void BlitEnd(void *self, void *) {
+    BumpNoCopyEpochs();
     const uint64_t h = TakeHandle(self, FacadeKind::BlitEncoder);
     if (h) hm_metal_objc_blit_end(h);
 }
