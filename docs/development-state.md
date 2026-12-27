@@ -1,3 +1,23 @@
+### 2026-12-27 `iPhone Duo`（`v1001552`）帧率突破验证（`ni.att=0`、`bbMs=2.35 ms/帧`、`56.9–61.2 FPS`、`createUs 19.47s -> 0.12s`）与壁纸/小组件/Rust 服务进展
+
+- **真机实测结果（`MRT-AL10` / `iPhone19,4` 外屏 `1398×2034 @3x`）**：
+  - **基线（`24708`）→ 优化后（`v1001552` / `53712`、`54780`、`57299`）**：
+    - `M2vCounts` `ni.att`（`ExtendedRange` 拒绝直录）：`196–888` → **`0`**（壁纸开启后出现 `inl=77 ni(dc=0 att=0 lay=0 act=0 drw=0)` 100% 直录）；
+    - `bbMs` 单帧 CPU 编码：`10.6–14.5 ms/帧`（`n=293–306 ms` 尖峰）→ **`2.35 ms/帧`**（57 帧 / 1672 draws：`e=10 d=88 n=19 c=4 s=12 r=1`）；
+    - `SimPipeline`：`warmed=49` → **`131` (+`translated=48`, `loaded=179/179`, `drop=0`)**、`driverMisses=43` → **`0`**（`dSave=0`, `wOnThr=0`）、`createUs=19.47 s` → **`0.12 s`（启动）/ `0.37–0.59 s`（稳态）**、`maxUs=868.7 ms` → **`18.9–100.1 ms`**；
+    - 动画突发 FPS：`12.6–39.4 fps` / `dtUs p95=75–911 ms` → **`56.9–61.2 fps` / `dtUs p95=18.8–19.8 ms`**，`sw=4/465/375`；截图确认桌面与图标正常无花屏；
+    - 注：`harmonios shell input swipe` 合成触摸按 10Hz 发包导致不翻页（仅 1 pass/frame），需真机物理滑动做持续翻页评估。
+- **本轮已合入并验证的核心改动**：
+  1. **`metal2vulkan-runtime` `inline_first.rs` + `work_counts.rs`**：证明 `nan_clear::keeps_nan_sign` 在 `called==true` 时恒为 `false`，放开无 `stand_in`/`planes`/`linear_bound` 的 `ExtendedRange`（`BGR10XR`/`RGB10A82PXR10`）直录（`HM_M2V_INLINE_XR=0` 可回退），并拆分 `AttachmentsRefused` 细分计数。
+  2. **`metal2vulkan-runtime` `render.rs`**：消除 `degrade_extended_range_blends` 每 draw 的 `BTreeMap`/`Vec` 堆分配、`RenderLowering::draw` 2 次 `Arc` clone 与重复 `shape_inputs()`。
+  3. **`metal2vulkan-runtime` `exit_guard.rs` + `shader_cache/{worker,driver}.rs`**：OHOS/Linux `lower_to_utility()` 通过 `SYS_gettid` + `setpriority(10)` + `OH_QoS_SetThreadQoS(1)` 降 `metal2vulkan-warm` 优先级；`QUEUED_WRITES=256`、`QUEUED_BYTES=64 MiB`；`driver.rs` 对已保存的 cache 跳过冗余 `vkGetPipelineCacheData` + SHA-256。
+  4. **`native/graphics/metal_objc_bridge.cpp`**：TLS `FastSlot` 缓存不可变 `noCopy` 元数据并修复创建线程 `hasNoCopy=false` 过期槽；新增 `t_noCopyPassEpoch` / `t_noCopyDrawEpoch` 去重 `memcpy`；去掉 `EncSetVertexBuffer` 热路径原子 RMW。
+  5. **`runtime/src/ohos_swapchain.rs`**：重叠 `wait_until_scheduled()` 与 `wait_for_fences()`，并将 `encode_signal_vk_semaphore` 合并进 `RgbaBlitRenderer::blit_to_rgba` command buffer（`ohos_swapchain::tests` 6/6 passed）。
+  6. **`runtime/src/metal_objc.rs`**：预热预算 `16 MiB` → `64 MiB`（`HM_PIPELINE_WARMUP_BUDGET_MB`），`pipeline_records` 通道 `256` → `1024`，扩展 `SimPipeline` 诊断字段。
+  7. **壁纸/小组件与 Rust 服务**：
+     - 查明 Duo 默认 `features.json` 为 `wallpaperEnabled: false` / `widgetsEnabled: false`；`vpm_proc.rs` 修复 `WeatherWidget.appex` 门控与 `stamp_final` 不匹配。真机写入合法 JSON 后 `PosterBoard` 与 `WidgetRenderer_Default` 均成功拉起，但 `r=3` 时 `VmRSS=3757MB` 触发 `pressure-cold-ui` 驱逐了 `PosterBoard`（后续需给 `PosterBoard`/`WidgetRenderer` 加启动保护并启用瘦身后的 Rust 服务）。
+     - Rust 服务 `cfprefsd.rs`（消除永久负缓存、补齐 `ByHost`/`Managed Preferences`，6/6 passed）与 `notification_center.rs`（共享 `Arc<str>`、自动裁剪无订阅且 `state==0` 名称、硬上限与 500/s 突发抑制，4/4 passed）均已修毕，待单独开开关上真机验证（合计预计再省 `~75–80 thr`、`~4,100–4,500 VMAs`）。
+
 ### 2026-12-27 安装器接入 Apple TV 4K（完整 OTA `.aea`）与 HomeView（`.ipsw`）内置下载及端侧解包（仅单测与构建验证）
 
 - **改动内容**：
