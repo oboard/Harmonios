@@ -2184,6 +2184,12 @@ void RunVirtualProcessThread(SpawnJob job)
         if (isForegroundPriority || isWebKitHelper) {
             uint64_t rssMb = HmDataPager::CurrentVmRssMb();
             if (rssMb > 3800) {
+                // Reclaim clean file-backed pages before killing live wallpaper/widget hosts.
+                (void)HmDataPager::ReclaimRssEmergency(2900);
+                rssMb = HmDataPager::CurrentVmRssMb();
+            }
+            const uint64_t availMb = rssMb > 3800 ? HmDataPager::CurrentMemAvailMb() : UINT64_MAX;
+            if (rssMb > 3800) {
                 uint64_t jetsamNowNs = 0;
                 hm_guest_clock(nullptr, 0, &jetsamNowNs);
                 constexpr uint64_t kBootProtectNs = 25ULL * 1000000000ULL;
@@ -2207,6 +2213,16 @@ void RunVirtualProcessThread(SpawnJob job)
                         if (rec.executable.find("AssistiveTouch") != std::string::npos) continue;
                         if (rec.executable.find("ClockFace.app/ClockFace") != std::string::npos) continue;
                         if (rec.executable.find("Carousel.app/Carousel") != std::string::npos || IsTvLauncher(rec.executable)) continue;
+                        const bool isWallpaperOrWidget =
+                            rec.executable.find("PosterBoard") != std::string::npos ||
+                            rec.executable.find("WidgetRenderer_Default") != std::string::npos ||
+                            rec.executable.find("Poster.appex") != std::string::npos ||
+                            rec.executable.find("PosterExtension.appex") != std::string::npos ||
+                            rec.executable.find("Widget.appex") != std::string::npos ||
+                            rec.executable.find("WidgetExtension.appex") != std::string::npos;
+                        if (isWallpaperOrWidget && availMb >= 768) {
+                            continue;
+                        }
                         if (rec.executable.find(".appex/") != std::string::npos) {
                             candidates.emplace_back(0, rec.startedNs, p, rec.executable);
                         } else if (rssMb > 4000 &&
@@ -3478,6 +3494,14 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                 if (rec.executable.find("Carousel.app/Carousel") != std::string::npos || IsTvLauncher(rec.executable)) continue;
                                 if (rec.executable.find(".appex/") != std::string::npos &&
                                     rec.executable.find("com.apple.WebKit.") == std::string::npos) {
+                                    const bool isWallpaperOrWidgetAppex =
+                                        rec.executable.find("Poster.appex") != std::string::npos ||
+                                        rec.executable.find("PosterExtension.appex") != std::string::npos ||
+                                        rec.executable.find("Widget.appex") != std::string::npos ||
+                                        rec.executable.find("WidgetExtension.appex") != std::string::npos;
+                                    if (isWallpaperOrWidgetAppex && vmas < 50000 && availMb >= 768) {
+                                        continue;
+                                    }
                                     cands.emplace_back(0, rec.startedNs, pid, "pressure-appex", rec.executable);
                                 } else if (rec.backgroundedNs != 0 &&
                                            (rssMb >= hm::vpm::kBackgroundRssMb ||
