@@ -29,6 +29,8 @@ pub mod metal_probe;
 pub mod ohos_swapchain;
 #[cfg(all(feature = "metal-renderer", not(windows)))]
 pub mod vk_probe;
+#[cfg(all(feature = "metal-renderer", not(windows)))]
+pub mod vulkan_extension_gate;
 #[cfg(not(windows))]
 pub mod net_http;
 pub mod mig;

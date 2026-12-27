@@ -16,6 +16,24 @@
 - **已修复并保留（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs)）**：`NativeServiceKind::Cfprefsd` 补齐 `pre_ool_payloads` 回退（与 `Containermanagerd` 一致）。`v1001555` 将 `BOOT_READY` 从 `35.6s` 压到 **`26.2s`**、`SimPipeline createUs=63.5ms maxUs=12.4ms driverHits=140/140`、`v1001556` **`BOOT_READY 24.3s`**（`anon=661–703MB`）。
 - **`Setup.app` 根因已 100% 缩小（待抓真实 `cfprefsd` 回复格式对照）**：`v1001556` `[native-cfprefsd]` 实机 `hilog` 显示 `op=1 domain="com.apple.purplebuddy"` **已正确命中 `private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist` 并读取 `keys=11`**（`managed=true` 返 `keys=0`，`managed=false` 返 `keys=11`）。因此问题不在路径查找，而在 `encode_read_reply_dict` 的 XPC 回复协议/键名（当前写死 `CFPreferencesCurrentApplicationValues`，与真实 iOS 27 `CoreFoundation` 回复不匹配）；临时诊断日志已清理，`default_enabled` 保持 `false`。
 
+### 2026-12-27 `VDE-AL00`（HUAWEI Pura X）Maleoon 920 / `B312` 真机 Vulkan 能力探测与扩展门控重构
+
+- **真机身份与能力（`192.168.5.85:40521`）**：
+  - 机型 `VDE-AL00` / `HUAWEI Pura X`，系统 `7.0.0.130(SP6C00E130R5P5)`；`SoC` 名称未由 `param` 暴露，未臆测具体型号。
+  - GPU `Maleoon 920`（`GL_RENDERER=Maleoon 920`，`GL_VERSION=OpenGL ES 3.2 B312...`），`vendorID=0x19e5`、`deviceID=0x20001000`；Vulkan `1.3.309 (0x00403135)`，驱动 `740.267.1641 (0xb910b669)`，`driverID=9`、`driverInfo=B312`、`conformanceVersion=1.3.9.2`。
+  - **98 个设备扩展**（含 `VK_EXT_shader_tile_image`、`VK_HUAWEI_subpass_shading`、`VK_OHOS_external_memory`、`VK_OHOS_native_buffer`、`VK_KHR_maintenance5` 等）；1 个队列族（`count=2`、`flags=0x1f`、`tsBits=64`）；2 个内存堆（`11245MB` + `640MB`）、4 个内存类型；`maxImageDimension2D=16384`、`maxColorAttachments=8`、`maxPushConstantsSize=256`。
+  - 特性：`dualSrcBlend=0`、`logicOp=0`，ROAA / EDS3 / mutable descriptor / custom border / shader image atomic int64 / `dynamicRenderingLocalRead` 均为 `0`；**未出现 Maleoon 935 与 Mali-G610 的已知崩溃扩展**。
+  - 采集方式：因 `SELinux` 禁止 `/data/local/tmp` 下临时 ELF 执行且 `hdc smode` 不可用，改用临时 NAPI 探测库替换安装器 HAP 的 `libs/arm64-v8a/libhm_installer.so`，在应用进程上下文执行 `vkEnumerateDeviceExtensionProperties` / `vkGetPhysicalDeviceProperties2` 并经 `HiLog` 输出；采集后已卸载探测包，设备无 `oboard` 残留。
+  - **崩溃/异常日志**：本次探测期间未发现 `VK_ERROR`、`VK_ERROR_DEVICE_LOST`、`GPU Reset`、`40601000` 或 GPU 驱动 `SIGSEGV`；`HiviewFaultLogger` 中仅有其它应用的历史崩溃/冻结记录，与本次 GPU 适配无关。
+- **门控实现（[vulkan_extension_gate.rs](runtime/src/vulkan_extension_gate.rs)、[metal_objc.rs](runtime/src/metal_objc.rs)、[lib.rs](runtime/src/lib.rs)）**：
+  - 将静态全量屏蔽替换为 `vkCreateDevice` 前的 `DeviceDescription::query` 能力探测门控：以 `VDE-AL00` Maleoon 920 / `B312` 与 `MRT-AL10` Maleoon 920C 的 98 项扩展及 `metal2vulkan` 词表中 22 个基线 `VkExtension` 为已验证基线，保持基线快速路径不变。
+  - 按 `deviceName` 识别 Maleoon 935（`SGT-AL00`，`harmonios-logs-20261217-132810.log` 中 `libbishenggpucompiler_v350.so.15+0x17139ac` `SIGSEGV (si_addr=0x10)`）与 Mali-G610（`BRE-AL80`，`harmonios-logs-20261219-000728.log` / `015505.log` 中 `vkEndCommandBuffer(secondary_cb)` 附近 `libGLES_mali.so` `SIGSEGV`）分别屏蔽对应未验证扩展/特性；未知 GPU 默认拒绝基线外的词表扩展，避免新 GPU 静默启用未验证能力；探测失败回退到保守全量屏蔽。
+  - 新增 `close_withholds`，基于 `VkExtension::requires` 与 `VkFeature::exposure` 计算依赖闭包，保证 `enable_set` 过滤后 `DeviceDescription::with_enabled` 仍闭合；`HM_VULKAN_ALLOW_UNVERIFIED_EXTENSIONS=1` 保留调试绕过。
+- **验证结果**：
+  - `cargo test --manifest-path runtime/Cargo.toml --lib vulkan_extension_gate`：**5/5 passed**（`VDE-AL00` 基线快速路径、两类崩溃 GPU 屏蔽、未知 GPU 拒绝非基线扩展、探测失败保守回退、调试绕过）。
+  - 全量 `cargo test --manifest-path runtime/Cargo.toml --lib`：**496 passed / 93 failed / 5 ignored**；与干净 `HEAD`（`810dee1`）基线 **491 passed / 93 failed / 5 ignored** 的失败集合逐项一致（93 项均为 macOS 宿主机 Darwin/Mach 环境相关测试），新增 5 项测试全绿、零回归。
+  - **未验证项**：尚未将新 `runtime` 交叉编译部署到 `VDE-AL00` 做端到端启动/渲染复测，当前真机证据仅覆盖物理设备能力探测与崩溃日志排查。
+
 ### 2026-12-27 `v1001553`/`v1001554` 真机 A/B 验证 Rust `notifyd`/`cfprefsd` 与壁纸/小组件驱逐保护
 
 - **壁纸/小组件驱逐保护（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp#L3491-L3504)）**：
