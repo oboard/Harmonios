@@ -3493,6 +3493,14 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                             rec.executable.find("WidgetRenderer_Default") != std::string::npos ||
                                             rec.executable.find("Spotlight") != std::string::npos ||
                                             rec.executable.find("ClockAngel") != std::string::npos)) {
+                                    // VmRSS is mostly reclaimable file-backed cache; do not kill active
+                                    // wallpaper/widget hosts during boot unless host MemAvail is genuinely low.
+                                    const bool isWallpaperOrWidgetHost =
+                                        rec.executable.find("PosterBoard") != std::string::npos ||
+                                        rec.executable.find("WidgetRenderer_Default") != std::string::npos;
+                                    if (isWallpaperOrWidgetHost && vmas < 50000 && availMb >= 1024) {
+                                        continue;
+                                    }
                                     cands.emplace_back(2, rec.startedNs, pid, "pressure-cold-ui", rec.executable);
                                 }
                             }

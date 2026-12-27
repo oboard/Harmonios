@@ -1,3 +1,12 @@
+### 2026-12-27 `v1001553`/`v1001554` 真机 A/B 验证 Rust `notifyd`/`cfprefsd` 与壁纸/小组件驱逐保护
+
+- **壁纸/小组件驱逐保护（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp#L3491-L3504)）**：
+  - `pressure-cold-ui` 现在仅在 `vmas >= 50000` 或 `availMb < 1024`（宿主真实内存吃紧）时才驱逐 `PosterBoard` / `WidgetRenderer_Default`，不再因可回收文件页抬高 `VmRSS`（`3757–4087 MB`）而误杀。
+  - `v1001554` 实测 `VmRSS=4087MB(anon=638 file=3448) MemAvail=1913MB`，`PosterBoard` 未再被驱逐。
+- **Rust `notifyd` 与 `cfprefsd` 真机 A/B 隔离结论（已保持 `default_enabled: false`，待续查）**：
+  - `v1001553`（`notifyd=true, cfprefsd=true`）：复现 `anon=2070MB`、`VmSwap=1869MB`、`MemAvail=123MB`，引发 `SpringBoard`/`backboardd`/`chronod`/`PosterBoard` 全面 XPC 超时；无 `[native-notifyd]` 告警日志，说明泄漏位于 `mach_hub` 投递/回复路径而非 `notification_center.rs` 自身表大小。
+  - `v1001554`（`notifyd=false, cfprefsd=true`）：**`anon=422–638MB`、`VmSwap=448–554MB`、`MemAvail=1832–3236MB`**（彻底证实 `anon` 泄漏 100% 来自 `notifyd`），`BOOT_READY 35.6s`，`SimPipeline createUs=169ms maxUs=37.9ms driverHits=138/138`，但仍拉起了 `/Applications/Setup.app/Setup`（尽管 `private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist` 存在），故暂回退 `default_enabled: false`。
+
 ### 2026-12-27 `iPhone Duo`（`v1001552`）帧率突破验证（`ni.att=0`、`bbMs=2.35 ms/帧`、`56.9–61.2 FPS`、`createUs 19.47s -> 0.12s`）与壁纸/小组件/Rust 服务进展
 
 - **真机实测结果（`MRT-AL10` / `iPhone19,4` 外屏 `1398×2034 @3x`）**：
