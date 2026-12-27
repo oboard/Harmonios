@@ -292,75 +292,18 @@ pub fn set_display_geometry(width_px: u32, height_px: u32, ppi: u32, hz: u32) {
         && prev_h >= 64
         && (prev_w <= prev_h) != (new_w <= new_h);
     if duo_panel_switched {
-        let procs = super::vpm_proc::snapshot_processes();
-        let has_live_bb = procs.iter().any(|p| {
-            !p.exited
-                && p.pid > 1
-                && p.executable.rsplit('/').next() == Some("backboardd")
-        });
-        if has_live_bb {
-            if let Some(root) = ios_root_for_reconfig {
-                let mg_cache = root.join(
-                    "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
-                );
-                let _ = std::fs::remove_file(&mg_cache);
-                let _ = std::fs::remove_file(root.join("private/var/.mg_cache_mode_v1"));
-            }
-            let epoch = DUO_RECONFIG_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            let _ = std::thread::Builder::new()
-                .name("duo-reconfig".into())
-                .spawn(move || {
-                    // Debounce rapid hinge-slider drags before hot-reconfiguring display.
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                    if DUO_RECONFIG_EPOCH.load(Ordering::Acquire) != epoch {
-                        return;
-                    }
-                    // Guarantee IOKit display timing + MobileGestalt invalidation even if
-                    // `set_display_geometry`'s non-blocking `try_write()` contended.
-                    let reconfig_root = {
-                        let mut reg = registry_lock().write().unwrap_or_else(|e| e.into_inner());
-                        if reg.loaded {
-                            sync_display_timing(&mut reg);
-                        }
-                        reg.ios_root.clone()
-                    };
-                    if let Some(root) = reconfig_root {
-                        let mg_cache = root.join(
-                            "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
-                        );
-                        let _ = std::fs::remove_file(&mg_cache);
-                        let _ = std::fs::remove_file(root.join("private/var/.mg_cache_mode_v1"));
-                    }
-                    let snap = super::vpm_proc::snapshot_processes();
-                    let old_sb_pids: Vec<u32> = snap
-                        .iter()
-                        .filter(|p| {
-                            !p.exited
-                                && p.pid > 1
-                                && p.executable.rsplit('/').next() == Some("SpringBoard")
-                        })
-                        .map(|p| p.pid)
-                        .collect();
-                    for p in &snap {
-                        if !p.exited && p.pid > 1 && p.executable.rsplit('/').next() == Some("backboardd") {
-                            let _ = super::vpm_proc::kill_guest_process(p.pid, 9);
-                        }
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(600));
-                    if DUO_RECONFIG_EPOCH.load(Ordering::Acquire) != epoch {
-                        return;
-                    }
-                    let snap2 = super::vpm_proc::snapshot_processes();
-                    for p in &snap2 {
-                        if !p.exited
-                            && old_sb_pids.contains(&p.pid)
-                            && p.executable.rsplit('/').next() == Some("SpringBoard")
-                        {
-                            let _ = super::vpm_proc::kill_guest_process(p.pid, 9);
-                        }
-                    }
-                });
+        // Invalidate stale MobileGestalt cache so the next launch picks up the
+        // new Duo panel geometry without killing live backboardd/SpringBoard
+        // (launchd does not reliably respawn SpringBoard after runningboardd
+        // kills it, which left the device stuck on a spinner forever).
+        if let Some(root) = ios_root_for_reconfig {
+            let mg_cache = root.join(
+                "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
+            );
+            let _ = std::fs::remove_file(&mg_cache);
+            let _ = std::fs::remove_file(root.join("private/var/.mg_cache_mode_v1"));
         }
+        let _ = DUO_RECONFIG_EPOCH.fetch_add(1, Ordering::AcqRel);
     }
 }
 static PANEL_ON: AtomicBool = AtomicBool::new(true);
