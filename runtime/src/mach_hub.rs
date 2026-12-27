@@ -897,7 +897,42 @@ pub fn start_ipc_poll_pump(
                                 .iter()
                                 .map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' })
                                 .collect();
-                            eprintln!("[mach_hub] relay body: {preview}");
+                            let err_note = bytes
+                                .windows(6)
+                                .position(|w| w == b"error\0")
+                                .and_then(|pos| {
+                                    let val_off = (pos + 6 + 3) & !3;
+                                    // 4-byte XPC type tag + 8-byte i64 value
+                                    if val_off + 12 <= bytes.len() {
+                                        let v = i64::from_le_bytes(
+                                            bytes[val_off + 4..val_off + 12].try_into().ok()?,
+                                        );
+                                        Some(format!(" [xpc_error={v}]"))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or_default();
+                            let mut xpc_fields = String::new();
+                            if msg_id == 0x4000_0324 || msg_id == 0x4000_0325 {
+                                if let Some(payload) = MachHub::extract_xpc_payload(&bytes, (bits & 0x8000_0000) != 0) {
+                                    if let Some(root) = crate::xpc::XpcDecoder::parse_root(payload) {
+                                        let h = crate::xpc::XpcDecoder::dictionary_get(root, b"handle")
+                                            .and_then(|v| crate::xpc::XpcDecoder::uint64(v).or_else(|| crate::xpc::XpcDecoder::integer(v).map(|x| x as u64)));
+                                        let t = crate::xpc::XpcDecoder::dictionary_get(root, b"type")
+                                            .and_then(|v| crate::xpc::XpcDecoder::uint64(v).or_else(|| crate::xpc::XpcDecoder::integer(v).map(|x| x as u64)));
+                                        let f = crate::xpc::XpcDecoder::dictionary_get(root, b"flags")
+                                            .and_then(|v| crate::xpc::XpcDecoder::uint64(v).or_else(|| crate::xpc::XpcDecoder::integer(v).map(|x| x as u64)));
+                                        let lh = crate::xpc::XpcDecoder::dictionary_get(root, b"lookup-handle")
+                                            .and_then(|v| crate::xpc::XpcDecoder::uint64(v).or_else(|| crate::xpc::XpcDecoder::integer(v).map(|x| x as u64)));
+                                        let nm = crate::xpc::XpcDecoder::dictionary_get(root, b"name")
+                                            .and_then(crate::xpc::XpcDecoder::string)
+                                            .unwrap_or("?");
+                                        xpc_fields = format!(" [xpc name={nm} handle={h:?} type={t:?} flags={f:#x?} lh={lh:?}]");
+                                    }
+                                }
+                            }
+                            eprintln!("[mach_hub] relay body: {preview}{err_note}{xpc_fields}");
                         }
                     }
                     let ool_segments: Vec<DeliveredOolSegment> = msg
@@ -2005,6 +2040,66 @@ impl MachHub {
         Some(new_send)
     }
 
+    /// Resolve a `GlobalPortId` in the spawning process into a cross-process
+    /// hub target `(owner_pid, service_name)` so a forked child can send
+    /// bootstrap messages to the exact per-job port `launchd` assigned it.
+    pub fn remote_target_for_global_id(&self, global_id: GlobalPortId) -> Option<(u32, String)> {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((pid, svc)) = state.remote_services.get(&global_id) {
+            return Some((*pid, svc.clone()));
+        }
+        let obj = state.ports.get(&global_id)?;
+        if obj.owner_pid != 0 && obj.owner_port != 0 {
+            return Some((obj.owner_pid, format!("port:{:#x}", obj.owner_port)));
+        }
+        None
+    }
+
+    /// Bind a forked child's `TASK_BOOTSTRAP_PORT` directly to a cross-process
+    /// hub target `(target_pid, service_name)` (e.g. `launchd`'s per-job
+    /// bootstrap port `port:0xXXXX`).
+    pub fn bind_remote_bootstrap_port(
+        &self,
+        child: &Process,
+        target_pid: u32,
+        service_name: &str,
+    ) -> Option<u32> {
+        let local = child.ports.construct_send()?;
+        let gid = self.alloc_global_id();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .processes
+            .insert(child.pid, child as *const Process as usize);
+        state.ports.insert(
+            gid,
+            PortObject {
+                owner_pid: target_pid,
+                owner_port: 0,
+                send_holders: vec![(child.pid, local)],
+                port_destroyed_notify: None,
+            },
+        );
+        state
+            .remote_services
+            .insert(gid, (target_pid, service_name.to_string()));
+        state.bindings.insert(
+            (child.pid, local),
+            PortBinding {
+                global_id: gid,
+                is_send_once: false,
+            },
+        );
+        drop(state);
+        child.bootstrap_port.store(local, Ordering::Release);
+        if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
+            eprintln!(
+                "[mach_hub] pid={} bound remote bootstrap -> target={target_pid}:{service_name} local={local:#x}",
+                child.pid
+            );
+        }
+        Some(local)
+    }
+
     /// Rebind `pid` to a freshly constructed `Process` across `POSIX_SPAWN_SETEXEC`
     /// (`xpcproxy` -> target daemon/app), clearing stale pre-exec port-name bindings
     /// from `xpcproxy` while preserving `pid` in `MachHub`.
@@ -2486,8 +2581,20 @@ impl MachHub {
             caller.ports.acquire_send(0x103);
             return Some(0x103);
         }
+        #[cfg(unix)]
+        let remote_alive = hub_sock_path().is_some_and(|sock| {
+            let client = crate::host::HubRelayClient::new(sock);
+            matches!(
+                client.call(&crate::host::HubRequest::ListProcesses),
+                Ok(crate::host::HubResponse::Processes { entries })
+                    if entries.iter().any(|(p, _)| *p == target_pid)
+            )
+        });
+        #[cfg(not(unix))]
+        let remote_alive = false;
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let target_alive = state.processes.contains_key(&target_pid)
+        let target_alive = remote_alive
+            || state.processes.contains_key(&target_pid)
             || crate::darwin::vpm_proc::snapshot_pid(target_pid).is_some_and(|e| !e.exited);
         if !target_alive {
             return None;
@@ -3728,11 +3835,19 @@ impl MachHub {
                     }
                     let from_pid = sender.pid;
                     if target_pid == 1
-                        && matches!(msg_id, 0x4000_00ce | 0x4000_0320 | 0x4000_00cf | 0x4000_0324)
+                        && matches!(
+                            msg_id,
+                            0x4000_00ce
+                                | 0x4000_0320
+                                | 0x4000_0325
+                                | 0x4000_00cf
+                                | 0x4000_0324
+                        )
                     {
                         if let Some(svc_name) = Self::extract_bootstrap_lookup_name(&payload, complex)
                         {
-                            let is_checkin = matches!(msg_id, 0x4000_00ce | 0x4000_0320);
+                            let is_checkin =
+                                matches!(msg_id, 0x4000_00ce | 0x4000_0320 | 0x4000_0325);
                             record_pending_svc_reply(
                                 from_pid,
                                 pre_local_port,

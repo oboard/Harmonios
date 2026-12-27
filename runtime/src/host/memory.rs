@@ -174,7 +174,18 @@ pub unsafe fn protect(
 
 /// Flush the instruction cache after rewriting executable guest pages.
 pub fn flush_instruction_cache(start: u64, end: u64) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn sys_icache_invalidate(start: *mut c_void, len: usize);
+        }
+        if end > start {
+            unsafe {
+                sys_icache_invalidate(start as *mut c_void, (end - start) as usize);
+            }
+        }
+    }
+    #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
     {
         let mut address = start;
         while address < end {
@@ -191,7 +202,7 @@ pub fn flush_instruction_cache(start: u64, end: u64) {
             std::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags));
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(all(not(target_os = "macos"), not(target_arch = "aarch64")))]
     {
         let _ = (start, end);
     }

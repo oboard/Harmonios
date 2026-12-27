@@ -60,6 +60,8 @@ pub struct SpawnJob {
     pub executable: String,
     pub argv: Vec<String>,
     pub envp: Vec<String>,
+    #[serde(default)]
+    pub bootstrap_target: Option<(u32, String)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

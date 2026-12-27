@@ -485,14 +485,18 @@ fn simulator_csops(process: &Process, frame: &TrapFrame) -> Option<u32> {
                             .map(|(_, name)| name),
                         _ => None,
                     })
-                    .map(|name| match name.as_str() {
-                        "SpringBoard" => {
-                            "/System/Library/CoreServices/SpringBoard.app/SpringBoard".to_string()
+                    .map(|name| {
+                        let base = name.strip_suffix("-exec").unwrap_or(name.as_str());
+                        match base {
+                            "SpringBoard" => {
+                                "/System/Library/CoreServices/SpringBoard.app/SpringBoard"
+                                    .to_string()
+                            }
+                            "launchd" => "/sbin/launchd".to_string(),
+                            "notifyd" | "cfprefsd" | "distnoted" => format!("/usr/sbin/{base}"),
+                            other if other.starts_with('/') => other.to_string(),
+                            other => format!("/usr/libexec/{other}"),
                         }
-                        "backboardd" | "backboardd-exec" => "/usr/libexec/backboardd".to_string(),
-                        "launchd" => "/sbin/launchd".to_string(),
-                        other if other.starts_with('/') => other.to_string(),
-                        other => format!("/usr/libexec/{other}"),
                     })
             })
         }

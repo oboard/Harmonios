@@ -8,15 +8,17 @@
 //! bridging (`svc #0x80`, `mrs tpidrro_el0`, `mrs tpidr_el0`), and `arm64e`
 //! PAC stripping.
 
-use crate::cache::{self, slide, CacheSet};
+use crate::cache::{self, CacheFile, CacheSet};
 use crate::host::bridge_instruction;
-use crate::host::memory::{flush_instruction_cache, map_fixed, protect, reserve};
+use crate::host::memory::{flush_instruction_cache, map_fixed, protect, reserve, PAGE_SIZE};
 use crate::macho::pacstrip;
 use serde::Deserialize;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub const HMDATA_MAGIC: &[u8; 8] = b"HMDATA01";
 
@@ -169,11 +171,14 @@ impl LoadedSharedCache {
     /// Load and prepare a raw Apple `dyld_shared_cache_arm64e` (plus all subcaches)
     /// into the current process:
     /// 1. Reserves `region_size` bytes via `mmap(PROT_NONE)`.
-    /// 2. Copies every subcache mapping RW.
-    /// 3. Applies version-5 slide rebases against the slid `base`.
-    /// 4. Bridges `svc #0x80` / `mrs tpidrro_el0` / `mrs tpidr_el0` and strips
-    ///    `arm64e` PAC instructions across executable mappings.
-    /// 5. Sets final W^X protections and flushes the instruction cache.
+    /// 2. Processes subcaches in parallel (up to `available_parallelism().min(8)` threads):
+    ///    - Maps 16 KiB-aligned mappings via file-backed `mmap(MAP_PRIVATE | MAP_FIXED)`
+    ///      (unslid read-only mappings like `__LINKEDIT` directly `PROT_READ` with zero copy
+    ///      and zero anonymous RAM; unaligned or failed mmaps fall back to `map_fixed + read_exact`).
+    ///    - Applies version-5 slide rebases in place on the `MAP_PRIVATE` slice.
+    ///    - Bridges `svc #0x80` / `mrs tpidrro_el0` / `mrs tpidr_el0` / TPRO and strips
+    ///      `arm64e` PAC instructions across executable mappings (writing only patched words).
+    ///    - Flushes the instruction cache and sets final W^X protections.
     pub fn load(primary_path: &Path, info: &CacheInfo) -> Result<Self, String> {
         let set: CacheSet = cache::read(primary_path)?;
         let preferred_base = set.preferred_base;
@@ -185,100 +190,67 @@ impl LoadedSharedCache {
             armed: true,
         };
 
+        let files = &set.files;
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(files.len().max(1));
+
+        let next_idx = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
+
+        let worker_results: Vec<Result<Vec<(usize, SubcacheResult)>, String>> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(worker_count);
+                for _ in 0..worker_count {
+                    handles.push(scope.spawn(|| -> Result<Vec<(usize, SubcacheResult)>, String> {
+                        let mut done = Vec::new();
+                        loop {
+                            if aborted.load(Ordering::Relaxed) {
+                                return Ok(done);
+                            }
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= files.len() {
+                                break;
+                            }
+                            match process_subcache(&files[idx], base, preferred_base, region_size) {
+                                Ok(res) => done.push((idx, res)),
+                                Err(e) => {
+                                    aborted.store(true, Ordering::Relaxed);
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        Ok(done)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| Err("subcache loader worker thread panicked".into()))
+                    })
+                    .collect()
+            });
+
+        let mut indexed = Vec::with_capacity(files.len());
+        for res in worker_results {
+            indexed.extend(res?);
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+
         let mut regions = Vec::new();
-        let mut exec_ranges = Vec::new();
         let mut mapping_count = 0usize;
-
-        for file in &set.files {
-            let mut src = File::open(&file.path)
-                .map_err(|e| format!("open subcache {}: {e}", file.path.display()))?;
-            for m in &file.mappings {
-                if m.size == 0 {
-                    continue;
-                }
-                let Some(rel) = m.address.checked_sub(preferred_base) else {
-                    continue;
-                };
-                if rel + m.size > region_size {
-                    continue;
-                }
-                let dest = base + rel;
-                let writable = (m.protection & 2) != 0;
-                let executable = (m.protection & 4) != 0;
-                let ptr = map_fixed(dest, m.size, true)?;
-                src.seek(SeekFrom::Start(m.file_offset))
-                    .map_err(|e| format!("seek {}: {e}", file.path.display()))?;
-                let slice = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, m.size as usize) };
-                src.read_exact(slice)
-                    .map_err(|e| format!("read {}: {e}", file.path.display()))?;
-                regions.push((dest, dest + m.size, writable));
-                if executable {
-                    exec_ranges.push((dest, dest + m.size));
-                }
-                mapping_count += 1;
-            }
-        }
-
-        // Apply v5 slide rebases so internal pointers reference the slid base.
         let mut rebased_pointers = 0u64;
-        for file in &set.files {
-            for m in &file.mappings {
-                if m.slide_info_size == 0 || m.slide_version != Some(5) {
-                    continue;
-                }
-                slide::walk(file, m, preferred_base, |rebase| {
-                    let loc = base + rebase.location_offset;
-                    let target = base + rebase.target_offset;
-                    let encoded = target | ((rebase.high8 as u64) << 56);
-                    unsafe { std::ptr::write_volatile(loc as *mut u64, encoded) };
-                    rebased_pointers += 1;
-                    Ok(())
-                })?;
-            }
-        }
-
-        // Bridge svc/TLS instructions and strip arm64e PAC in executable mappings.
         let mut bridged_instructions = 0u64;
         let mut pac_stripped = 0u64;
-        for &(start, end) in &exec_ranges {
-            let mut addr = start;
-            while addr + 4 <= end {
-                let word = unsafe { std::ptr::read_volatile(addr as *const u32) };
-                if let Some((replacement, _)) = bridge_instruction(word) {
-                    unsafe { std::ptr::write_volatile(addr as *mut u32, replacement) };
-                    bridged_instructions += 1;
-                } else if pacstrip::may_contain_pac(word) {
-                    if let (Some(replacement), Some(_)) = pacstrip::rewrite_word(word) {
-                        unsafe { std::ptr::write_volatile(addr as *mut u32, replacement) };
-                        pac_stripped += 1;
-                    }
-                }
-                addr += 4;
-            }
-            flush_instruction_cache(start, end);
-        }
-
-        // Set final page protections (W^X).
-        for file in &set.files {
-            for m in &file.mappings {
-                if m.size == 0 {
-                    continue;
-                }
-                let Some(rel) = m.address.checked_sub(preferred_base) else {
-                    continue;
-                };
-                if rel + m.size > region_size {
-                    continue;
-                }
-                let dest = base + rel;
-                let executable = (m.protection & 4) != 0;
-                // Keep non-executable RW-capable mappings (e.g. TPRO / .dylddata
-                // with max=3, init=1) writable for user-space execution without
-                // hardware TPRO keys.
-                let writable = (m.protection & 2) != 0
-                    || (!executable && (m.max_protection & 2) != 0);
-                unsafe { protect(dest as *mut c_void, m.size, executable, writable)? };
-            }
+        for (_, sub) in indexed {
+            regions.extend(sub.regions);
+            mapping_count += sub.mapping_count;
+            rebased_pointers += sub.rebased_pointers;
+            bridged_instructions += sub.bridged_instructions;
+            pac_stripped += sub.pac_stripped;
         }
         // Ensure the trailing dynamicConfig page (dyld_cache_header+0x1f0) is
         // mapped with the exact "dyld_data    v4" layout matching
@@ -462,6 +434,255 @@ impl Drop for CacheRollback {
     }
 }
 
+const MAX_SLIDE_METADATA_BYTES: u64 = 32 * 1024 * 1024;
+
+struct SubcacheResult {
+    regions: Vec<(u64, u64, bool)>,
+    mapping_count: usize,
+    rebased_pointers: u64,
+    bridged_instructions: u64,
+    pac_stripped: u64,
+}
+
+fn process_subcache(
+    file: &CacheFile,
+    base: u64,
+    preferred_base: u64,
+    region_size: u64,
+) -> Result<SubcacheResult, String> {
+    let mut src = File::open(&file.path)
+        .map_err(|e| format!("open subcache {}: {e}", file.path.display()))?;
+    let mut result = SubcacheResult {
+        regions: Vec::with_capacity(file.mappings.len()),
+        mapping_count: 0,
+        rebased_pointers: 0,
+        bridged_instructions: 0,
+        pac_stripped: 0,
+    };
+
+    for m in &file.mappings {
+        if m.size == 0 {
+            continue;
+        }
+        let Some(rel) = m.address.checked_sub(preferred_base) else {
+            continue;
+        };
+        if rel + m.size > region_size {
+            continue;
+        }
+        let dest = base + rel;
+        let region_writable = (m.protection & 2) != 0;
+        let executable = (m.protection & 4) != 0;
+        // Keep non-executable RW-capable mappings (e.g. TPRO / .dylddata
+        // with max=3, init=1) writable for user-space execution without
+        // hardware TPRO keys.
+        let final_writable = region_writable || (!executable && (m.max_protection & 2) != 0);
+        let needs_rebase = m.slide_info_size != 0 && m.slide_version == Some(5);
+        let map_rw = needs_rebase || executable || final_writable;
+
+        let file_backed = map_mapping_file_backed(dest, m.size, &src, m.file_offset, file.size, map_rw);
+        if !file_backed {
+            let _ = map_fixed(dest, m.size, true)?;
+            src.seek(SeekFrom::Start(m.file_offset))
+                .map_err(|e| format!("seek {}: {e}", file.path.display()))?;
+            let slice = unsafe { std::slice::from_raw_parts_mut(dest as *mut u8, m.size as usize) };
+            src.read_exact(slice)
+                .map_err(|e| format!("read {}: {e}", file.path.display()))?;
+        }
+        let already_final_prot = file_backed && !map_rw;
+
+        if needs_rebase {
+            let meta_len = usize::try_from(m.slide_info_size)
+                .map_err(|_| "slide metadata size overflow".to_string())?;
+            if m.slide_info_size > MAX_SLIDE_METADATA_BYTES
+                || m.slide_info_offset
+                    .checked_add(m.slide_info_size)
+                    .filter(|end| *end <= file.size)
+                    .is_none()
+            {
+                return Err("cache slide metadata exceeds file bounds or limit".into());
+            }
+            let mut metadata = vec![0u8; meta_len];
+            src.seek(SeekFrom::Start(m.slide_info_offset))
+                .map_err(|e| format!("seek slide_info {}: {e}", file.path.display()))?;
+            src.read_exact(&mut metadata)
+                .map_err(|e| format!("read slide_info {}: {e}", file.path.display()))?;
+            let mapped = unsafe { std::slice::from_raw_parts_mut(dest as *mut u8, m.size as usize) };
+            result.rebased_pointers += rebase_v5_in_place(mapped, &metadata, base, preferred_base)?;
+        }
+
+        if executable {
+            let (bridged, pac) = patch_exec_mapping(dest, m.size);
+            result.bridged_instructions += bridged;
+            result.pac_stripped += pac;
+            flush_instruction_cache(dest, dest + m.size);
+        }
+
+        if !already_final_prot {
+            unsafe { protect(dest as *mut c_void, m.size, executable, final_writable)? };
+        }
+
+        result.regions.push((dest, dest + m.size, region_writable));
+        result.mapping_count += 1;
+    }
+
+    Ok(result)
+}
+
+/// Try to map a 16 KiB-aligned subcache mapping directly from the backing file
+/// using `MAP_PRIVATE | MAP_FIXED`. Returns `false` if unaligned, out of file
+/// bounds, or `mmap` fails so the caller can fall back to `map_fixed + read_exact`.
+fn map_mapping_file_backed(
+    dest: u64,
+    size: u64,
+    file: &File,
+    file_offset: u64,
+    file_size: u64,
+    writable: bool,
+) -> bool {
+    if (dest & (PAGE_SIZE - 1)) != 0 || (file_offset & (PAGE_SIZE - 1)) != 0 {
+        return false;
+    }
+    if file_offset
+        .checked_add(size)
+        .filter(|end| *end <= file_size)
+        .is_none()
+    {
+        return false;
+    }
+    let Ok(offset) = libc::off_t::try_from(file_offset) else {
+        return false;
+    };
+    let Ok(len) = usize::try_from(size) else {
+        return false;
+    };
+    if len == 0 {
+        return false;
+    }
+    let prot = if writable {
+        libc::PROT_READ | libc::PROT_WRITE
+    } else {
+        libc::PROT_READ
+    };
+    let mapped = unsafe {
+        libc::mmap(
+            dest as *mut c_void,
+            len,
+            prot,
+            libc::MAP_PRIVATE | libc::MAP_FIXED,
+            file.as_raw_fd(),
+            offset,
+        )
+    };
+    mapped != libc::MAP_FAILED
+}
+
+/// Apply dyld shared cache version-5 slide rebases directly in place on a
+/// `MAP_PRIVATE` mapped slice, matching `harmonios_format::cache::slide::walk`.
+fn rebase_v5_in_place(
+    mapped: &mut [u8],
+    metadata: &[u8],
+    base: u64,
+    preferred_base: u64,
+) -> Result<u64, String> {
+    if metadata.len() < 24 || u32_le(metadata, 0) != 5 {
+        return Err("invalid cache slide header".into());
+    }
+    let page_size = u32_le(metadata, 4) as usize;
+    let pages = u32_le(metadata, 8) as usize;
+    let value_add = u64_le(metadata, 16);
+    if !matches!(page_size, 0x1000 | 0x4000)
+        || pages > 1_000_000
+        || pages > mapped.len().div_ceil(page_size)
+        || 24 + pages * 2 > metadata.len()
+    {
+        return Err("invalid cache slide page table".into());
+    }
+    let mut rebased = 0u64;
+    for index in 0..pages {
+        let start_off = 24 + index * 2;
+        let mut offset =
+            u16::from_le_bytes([metadata[start_off], metadata[start_off + 1]]) as usize;
+        if offset == 0xffff {
+            continue;
+        }
+        let page_offset = index * page_size;
+        let available = (mapped.len() - page_offset).min(page_size);
+        let page = &mut mapped[page_offset..page_offset + available];
+        loop {
+            if offset & 7 != 0
+                || offset
+                    .checked_add(8)
+                    .filter(|end| *end <= page.len())
+                    .is_none()
+            {
+                return Err("cache rebase chain escapes data page".into());
+            }
+            let raw = u64_le(page, offset);
+            let auth = raw >> 63 != 0;
+            if !auth && (raw >> 42) & 0x3ff != 0 {
+                return Err("reserved cache rebase bits are nonzero".into());
+            }
+            let target = value_add
+                .checked_add(raw & ((1u64 << 34) - 1))
+                .ok_or("cache target overflow")?;
+            let target_offset = target
+                .checked_sub(preferred_base)
+                .ok_or("cache target below shared region")?;
+            let high8 = if auth { 0 } else { ((raw >> 34) & 255) as u8 };
+            let encoded = (base + target_offset) | ((high8 as u64) << 56);
+            page[offset..offset + 8].copy_from_slice(&encoded.to_le_bytes());
+            rebased += 1;
+
+            let next = ((raw >> 52) & 0x7ff) as usize * 8;
+            if next == 0 {
+                break;
+            }
+            offset += next;
+        }
+    }
+    Ok(rebased)
+}
+
+/// Scan an executable mapping for bridged instructions (`svc #0x80`, TLS `mrs`,
+/// TPRO `mrs`/`msr`) and `arm64e` PAC instructions, writing back only modified
+/// words so untouched `MAP_PRIVATE` pages remain clean file-backed page cache.
+fn patch_exec_mapping(dest: u64, size: u64) -> (u64, u64) {
+    let mut bridged = 0u64;
+    let mut pac = 0u64;
+    if (dest & 3) == 0 {
+        let words =
+            unsafe { std::slice::from_raw_parts_mut(dest as *mut u32, (size / 4) as usize) };
+        for slot in words.iter_mut() {
+            let word = *slot;
+            if let Some((replacement, _)) = bridge_instruction(word) {
+                *slot = replacement;
+                bridged += 1;
+            } else if pacstrip::may_contain_pac(word) {
+                if let (Some(replacement), Some(_)) = pacstrip::rewrite_word(word) {
+                    *slot = replacement;
+                    pac += 1;
+                }
+            }
+        }
+    } else {
+        let bytes = unsafe { std::slice::from_raw_parts_mut(dest as *mut u8, size as usize) };
+        for chunk in bytes.chunks_exact_mut(4) {
+            let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if let Some((replacement, _)) = bridge_instruction(word) {
+                chunk.copy_from_slice(&replacement.to_le_bytes());
+                bridged += 1;
+            } else if pacstrip::may_contain_pac(word) {
+                if let (Some(replacement), Some(_)) = pacstrip::rewrite_word(word) {
+                    chunk.copy_from_slice(&replacement.to_le_bytes());
+                    pac += 1;
+                }
+            }
+        }
+    }
+    (bridged, pac)
+}
+
 #[inline]
 fn u32_le(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
@@ -498,5 +719,109 @@ mod tests {
             files: vec![],
         };
         assert_eq!(info.os_version_string(), "27.3.0");
+    }
+
+    #[test]
+    fn rebase_v5_in_place_matches_slide_math() {
+        let preferred_base = 0x1_8000_0000u64;
+        let base = 0x3_0000_0000u64;
+        let value_add = preferred_base + 0x1000;
+        let page_size = 0x4000usize;
+        let mut mapped = vec![0u8; page_size * 2];
+
+        // Page 0: chain of 2 entries:
+        //   offset 0x10: non-auth pointer with target_delta=0x200, high8=0xab, next=3 (24 bytes -> 0x28)
+        //   offset 0x28: auth pointer with bit63=1, diversity/key bits set, target_delta=0x400, next=0
+        let raw0: u64 = 0x200u64 | (0xabu64 << 34) | (3u64 << 52);
+        let raw1: u64 = 0x400u64 | (0x1234u64 << 34) | (1u64 << 50) | (1u64 << 51) | (1u64 << 63);
+        mapped[0x10..0x18].copy_from_slice(&raw0.to_le_bytes());
+        mapped[0x28..0x30].copy_from_slice(&raw1.to_le_bytes());
+
+        // Page 1: 0xffff (no rebases) — sentinel stays untouched.
+        let sentinel = 0xdead_beef_cafe_babeu64;
+        mapped[page_size..page_size + 8].copy_from_slice(&sentinel.to_le_bytes());
+
+        let mut metadata = Vec::new();
+        metadata.extend_from_slice(&5u32.to_le_bytes()); // version = 5
+        metadata.extend_from_slice(&(page_size as u32).to_le_bytes()); // page_size
+        metadata.extend_from_slice(&2u32.to_le_bytes()); // pages = 2
+        metadata.extend_from_slice(&0u32.to_le_bytes()); // padding/unused
+        metadata.extend_from_slice(&value_add.to_le_bytes()); // value_add
+        metadata.extend_from_slice(&0x10u16.to_le_bytes()); // page 0 start
+        metadata.extend_from_slice(&0xffffu16.to_le_bytes()); // page 1 empty
+
+        let count = rebase_v5_in_place(&mut mapped, &metadata, base, preferred_base)
+            .expect("v5 rebase should succeed");
+        assert_eq!(count, 2);
+
+        let got0 = u64_le(&mapped, 0x10);
+        let got1 = u64_le(&mapped, 0x28);
+        assert_eq!(got0, (base + 0x1200) | (0xabu64 << 56));
+        assert_eq!(got1, base + 0x1400);
+        assert_eq!(u64_le(&mapped, page_size), sentinel);
+    }
+
+    #[test]
+    fn rebase_v5_in_place_rejects_reserved_bits() {
+        let preferred_base = 0x1_8000_0000u64;
+        let base = 0x3_0000_0000u64;
+        let page_size = 0x4000usize;
+        let mut mapped = vec![0u8; page_size];
+        // Non-auth entry with reserved bit 42 set.
+        let bad_raw: u64 = 0x100u64 | (1u64 << 42);
+        mapped[0..8].copy_from_slice(&bad_raw.to_le_bytes());
+
+        let mut metadata = Vec::new();
+        metadata.extend_from_slice(&5u32.to_le_bytes());
+        metadata.extend_from_slice(&(page_size as u32).to_le_bytes());
+        metadata.extend_from_slice(&1u32.to_le_bytes());
+        metadata.extend_from_slice(&0u32.to_le_bytes());
+        metadata.extend_from_slice(&preferred_base.to_le_bytes());
+        metadata.extend_from_slice(&0u16.to_le_bytes());
+
+        assert!(rebase_v5_in_place(&mut mapped, &metadata, base, preferred_base).is_err());
+    }
+
+    #[test]
+    fn patch_exec_mapping_bridges_and_strips_pac() {
+        let mut code: [u32; 4] = [
+            0xd503_201f, // nop (untouched)
+            0xd400_1001, // svc #0x80 -> BRK_SVC
+            0xd503_233f, // paciasp -> nop
+            0xd65f_03c0, // ret (untouched)
+        ];
+        let (bridged, pac) = patch_exec_mapping(code.as_mut_ptr() as u64, (code.len() * 4) as u64);
+        assert_eq!(bridged, 1);
+        assert_eq!(pac, 1);
+        assert_eq!(code[0], 0xd503_201f);
+        assert_eq!(code[1], crate::host::BRK_SVC);
+        assert_eq!(code[2], 0xd503_201f);
+        assert_eq!(code[3], 0xd65f_03c0);
+    }
+
+    #[test]
+    fn map_mapping_file_backed_maps_aligned_ro_and_rejects_unaligned() {
+        let mut tmp_path = std::env::temp_dir();
+        tmp_path.push(format!("hm_cache_fast_test_{}.bin", std::process::id()));
+        let mut data = vec![0u8; PAGE_SIZE as usize];
+        data[0..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        std::fs::write(&tmp_path, &data).expect("write temp file");
+
+        let file = File::open(&tmp_path).expect("open temp file");
+        let base = reserve(PAGE_SIZE).expect("reserve page");
+        let _rollback = CacheRollback {
+            base,
+            size: PAGE_SIZE,
+            armed: true,
+        };
+
+        // Unaligned file_offset must fall back.
+        assert!(!map_mapping_file_backed(base, PAGE_SIZE, &file, 4, PAGE_SIZE, false));
+        // Aligned file_offset maps cleanly PROT_READ.
+        assert!(map_mapping_file_backed(base, PAGE_SIZE, &file, 0, PAGE_SIZE, false));
+        let got = unsafe { std::ptr::read(base as *const u64) };
+        assert_eq!(got, 0x1122_3344_5566_7788u64);
+
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

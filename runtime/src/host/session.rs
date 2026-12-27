@@ -16,28 +16,71 @@ const MAX_LOG_LINES: usize = 200;
 #[serde(rename_all = "lowercase")]
 pub enum DeviceProfile {
     Iphone,
+    Duo,
     Watch,
 }
 
 impl DeviceProfile {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "iphone" => Some(DeviceProfile::Iphone),
+            "duo" | "iphone-duo" | "iphone_duo" => Some(DeviceProfile::Duo),
+            "watch" | "apple-watch" | "apple_watch" => Some(DeviceProfile::Watch),
+            _ => None,
+        }
+    }
+
     pub fn logical_dimensions(self) -> (u32, u32) {
+        self.logical_dimensions_with_posture(false)
+    }
+
+    pub fn logical_dimensions_with_posture(self, duo_unfolded: bool) -> (u32, u32) {
         match self {
             DeviceProfile::Iphone => (1272, 2860),
-            DeviceProfile::Watch => (868, 1061),
+            DeviceProfile::Duo => {
+                if duo_unfolded {
+                    (2853, 2007)
+                } else {
+                    (1398, 2034)
+                }
+            }
+            DeviceProfile::Watch => (352, 430),
         }
     }
 
     /// Preview framebuffer resolution scaled down for fast CPU status painting.
     pub fn preview_dimensions(self) -> (u32, u32) {
+        self.preview_dimensions_with_posture(false)
+    }
+
+    pub fn preview_dimensions_with_posture(self, duo_unfolded: bool) -> (u32, u32) {
         match self {
             DeviceProfile::Iphone => (360, 810),
-            DeviceProfile::Watch => (360, 440),
+            DeviceProfile::Duo => {
+                if duo_unfolded {
+                    (640, 450)
+                } else {
+                    (396, 576)
+                }
+            }
+            DeviceProfile::Watch => (352, 430),
         }
     }
 
     pub fn label(self) -> &'static str {
+        self.label_with_posture(false)
+    }
+
+    pub fn label_with_posture(self, duo_unfolded: bool) -> &'static str {
         match self {
             DeviceProfile::Iphone => "iPhone (iOS 27.3)",
+            DeviceProfile::Duo => {
+                if duo_unfolded {
+                    "iPhone Duo · Unfolded"
+                } else {
+                    "iPhone Duo · Folded"
+                }
+            }
             DeviceProfile::Watch => "Apple Watch (watchOS 27.2)",
         }
     }
@@ -47,6 +90,8 @@ impl DeviceProfile {
 #[serde(rename_all = "camelCase")]
 pub struct SessionSnapshot {
     pub profile: DeviceProfile,
+    pub duo_unfolded: bool,
+    pub booting: bool,
     pub execution_mode: ExecutionMode,
     pub device_name: String,
     pub width: u32,
@@ -69,6 +114,8 @@ pub struct SessionSnapshot {
 
 struct SessionInner {
     profile: DeviceProfile,
+    duo_unfolded: bool,
+    booting: bool,
     execution_mode: ExecutionMode,
     status: String,
     image_path: String,
@@ -96,6 +143,8 @@ impl EmulatorSession {
         let session = Self {
             inner: Mutex::new(SessionInner {
                 profile,
+                duo_unfolded: false,
+                booting: false,
                 execution_mode: ExecutionMode::SingleProcess,
                 status: "ready".into(),
                 image_path: String::new(),
@@ -120,17 +169,88 @@ impl EmulatorSession {
         self.mirror.base_url()
     }
 
+    pub fn profile_and_posture(&self) -> (DeviceProfile, bool) {
+        self.inner
+            .lock()
+            .map(|inner| (inner.profile, inner.duo_unfolded))
+            .unwrap_or((DeviceProfile::Iphone, false))
+    }
+
     pub fn set_profile(&self, profile: DeviceProfile) {
-        if let Ok(mut inner) = self.inner.lock() {
+        let duo_unfolded = if let Ok(mut inner) = self.inner.lock() {
             inner.profile = profile;
-            inner.last_event = format!("Profile -> {}", profile.label());
+            inner.last_event = format!(
+                "Profile -> {}",
+                profile.label_with_posture(inner.duo_unfolded)
+            );
             inner.last_touch = None;
-        }
-        let (pw, ph) = profile.preview_dimensions();
+            inner.duo_unfolded
+        } else {
+            false
+        };
+        let (pw, ph) = profile.preview_dimensions_with_posture(duo_unfolded);
         if let Ok(mut fb) = self.mirror.frame().lock() {
             fb.resize(pw, ph);
         }
         self.render_frame();
+    }
+
+    pub fn set_duo_unfolded(&self, unfolded: bool) {
+        let profile = if let Ok(mut inner) = self.inner.lock() {
+            inner.duo_unfolded = unfolded;
+            inner.last_event = format!(
+                "Duo -> {}",
+                if unfolded {
+                    "Unfolded (2853x2007)"
+                } else {
+                    "Folded (1398x2034)"
+                }
+            );
+            inner.last_touch = None;
+            inner.profile
+        } else {
+            DeviceProfile::Duo
+        };
+        let (pw, ph) = profile.preview_dimensions_with_posture(unfolded);
+        if let Ok(mut fb) = self.mirror.frame().lock() {
+            fb.resize(pw, ph);
+        }
+        self.render_frame();
+    }
+
+    pub fn set_boot_state(
+        &self,
+        booting: bool,
+        status: impl Into<String>,
+        event: impl Into<String>,
+    ) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.booting = booting;
+            inner.status = status.into();
+            inner.last_event = event.into();
+        }
+    }
+
+    /// Push a raw BGRA8888 guest frame directly into the live `MirrorServer`
+    /// framebuffer so desktop frontends render real guest output.
+    pub fn push_bgra_frame(
+        &self,
+        width: u32,
+        height: u32,
+        bytes_per_row: u32,
+        bgra: &[u8],
+    ) -> bool {
+        let Ok(mut fb) = self.mirror.frame().lock() else {
+            return false;
+        };
+        if !fb.blit_iosurface_bgra(width, height, bytes_per_row, bgra) {
+            return false;
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.status = "live".into();
+            inner.last_event = format!("Live frame ({width}x{height})");
+        }
+        true
     }
 
     pub fn set_execution_mode(&self, mode: ExecutionMode) {
@@ -232,7 +352,7 @@ impl EmulatorSession {
 
     pub fn snapshot(&self) -> SessionSnapshot {
         let inner = self.inner.lock().expect("session lock");
-        let (w, h) = inner.profile.logical_dimensions();
+        let (w, h) = inner.profile.logical_dimensions_with_posture(inner.duo_unfolded);
         let (pw, ph, seq, bytes) = self
             .mirror
             .frame()
@@ -241,8 +361,10 @@ impl EmulatorSession {
             .unwrap_or((0, 0, 0, 0));
         SessionSnapshot {
             profile: inner.profile,
+            duo_unfolded: inner.duo_unfolded,
+            booting: inner.booting,
             execution_mode: inner.execution_mode,
-            device_name: inner.profile.label().to_string(),
+            device_name: inner.profile.label_with_posture(inner.duo_unfolded).to_string(),
             width: w,
             height: h,
             preview_width: pw,
@@ -297,7 +419,7 @@ impl EmulatorSession {
     pub fn render_frame(&self) {
         let Ok(inner) = self.inner.lock() else { return };
         let Ok(mut fb) = self.mirror.frame().lock() else { return };
-        let (lw, lh) = inner.profile.logical_dimensions();
+        let (lw, lh) = inner.profile.logical_dimensions_with_posture(inner.duo_unfolded);
         let w = fb.width as i32;
         let h = fb.height as i32;
 
@@ -306,19 +428,34 @@ impl EmulatorSession {
             DeviceProfile::Iphone => {
                 fb.fill_vertical_gradient((14, 22, 46), (8, 12, 24));
             }
+            DeviceProfile::Duo => {
+                fb.fill_vertical_gradient((18, 24, 42), (9, 12, 22));
+            }
             DeviceProfile::Watch => {
                 fb.fill_vertical_gradient((10, 14, 20), (4, 6, 10));
             }
         }
 
-        // Dynamic Island / watch top bar
-        if inner.profile == DeviceProfile::Iphone {
+        // Subtle center hinge accent when iPhone Duo is unfolded
+        if inner.profile == DeviceProfile::Duo && inner.duo_unfolded {
+            fb.fill_rounded_rect(w / 2 - 1, 0, 2, h, 0, (255, 255, 255, 18));
+        }
+
+        // Dynamic Island on iPhone and folded iPhone Duo
+        if inner.profile == DeviceProfile::Iphone
+            || (inner.profile == DeviceProfile::Duo && !inner.duo_unfolded)
+        {
             fb.fill_rounded_rect(w / 2 - 46, 16, 92, 24, 12, (0, 0, 0, 255));
         }
 
         // Status card
         let card_x = 18;
-        let card_y = if inner.profile == DeviceProfile::Iphone { 84 } else { 32 };
+        let card_y = match inner.profile {
+            DeviceProfile::Iphone => 84,
+            DeviceProfile::Duo if !inner.duo_unfolded => 64,
+            DeviceProfile::Duo => 28,
+            DeviceProfile::Watch => 24,
+        };
         let card_w = w - 36;
         let card_h = 156;
         fb.fill_rounded_rect(card_x, card_y, card_w, card_h, 20, (255, 255, 255, 22));
@@ -385,7 +522,7 @@ impl EmulatorSession {
         }
 
         // Home Indicator
-        if inner.profile == DeviceProfile::Iphone {
+        if matches!(inner.profile, DeviceProfile::Iphone | DeviceProfile::Duo) {
             fb.fill_rounded_rect(w / 2 - 58, h - 18, 116, 5, 3, (255, 255, 255, 180));
         }
 
