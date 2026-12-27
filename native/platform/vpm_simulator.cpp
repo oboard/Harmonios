@@ -3401,7 +3401,8 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                     uint64_t fileMb = 0;
                     const uint64_t rssMb = HmDataPager::CurrentVmRssMb(&fileMb);
                     const size_t vmas = HmDataPager::CachedSelfVmaCount(rssMb < 3400);
-                    const uint64_t availMb = hm::vpm::FileDominatedRss(rssMb, fileMb, vmas)
+                    const uint64_t availMb =
+                        (rssMb >= 3400 || hm::vpm::FileDominatedRss(rssMb, fileMb, vmas))
                         ? HmDataPager::CurrentMemAvailMb() : 0;
                     uint64_t nowNs = 0;
                     hm_guest_clock(nullptr, 0, &nowNs);
