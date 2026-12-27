@@ -197,6 +197,7 @@ impl Backend {
                         ("com.apple.cfprefsd.xpc.daemon", "/usr/sbin/cfprefsd"),
                         ("com.apple.distnoted.xpc.daemon", "/usr/sbin/distnoted"),
                         ("com.apple.runningboardd", "/usr/libexec/runningboardd"),
+                        ("com.apple.coreservicesd", "/System/Library/CoreServices/coreservicesd"),
                         ("com.apple.lsd", "/usr/libexec/lsd"),
                         ("com.apple.mobile.installd", "/usr/libexec/installd"),
                         ("com.apple.mobile.keybagd", "/usr/libexec/keybagd"),
@@ -204,6 +205,38 @@ impl Backend {
                         (
                             "com.apple.containermanagerd",
                             "/usr/libexec/containermanagerd",
+                        ),
+                        (
+                            "com.apple.containermanagerd.system",
+                            "/usr/libexec/containermanagerd_system",
+                        ),
+                        ("com.apple.configd", "/usr/libexec/configd"),
+                        ("com.apple.securityd", "/usr/libexec/securityd"),
+                        ("com.apple.pluginkit.pkd", "/usr/libexec/pkd"),
+                        ("com.apple.nehelper", "/usr/libexec/nehelper"),
+                        (
+                            "com.apple.systemstatusd",
+                            "/System/Library/PrivateFrameworks/SystemStatusServer.framework/Support/systemstatusd",
+                        ),
+                        (
+                            "com.apple.iconservices.iconservicesagent",
+                            "/System/Library/CoreServices/iconservicesagent",
+                        ),
+                        (
+                            "com.apple.tccd",
+                            "/System/Library/PrivateFrameworks/TCC.framework/Support/tccd",
+                        ),
+                        (
+                            "com.apple.localizationswitcherd",
+                            "/System/Library/PrivateFrameworks/IntlPreferences.framework/Support/localizationswitcherd",
+                        ),
+                        (
+                            "com.apple.usernotificationsd",
+                            "/System/Library/PrivateFrameworks/UserNotificationsCore.framework/Support/usernotificationsd",
+                        ),
+                        (
+                            "com.apple.managedconfiguration.profiled",
+                            "/usr/libexec/profiled",
                         ),
                         ("com.apple.backboardd", "/usr/libexec/backboardd"),
                         (
@@ -246,6 +279,17 @@ impl Backend {
                                         }
                                     }
                                 }
+                            } else if matches!(
+                                label.as_str(),
+                                "com.apple.datamigrator"
+                                    | "com.apple.datamigratorhelper"
+                                    | "com.apple.MobileInstallationHelperService"
+                                    | "com.apple.ACCHWComponentAuthService"
+                            ) {
+                                // Fail on-demand XPCServices that HarmonyOS prunes so
+                                // backboardd/installd/SpringBoard do not hang waiting for
+                                // a reply on a parked port.
+                                return Err(2); // ENOENT
                             } else {
                                 // Park unclaimed xpcproxy jobs (return Ok without exiting)
                                 // so launchd does not spin respawning them hundreds of times
@@ -257,7 +301,8 @@ impl Backend {
                     if let Some((base_label, _)) =
                         VPM_DAEMONS.iter().find(|(_, exe)| *exe == spec.executable)
                     {
-                        if spec.argv.iter().any(|a| a == "--init") {
+                        let is_init = spec.argv.iter().any(|a| a == "--init");
+                        if is_init && *base_label != "com.apple.mobile.usermanagerd" {
                             let vpid = spec.pid;
                             std::thread::spawn(move || {
                                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -268,7 +313,9 @@ impl Backend {
                             return Ok(vpid);
                         }
                         let is_from_xpcproxy = owner_pid != 1 && owner_pid != 0;
-                        let label = if is_from_xpcproxy {
+                        let label = if is_init {
+                            format!("{base_label}.init")
+                        } else if is_from_xpcproxy {
                             format!("{base_label}.exec")
                         } else {
                             (*base_label).to_string()
@@ -290,6 +337,15 @@ impl Backend {
                             };
                             match client.queue_spawn(job) {
                                 Ok(()) => {
+                                    if is_init {
+                                        let vpid = spec.pid;
+                                        std::thread::spawn(move || {
+                                            std::thread::sleep(std::time::Duration::from_millis(1500));
+                                            harmonios_runtime::darwin::vpm_proc::hm_vpm_mark_process_exited(
+                                                vpid, 0,
+                                            );
+                                        });
+                                    }
                                     if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
                                         eprintln!(
                                             "[vpm_spawner] queued direct exec label={label} pid={} exec={}",
@@ -449,7 +505,14 @@ extern "C" fn on_present_surface(
     let final_path = surfaces.join(format!("surface_{surface_id}.bgra"));
     if std::fs::write(&tmp_path, slice).is_ok() {
         let _ = std::fs::rename(&tmp_path, &final_path);
-        if let Some(hub_sock) = std::env::var_os("HM_HUB_SOCK") {
+        eprintln!(
+            "[present] swap={swap_id} surface={surface_id} {width}x{height} bpr={bytes_per_row} bytes={byte_len} -> {}",
+            final_path.display()
+        );
+        let hub_sock = std::env::var_os("HM_HUB_SOCK")
+            .map(PathBuf::from)
+            .or_else(harmonios_runtime::mach_hub::hub_sock_path);
+        if let Some(hub_sock) = hub_sock {
             let pid = std::env::var("HM_GUEST_PID")
                 .ok()
                 .and_then(|s| s.parse::<u32>().ok())

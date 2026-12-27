@@ -458,8 +458,18 @@ fn simulator_csops(process: &Process, frame: &TrapFrame) -> Option<u32> {
             }
         }
     }
-    let guest_path = if let Some(entry) = vpm_proc::snapshot_pid(target_pid) {
-        entry.executable
+    let snapshot_exec = vpm_proc::snapshot_pid(target_pid).map(|e| e.executable);
+    #[cfg(unix)]
+    let snapshot_exec = match snapshot_exec {
+        Some(ref p)
+            if p == "/usr/libexec/xpcproxy" && crate::mach_hub::hub_sock_path().is_some() =>
+        {
+            None
+        }
+        other => other,
+    };
+    let guest_path = if let Some(executable) = snapshot_exec {
+        executable
     } else if target_pid == process.pid
         && !process.executable.is_null()
         && process.executable_len > 0

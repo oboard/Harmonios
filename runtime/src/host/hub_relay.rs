@@ -275,6 +275,8 @@ impl HubRelayServer {
         let thread = thread::Builder::new()
             .name("hm-hub-relay".into())
             .spawn(move || {
+                use std::os::unix::io::AsRawFd;
+                let lfd = listener.as_raw_fd();
                 while !stop_flag.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
@@ -292,10 +294,18 @@ impl HubRelayServer {
                             }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(10));
+                            // Wake in ~2µs on incoming connections instead of sleeping 10ms!
+                            let mut pfd = libc::pollfd {
+                                fd: lfd,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            };
+                            unsafe {
+                                libc::poll(&mut pfd, 1, 20);
+                            }
                         }
                         Err(_) => {
-                            thread::sleep(Duration::from_millis(20));
+                            thread::sleep(Duration::from_millis(5));
                         }
                     }
                 }

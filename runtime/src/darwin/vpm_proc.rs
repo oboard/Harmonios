@@ -1143,15 +1143,24 @@ pub fn asid_of_pid(pid: u32) -> i32 {
 }
 
 pub fn persona_of_pid(pid: u32) -> u32 {
-    let t = kernel()
-        .proc_table
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let persona = t
-        .procs
-        .get(&pid)
-        .map(|e| e.persona)
-        .unwrap_or(PERSONA_NONE);
+    let persona = {
+        let t = kernel()
+            .proc_table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        t.procs
+            .get(&pid)
+            .map(|e| e.persona)
+            .unwrap_or(PERSONA_NONE)
+    };
+    #[cfg(unix)]
+    if persona == PERSONA_NONE {
+        if let Some(sock) = crate::mach_hub::hub_sock_path() {
+            if hub_lookup_process_name(&sock, pid).is_some() {
+                return PERSONA_MOBILE_ID;
+            }
+        }
+    }
     if persona == PERSONA_NONE && (super::sysctl::is_watchos() || super::sysctl::tv_guest().is_some()) {
         PERSONA_SYSTEM_ID
     } else {
@@ -1210,6 +1219,46 @@ pub fn list_live_pids() -> Vec<u32> {
         .collect()
 }
 
+#[cfg(unix)]
+fn hub_lookup_process_name(sock: &std::path::Path, pid: u32) -> Option<String> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static CACHE: OnceLock<Mutex<(Instant, Vec<(u32, String)>)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        Mutex::new((
+            Instant::now() - Duration::from_secs(10),
+            Vec::new(),
+        ))
+    });
+    let now = Instant::now();
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let age = now.saturating_duration_since(guard.0);
+        if age < Duration::from_millis(500) {
+            if let Some((_, name)) = guard.1.iter().find(|(p, _)| *p == pid) {
+                return Some(name.clone());
+            }
+            // Avoid hammering hub.sock for unknown pids within 20ms.
+            if age < Duration::from_millis(20) {
+                return None;
+            }
+        }
+    }
+    let client = crate::host::HubRelayClient::new(sock.to_path_buf());
+    let entries = match client.call(&crate::host::HubRequest::ListProcesses).ok()? {
+        crate::host::HubResponse::Processes { entries } => entries,
+        _ => return None,
+    };
+    let found = entries
+        .iter()
+        .find(|(p, _)| *p == pid)
+        .map(|(_, name)| name.clone());
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = (Instant::now(), entries);
+    found
+}
+
 pub fn snapshot_pid(pid: u32) -> Option<VpmProcEntry> {
     {
         let t = kernel()
@@ -1222,14 +1271,7 @@ pub fn snapshot_pid(pid: u32) -> Option<VpmProcEntry> {
     }
     #[cfg(unix)]
     if let Some(sock) = crate::mach_hub::hub_sock_path() {
-        let client = crate::host::HubRelayClient::new(sock);
-        let name = match client.call(&crate::host::HubRequest::ListProcesses).ok()? {
-            crate::host::HubResponse::Processes { entries } => entries
-                .into_iter()
-                .find(|(p, _)| *p == pid)
-                .map(|(_, name)| name)?,
-            _ => return None,
-        };
+        let name = hub_lookup_process_name(&sock, pid)?;
         let base = name.strip_suffix("-exec").unwrap_or(name.as_str());
         let executable = match base {
             "SpringBoard" => "/System/Library/CoreServices/SpringBoard.app/SpringBoard".to_string(),
@@ -1289,12 +1331,7 @@ pub fn poll_proc_watch(
         drop(t);
         #[cfg(unix)]
         if let Some(sock) = crate::mach_hub::hub_sock_path() {
-            let client = crate::host::HubRelayClient::new(sock);
-            if matches!(
-                client.call(&crate::host::HubRequest::ListProcesses),
-                Ok(crate::host::HubResponse::Processes { entries })
-                    if entries.iter().any(|(p, _)| *p == target_pid)
-            ) {
+            if hub_lookup_process_name(&sock, target_pid).is_some() {
                 return None;
             }
         }
@@ -1588,6 +1625,65 @@ pub fn assumed_thread_ids(process: &Process) -> Option<(u32, u32)> {
     })
 }
 
+#[cfg(unix)]
+fn personas_ipc_path() -> Option<std::path::PathBuf> {
+    crate::mach_hub::hub_sock_path()
+        .and_then(|sock| sock.parent().map(|dir| dir.join("personas.bin")))
+}
+
+#[cfg(unix)]
+fn sync_personas_from_ipc(table: &mut PersonaState) {
+    static LAST_SYNC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if table.entries.len() >= 2 {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let prev = LAST_SYNC_NS.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < 2_000_000_000 {
+            return;
+        }
+        LAST_SYNC_NS.store(now, Ordering::Relaxed);
+    }
+    let Some(path) = personas_ipc_path() else {
+        return;
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
+    if bytes.len() < 4 || (bytes.len() - 4) % PERSONA_INFO_SIZE != 0 {
+        return;
+    }
+    table.next_id = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    table.entries.clear();
+    for chunk in bytes[4..].chunks_exact(PERSONA_INFO_SIZE) {
+        let mut rec = [0u8; PERSONA_INFO_SIZE];
+        rec.copy_from_slice(chunk);
+        table.entries.push(rec);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    LAST_SYNC_NS.store(now, Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+fn persist_personas_to_ipc(table: &PersonaState) {
+    let Some(path) = personas_ipc_path() else {
+        return;
+    };
+    let mut buf = Vec::with_capacity(4 + table.entries.len() * PERSONA_INFO_SIZE);
+    buf.extend_from_slice(&table.next_id.to_le_bytes());
+    for rec in &table.entries {
+        buf.extend_from_slice(rec);
+    }
+    let tmp = path.with_extension(format!("bin.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, &buf).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
 pub fn dispatch_persona(process: &Process, frame: &mut TrapFrame) -> bool {
     // persona(operation, flags, kpersona_info *info, uid_t *id, size_t *idlen, char *path)
     let op = frame.arguments[0] as u32;
@@ -1621,6 +1717,8 @@ pub fn dispatch_persona(process: &Process, frame: &mut TrapFrame) -> bool {
             PersonaState::default()
         }
     });
+    #[cfg(unix)]
+    sync_personas_from_ipc(table);
     // watchOS launchd spawns daemons without an explicit persona, yet system
     // daemons (containermanagerd, lsd, backboardd, pkd, bluetoothd) query the
     // caller's persona and abort on ESRCH. Mirror XNU/iDroid: expose the
@@ -1649,6 +1747,8 @@ pub fn dispatch_persona(process: &Process, frame: &mut TrapFrame) -> bool {
             }
             info[4..8].copy_from_slice(&id.to_le_bytes());
             table.entries.push(info);
+            #[cfg(unix)]
+            persist_personas_to_ipc(table);
             if id_ptr != 0 && copy_out_bytes(process, id_ptr, &id.to_le_bytes()).is_err() {
                 return process.complete_bsd_errno(frame, Errno::Efault);
             }
@@ -1663,6 +1763,8 @@ pub fn dispatch_persona(process: &Process, frame: &mut TrapFrame) -> bool {
             let id = u32::from_le_bytes(id_buf);
             if let Some(pos) = table.entries.iter().position(|e| persona_id_of(e) == id) {
                 table.entries.remove(pos);
+                #[cfg(unix)]
+                persist_personas_to_ipc(table);
                 process.complete_bsd_ok(frame, 0)
             } else {
                 process.complete_bsd_errno(frame, Errno::Esrch)

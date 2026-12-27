@@ -696,6 +696,59 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
         }
         None
     };
+    if let Some(var_root) = options.rootfs.first() {
+        let xpc_dir = var_root.join("System/Library/xpc");
+        let dst_plist = xpc_dir.join("launchd.plist");
+        if !dst_plist.is_file() {
+            if let Some(src_plist) = find_in_overlays("/System/Library/xpc/launchd.plist") {
+                let _ = std::fs::create_dir_all(&xpc_dir);
+                let _ = std::fs::copy(&src_plist, &dst_plist);
+            }
+        }
+        let caches_dir = var_root.join("System/Library/Caches/harmonios");
+        let _ = std::fs::create_dir_all(&caches_dir);
+        let targets_json = serde_json::json!({
+            "targets": [
+                {"guestPath": "/sbin/launchd"},
+                {"guestPath": "/usr/libexec/xpcproxy"},
+                {"guestPath": "/usr/libexec/diagnosticd"},
+                {"guestPath": "/usr/sbin/notifyd"},
+                {"guestPath": "/usr/sbin/cfprefsd"},
+                {"guestPath": "/usr/sbin/distnoted"},
+                {"guestPath": "/usr/libexec/keybagd"},
+                {"guestPath": "/usr/libexec/usermanagerd"},
+                {"guestPath": "/usr/libexec/containermanagerd"},
+                {"guestPath": "/usr/libexec/runningboardd"},
+                {"guestPath": "/System/Library/CoreServices/coreservicesd"},
+                {"guestPath": "/usr/libexec/lsd"},
+                {"guestPath": "/usr/libexec/installd"},
+                {"guestPath": "/usr/libexec/configd"},
+                {"guestPath": "/usr/libexec/securityd"},
+                {"guestPath": "/usr/libexec/pkd"},
+                {"guestPath": "/usr/libexec/nehelper"},
+                {"guestPath": "/System/Library/PrivateFrameworks/SystemStatusServer.framework/Support/systemstatusd"},
+                {"guestPath": "/System/Library/CoreServices/iconservicesagent"},
+                {"guestPath": "/System/Library/PrivateFrameworks/TCC.framework/Support/tccd"},
+                {"guestPath": "/System/Library/PrivateFrameworks/IntlPreferences.framework/Support/localizationswitcherd"},
+                {"guestPath": "/System/Library/PrivateFrameworks/UserNotificationsCore.framework/Support/usernotificationsd"},
+                {"guestPath": "/usr/libexec/profiled"},
+                {"guestPath": "/usr/libexec/backboardd"},
+                {"guestPath": "/System/Library/CoreServices/SpringBoard.app/SpringBoard"},
+            ]
+        });
+        let _ = std::fs::write(
+            caches_dir.join("ios-system-targets.json"),
+            targets_json.to_string(),
+        );
+        if let Ok(c_root) = std::ffi::CString::new(var_root.to_string_lossy().as_bytes()) {
+            let pruned = unsafe {
+                harmonios_runtime::darwin::vpm_proc::hm_vpm_prune_uncompiled_launchd_jobs(
+                    c_root.as_ptr(),
+                )
+            };
+            eprintln!("[vpm] pruned {pruned} uncompiled launchd jobs in {}", var_root.display());
+        }
+    }
     let specs: &[(&str, &str, u32, Option<&str>)] = &[
         ("launchd", "/sbin/launchd", 1u32, None),
         ("logd", "/usr/libexec/logd", 17u32, Some("com.apple.logd")),
@@ -766,6 +819,12 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
             Some("com.apple.mobile.keybagd.exec"),
         ),
         (
+            "usermanagerd-init",
+            "/usr/libexec/usermanagerd",
+            909u32,
+            Some("com.apple.mobile.usermanagerd.init"),
+        ),
+        (
             "usermanagerd",
             "/usr/libexec/usermanagerd",
             13u32,
@@ -790,6 +849,18 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
             Some("com.apple.containermanagerd.exec"),
         ),
         (
+            "containermanagerd-system",
+            "/usr/libexec/containermanagerd_system",
+            910u32,
+            Some("com.apple.containermanagerd.system"),
+        ),
+        (
+            "containermanagerd-system-exec",
+            "/usr/libexec/containermanagerd_system",
+            911u32,
+            Some("com.apple.containermanagerd.system.exec"),
+        ),
+        (
             "runningboardd",
             "/usr/libexec/runningboardd",
             5u32,
@@ -800,6 +871,18 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
             "/usr/libexec/runningboardd",
             6u32,
             Some("com.apple.runningboardd.exec"),
+        ),
+        (
+            "coreservicesd",
+            "/System/Library/CoreServices/coreservicesd",
+            912u32,
+            Some("com.apple.coreservicesd"),
+        ),
+        (
+            "coreservicesd-exec",
+            "/System/Library/CoreServices/coreservicesd",
+            913u32,
+            Some("com.apple.coreservicesd.exec"),
         ),
         ("lsd", "/usr/libexec/lsd", 7u32, Some("com.apple.lsd")),
         (
@@ -819,6 +902,126 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
             "/usr/libexec/installd",
             10u32,
             Some("com.apple.mobile.installd.exec"),
+        ),
+        (
+            "configd",
+            "/usr/libexec/configd",
+            901u32,
+            Some("com.apple.configd"),
+        ),
+        (
+            "configd-exec",
+            "/usr/libexec/configd",
+            902u32,
+            Some("com.apple.configd.exec"),
+        ),
+        (
+            "securityd",
+            "/usr/libexec/securityd",
+            903u32,
+            Some("com.apple.securityd"),
+        ),
+        (
+            "securityd-exec",
+            "/usr/libexec/securityd",
+            904u32,
+            Some("com.apple.securityd.exec"),
+        ),
+        (
+            "pkd",
+            "/usr/libexec/pkd",
+            905u32,
+            Some("com.apple.pluginkit.pkd"),
+        ),
+        (
+            "pkd-exec",
+            "/usr/libexec/pkd",
+            906u32,
+            Some("com.apple.pluginkit.pkd.exec"),
+        ),
+        (
+            "nehelper",
+            "/usr/libexec/nehelper",
+            907u32,
+            Some("com.apple.nehelper"),
+        ),
+        (
+            "nehelper-exec",
+            "/usr/libexec/nehelper",
+            908u32,
+            Some("com.apple.nehelper.exec"),
+        ),
+        (
+            "systemstatusd",
+            "/System/Library/PrivateFrameworks/SystemStatusServer.framework/Support/systemstatusd",
+            914u32,
+            Some("com.apple.systemstatusd"),
+        ),
+        (
+            "systemstatusd-exec",
+            "/System/Library/PrivateFrameworks/SystemStatusServer.framework/Support/systemstatusd",
+            915u32,
+            Some("com.apple.systemstatusd.exec"),
+        ),
+        (
+            "iconservicesagent",
+            "/System/Library/CoreServices/iconservicesagent",
+            916u32,
+            Some("com.apple.iconservices.iconservicesagent"),
+        ),
+        (
+            "iconservicesagent-exec",
+            "/System/Library/CoreServices/iconservicesagent",
+            917u32,
+            Some("com.apple.iconservices.iconservicesagent.exec"),
+        ),
+        (
+            "tccd",
+            "/System/Library/PrivateFrameworks/TCC.framework/Support/tccd",
+            918u32,
+            Some("com.apple.tccd"),
+        ),
+        (
+            "tccd-exec",
+            "/System/Library/PrivateFrameworks/TCC.framework/Support/tccd",
+            919u32,
+            Some("com.apple.tccd.exec"),
+        ),
+        (
+            "localizationswitcherd",
+            "/System/Library/PrivateFrameworks/IntlPreferences.framework/Support/localizationswitcherd",
+            920u32,
+            Some("com.apple.localizationswitcherd"),
+        ),
+        (
+            "localizationswitcherd-exec",
+            "/System/Library/PrivateFrameworks/IntlPreferences.framework/Support/localizationswitcherd",
+            921u32,
+            Some("com.apple.localizationswitcherd.exec"),
+        ),
+        (
+            "usernotificationsd",
+            "/System/Library/PrivateFrameworks/UserNotificationsCore.framework/Support/usernotificationsd",
+            922u32,
+            Some("com.apple.usernotificationsd"),
+        ),
+        (
+            "usernotificationsd-exec",
+            "/System/Library/PrivateFrameworks/UserNotificationsCore.framework/Support/usernotificationsd",
+            923u32,
+            Some("com.apple.usernotificationsd.exec"),
+        ),
+        (
+            "profiled",
+            "/usr/libexec/profiled",
+            924u32,
+            Some("com.apple.managedconfiguration.profiled"),
+        ),
+        (
+            "profiled-exec",
+            "/usr/libexec/profiled",
+            925u32,
+            Some("com.apple.managedconfiguration.profiled.exec"),
         ),
         (
             "backboardd",
@@ -896,9 +1099,9 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                 if let Some(label) = *want_label {
                     let is_exec = label.ends_with(".exec");
                     let wait_secs = if is_exec || *name == "installd" || *name == "SpringBoard" {
-                        30
+                        300
                     } else {
-                        12
+                        120
                     };
                     let sp_wait = std::time::Instant::now();
                     while sp_wait.elapsed() < std::time::Duration::from_secs(wait_secs) {
@@ -916,7 +1119,49 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                                 // replace its hub.sock process registration and start polling.
                                 std::thread::sleep(std::time::Duration::from_millis(350));
                             }
-                            let _ = client.register_process(run_pid, *name);
+                            if *name == "containermanagerd-exec"
+                                || *name == "containermanagerd-system-exec"
+                            {
+                                let um_wait = std::time::Instant::now();
+                                while um_wait.elapsed() < std::time::Duration::from_secs(5) {
+                                    if client
+                                        .lookup_service("svc_owner:com.apple.mobile.usermanagerd.xpc")
+                                        .ok()
+                                        .flatten()
+                                        .is_some()
+                                    {
+                                        std::thread::sleep(std::time::Duration::from_millis(200));
+                                        break;
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_millis(50));
+                                }
+                            }
+                            if *name == "lsd-exec" {
+                                let cm_wait = std::time::Instant::now();
+                                while cm_wait.elapsed() < std::time::Duration::from_secs(5) {
+                                    let cm_ok = client
+                                        .lookup_service("svc_owner:com.apple.containermanagerd")
+                                        .ok()
+                                        .flatten()
+                                        .is_some();
+                                    let cms_ok = client
+                                        .lookup_service("svc_owner:com.apple.containermanagerd.system")
+                                        .ok()
+                                        .flatten()
+                                        .is_some();
+                                    if cm_ok && cms_ok {
+                                        std::thread::sleep(std::time::Duration::from_millis(400));
+                                        break;
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_millis(50));
+                                }
+                            }
+                            let reg_name = if run_guest_path != "/usr/libexec/xpcproxy" {
+                                run_guest_path.as_str()
+                            } else {
+                                *name
+                            };
+                            let _ = client.register_process(run_pid, reg_name);
                             eprintln!(
                                 "[fork {name}] claimed launchd {label} pid={run_pid} exec={run_guest_path} argv={run_argv:?}"
                             );
@@ -924,7 +1169,7 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                         }
                         std::thread::sleep(std::time::Duration::from_millis(25));
                     }
-                    if is_exec && run_argv.is_empty() {
+                    if run_argv.is_empty() {
                         unsafe { libc::_exit(0) };
                     }
                     // Let `backboardd-exec` finish `StartWindowServer` (clearing
@@ -932,17 +1177,26 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                     // `SpringBoard` issues its first `CARenderServer` `0x9d28`.
                     if *name == "SpringBoard" {
                         let ws_wait = std::time::Instant::now();
-                        while ws_wait.elapsed() < std::time::Duration::from_secs(45) {
+                        let mut ws_ready = false;
+                        while ws_wait.elapsed() < std::time::Duration::from_secs(60) {
                             if let Ok(Some(_)) = client
-                                .lookup_service("svc_owner:com.apple.backboard.display.services")
-                                .or_else(|_| {
-                                    client.lookup_service("svc_owner:com.apple.backboard.watchdog")
-                                })
+                                .lookup_service("svc_owner:com.apple.backboard.watchdog")
                             {
+                                ws_ready = true;
+                                eprintln!(
+                                    "[fork SpringBoard] backboard.watchdog ready after {}ms",
+                                    ws_wait.elapsed().as_millis()
+                                );
                                 std::thread::sleep(std::time::Duration::from_millis(200));
                                 break;
                             }
                             std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        if !ws_ready {
+                            eprintln!(
+                                "[fork SpringBoard] CARenderServer gate timed out after {}ms",
+                                ws_wait.elapsed().as_millis()
+                            );
                         }
                     }
                 }
@@ -975,7 +1229,32 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                             .bind_remote_bootstrap_port(proc_ref, target_pid, svc);
                     }
                 }
-                eprintln!("[fork {name}] launching pid={run_pid} exec={run_guest_path}");
+                if std::env::var("HM_OS_ACTIVITY_DT_MODE").as_deref() == Ok("1")
+                    && (run_guest_path == "/usr/libexec/lsd"
+                        || run_guest_path.contains("SpringBoard")
+                        || run_guest_path.contains("containermanagerd"))
+                {
+                    if !run_envp.iter().any(|e| e.starts_with("OS_ACTIVITY_DT_MODE=")) {
+                        run_envp.push("OS_ACTIVITY_DT_MODE=1".to_string());
+                    }
+                }
+                if run_pid != 1 {
+                    let is_mobile = run_guest_path.contains("SpringBoard")
+                        || (run_guest_path == "/usr/libexec/lsd"
+                            && !run_argv.iter().any(|a| a == "runAsRoot"));
+                    let (uid, gid) = if is_mobile { (501u32, 501u32) } else { (0u32, 0u32) };
+                    harmonios_runtime::darwin::vpm_proc::register_process(
+                        run_pid,
+                        1,
+                        uid,
+                        gid,
+                        &run_guest_path,
+                    );
+                }
+                eprintln!(
+                    "[fork {name}] launching pid={run_pid} os_pid={} exec={run_guest_path}",
+                    std::process::id()
+                );
                 match guest::run_dyld_with_args(
                     &run_host_binary,
                     &run_guest_path,

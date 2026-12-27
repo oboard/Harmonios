@@ -62,12 +62,16 @@ fn find_hm_emulator_bin() -> PathBuf {
 }
 
 struct BootAssets {
+    launchd: PathBuf,
     cache: PathBuf,
     cache_info: PathBuf,
     rootfs: Vec<PathBuf>,
 }
 
 fn detect_ios273_boot_assets() -> Option<BootAssets> {
+    let os_root = std::env::var_os("HM_IOS_OS_ROOTFS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/hm_ios273_os"));
     let sysos = std::env::var_os("HM_IOS_ROOTFS")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp/hm_ios273_sysos"));
@@ -99,14 +103,21 @@ fn detect_ios273_boot_assets() -> Option<BootAssets> {
     if var_overlay.exists() {
         rootfs.push(var_overlay);
     }
+    if os_root.exists() {
+        rootfs.push(os_root.clone());
+    }
     if sysos.exists() {
-        rootfs.push(sysos);
+        rootfs.push(sysos.clone());
     }
     if rootfs.is_empty() {
         return None;
     }
+    let launchd = [os_root.join("sbin/launchd"), sysos.join("sbin/launchd")]
+        .into_iter()
+        .find(|p| p.exists())?;
 
     Some(BootAssets {
+        launchd,
         cache,
         cache_info,
         rootfs,
@@ -385,7 +396,8 @@ impl EmulatorNative {
 
         let bin = find_hm_emulator_bin();
         let mut cmd = Command::new(&bin);
-        cmd.args(["--mode", "vpm"])
+        cmd.arg(&assets.launchd)
+            .args(["--mode", "vpm"])
             .arg("--ipc-dir")
             .arg(&ipc_dir)
             .arg("--cache")
@@ -395,12 +407,23 @@ impl EmulatorNative {
         for rootfs in &assets.rootfs {
             cmd.arg("--rootfs").arg(rootfs);
         }
-        cmd.args(["--run-ms", "3600000", "--timeout-ms", "3600000"])
-            .env("HM_IPC_DIR", &ipc_dir)
-            .env("HM_HUB_SOCK", ipc_dir.join("hub.sock"))
-            .env("HM_PROBE_4CC664", "1")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args([
+            "--max-traps",
+            "100000000",
+            "--run-ms",
+            "3600000",
+            "--timeout-ms",
+            "3600000",
+        ])
+        .env("HM_IPC_DIR", &ipc_dir)
+        .env("HM_HUB_SOCK", ipc_dir.join("hub.sock"))
+        .env("HM_NATIVE_TIER1", "1")
+        .env("HM_NATIVE_CONTAINERMANAGERD", "0")
+        .env("HM_NATIVE_MOBILEGESTALT", "1")
+        .env("HM_TEST_REARM_MP", "1")
+        .env("HM_PROBE_4CC664", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
         #[cfg(unix)]
         cmd.process_group(0);
 

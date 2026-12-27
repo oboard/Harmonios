@@ -19,6 +19,43 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use std::sync::OnceLock;
+
+/// Host `pthread_key_t` storing the current thread's guest TSD base pointer on
+/// macOS `arm64`, read directly in 2 cycles by inline TLS trampolines
+/// (`mrs xN, tpidrro_el0; ldr xN, [xN, #(key * 8)]; b pc+4`) with zero traps.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+static HOST_GUEST_TSD_KEY: OnceLock<Option<u32>> = OnceLock::new();
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn host_guest_tsd_key() -> Option<u32> {
+    if std::env::var_os("HM_DISABLE_TLS_TRAMPOLINE").is_some() {
+        return None;
+    }
+    *HOST_GUEST_TSD_KEY.get_or_init(|| {
+        let mut key: libc::pthread_key_t = 0;
+        if unsafe { libc::pthread_key_create(&mut key, None) } == 0 && (key as u64) < 4096 {
+            Some(key as u32)
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn set_host_guest_tsd(tsd: u64) {
+    if let Some(key) = host_guest_tsd_key() {
+        unsafe {
+            libc::pthread_setspecific(key as libc::pthread_key_t, tsd as *const c_void);
+        }
+    }
+}
+
+/// 512 KiB per-subcache executable trampoline cave placed right before each
+/// 124 MiB `__TEXT` subcache (within ±128 MiB ARM64 `b` range).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const TLS_CAVE_SIZE: u64 = 0x8_0000;
 
 pub const HMDATA_MAGIC: &[u8; 8] = b"HMDATA01";
 
@@ -191,6 +228,16 @@ impl LoadedSharedCache {
         };
 
         let files = &set.files;
+        let mut image_addrs: Vec<u64> = set.images.iter().map(|img| img.address).collect();
+        image_addrs.sort_unstable();
+        image_addrs.dedup();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let tsd_key = host_guest_tsd_key();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let all_ranges: Vec<(u64, u64)> = files
+            .iter()
+            .flat_map(|f| f.mappings.iter().map(|m| (m.address, m.address + m.size)))
+            .collect();
         let worker_count = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
@@ -202,6 +249,9 @@ impl LoadedSharedCache {
 
         let worker_results: Vec<Result<Vec<(usize, SubcacheResult)>, String>> =
             std::thread::scope(|scope| {
+                let image_addrs_ref: &[u64] = &image_addrs;
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                let ranges_ref: &[(u64, u64)] = &all_ranges;
                 let mut handles = Vec::with_capacity(worker_count);
                 for _ in 0..worker_count {
                     handles.push(scope.spawn(|| -> Result<Vec<(usize, SubcacheResult)>, String> {
@@ -214,7 +264,24 @@ impl LoadedSharedCache {
                             if idx >= files.len() {
                                 break;
                             }
-                            match process_subcache(&files[idx], base, preferred_base, region_size) {
+                            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                            let res = process_subcache(
+                                &files[idx],
+                                base,
+                                preferred_base,
+                                region_size,
+                                image_addrs_ref,
+                                Some((ranges_ref, tsd_key)),
+                            );
+                            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                            let res = process_subcache(
+                                &files[idx],
+                                base,
+                                preferred_base,
+                                region_size,
+                                image_addrs_ref,
+                            );
+                            match res {
                                 Ok(res) => done.push((idx, res)),
                                 Err(e) => {
                                     aborted.store(true, Ordering::Relaxed);
@@ -449,6 +516,9 @@ fn process_subcache(
     base: u64,
     preferred_base: u64,
     region_size: u64,
+    image_addrs: &[u64],
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    tls_ctx: Option<(&[(u64, u64)], Option<u32>)>,
 ) -> Result<SubcacheResult, String> {
     let mut src = File::open(&file.path)
         .map_err(|e| format!("open subcache {}: {e}", file.path.display()))?;
@@ -512,10 +582,55 @@ fn process_subcache(
         }
 
         if executable {
-            let (bridged, pac) = patch_exec_mapping(dest, m.size);
-            result.bridged_instructions += bridged;
-            result.pac_stripped += pac;
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let cave = tls_ctx.and_then(|(ranges, key_opt)| {
+                let key = key_opt?;
+                if m.size < 1024 * 1024 || m.address < preferred_base + TLS_CAVE_SIZE {
+                    return None;
+                }
+                let cave_pref_start = m.address - TLS_CAVE_SIZE;
+                if ranges.iter().any(|&(s, e)| s < m.address && cave_pref_start < e) {
+                    return None;
+                }
+                let cave_dest = dest - TLS_CAVE_SIZE;
+                if (dest + m.size).saturating_sub(cave_dest) >= 0x0800_0000 {
+                    return None;
+                }
+                map_fixed(cave_dest, TLS_CAVE_SIZE, true).ok()?;
+                Some((cave_dest, TLS_CAVE_SIZE, key))
+            });
+            let code_ranges = exec_code_ranges_in_mapping(dest, m.address, m.size, image_addrs);
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let mut cave_off = 0u64;
+            for (r_start, r_end) in code_ranges {
+                let r_size = r_end.saturating_sub(r_start);
+                if r_size < 4 {
+                    continue;
+                }
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                {
+                    let sub_cave = cave.map(|(cb, cs, key)| (cb + cave_off, cs - cave_off, key));
+                    let (bridged, pac, used) = patch_exec_mapping_with_cave(r_start, r_size, sub_cave);
+                    cave_off += used;
+                    result.bridged_instructions += bridged;
+                    result.pac_stripped += pac;
+                }
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                {
+                    let (bridged, pac) = patch_exec_mapping(r_start, r_size);
+                    result.bridged_instructions += bridged;
+                    result.pac_stripped += pac;
+                }
+            }
             flush_instruction_cache(dest, dest + m.size);
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if let Some((cave_dest, cave_size, _)) = cave {
+                if cave_off > 0 {
+                    flush_instruction_cache(cave_dest, cave_dest + cave_off);
+                }
+                unsafe { protect(cave_dest as *mut c_void, cave_size, true, false)? };
+                result.regions.push((cave_dest, cave_dest + cave_size, false));
+            }
         }
 
         if !already_final_prot {
@@ -644,9 +759,175 @@ fn rebase_v5_in_place(
     Ok(rebased)
 }
 
+/// Compute the executable code byte ranges within a `__TEXT` mapping `[dest, dest + size)`
+/// by excluding Mach-O headers and non-code read-only data sections (`__swift5_typeref`,
+/// `__swift5_proto`, `__const`, `__cstring`, `__objc_methname`, `__unwind_info`, etc.)
+/// while preserving all code sections (`S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS`)
+/// and inter-image branch-island pools.
+///
+/// Without this exclusion, ARMv9.5 PAC/CPA encodings (`RETAASPPC`, `ADDPT`, `SUBPT`, `LDRAA`)
+/// collide with arbitrary read-only data in `__TEXT` (e.g. `CoverSheetKit` `__swift5_typeref`
+/// `0x550200ff` rewritten to `RET`).
+fn exec_code_ranges_in_mapping(
+    dest: u64,
+    pref_start: u64,
+    size: u64,
+    image_addrs: &[u64],
+) -> Vec<(u64, u64)> {
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const LC_SEGMENT_64: u32 = 0x19;
+    const S_ATTR_INSTRUCTIONS: u32 = 0x8000_0400; // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+
+    let pref_end = pref_start.saturating_add(size);
+    let first = image_addrs.partition_point(|&a| a < pref_start);
+    let last = image_addrs.partition_point(|&a| a < pref_end);
+    if first >= last {
+        return vec![(dest, dest + size)];
+    }
+
+    let mapped = unsafe { std::slice::from_raw_parts(dest as *const u8, size as usize) };
+    let mut non_code: Vec<(u64, u64)> = Vec::new();
+
+    for &img_pref in &image_addrs[first..last] {
+        let off = (img_pref - pref_start) as usize;
+        if off + 32 > mapped.len() || u32_le(mapped, off) != MH_MAGIC_64 {
+            continue;
+        }
+        let ncmds = u32_le(mapped, off + 16) as usize;
+        let sizeofcmds = u32_le(mapped, off + 20) as usize;
+        let hdr_end = (off + 32).saturating_add(sizeofcmds).min(mapped.len());
+        non_code.push((dest + off as u64, dest + hdr_end as u64));
+
+        let mut pos = off + 32;
+        for _ in 0..ncmds {
+            if pos + 8 > hdr_end {
+                break;
+            }
+            let cmd = u32_le(mapped, pos);
+            let cmdsize = u32_le(mapped, pos + 4) as usize;
+            if cmdsize < 8 || pos + cmdsize > hdr_end {
+                break;
+            }
+            if cmd == LC_SEGMENT_64 && cmdsize >= 72 {
+                let nsects = u32_le(mapped, pos + 64) as usize;
+                let mut spos = pos + 72;
+                for _ in 0..nsects {
+                    if spos + 80 > pos + cmdsize {
+                        break;
+                    }
+                    let sec_addr = u64_le(mapped, spos + 32);
+                    let sec_size = u64_le(mapped, spos + 40);
+                    let sec_flags = u32_le(mapped, spos + 64);
+                    if sec_size > 0
+                        && (sec_flags & S_ATTR_INSTRUCTIONS) == 0
+                        && sec_addr >= pref_start
+                        && sec_addr < pref_end
+                    {
+                        let s_start = dest + (sec_addr - pref_start);
+                        let s_end = dest + (sec_addr.saturating_add(sec_size).min(pref_end) - pref_start);
+                        if s_end > s_start {
+                            non_code.push((s_start, s_end));
+                        }
+                    }
+                    spos += 80;
+                }
+            }
+            pos += cmdsize;
+        }
+    }
+
+    if non_code.is_empty() {
+        return vec![(dest, dest + size)];
+    }
+    non_code.sort_unstable_by_key(|&(s, _)| s);
+    let mut code_ranges = Vec::new();
+    let mut cursor = dest;
+    let map_end = dest + size;
+    for (ns, ne) in non_code {
+        // Align excluded non-code start down / end up to 4-byte boundaries conservatively:
+        // keep any 4-byte word that overlaps non-code data UNTOUCHED!
+        let ex_start = ns & !3;
+        let ex_end = (ne.saturating_add(3) & !3).min(map_end);
+        if ex_start > cursor {
+            code_ranges.push((cursor, ex_start));
+        }
+        if ex_end > cursor {
+            cursor = ex_end;
+        }
+    }
+    if cursor < map_end {
+        code_ranges.push((cursor, map_end));
+    }
+    code_ranges
+}
+
 /// Scan an executable mapping for bridged instructions (`svc #0x80`, TLS `mrs`,
 /// TPRO `mrs`/`msr`) and `arm64e` PAC instructions, writing back only modified
 /// words so untouched `MAP_PRIVATE` pages remain clean file-backed page cache.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn patch_exec_mapping_with_cave(
+    dest: u64,
+    size: u64,
+    cave: Option<(u64, u64, u32)>,
+) -> (u64, u64, u64) {
+    let mut bridged = 0u64;
+    let mut pac = 0u64;
+    let mut cave_off = 0u64;
+    if (dest & 3) == 0 {
+        let words =
+            unsafe { std::slice::from_raw_parts_mut(dest as *mut u32, (size / 4) as usize) };
+        for (idx, slot) in words.iter_mut().enumerate() {
+            let word = *slot;
+            if let Some((cave_base, cave_size, tsd_key)) = cave {
+                // Fast zero-trap inline trampoline for `mrs xN, tpidrro_el0` (`0xd53bd060 | rt`):
+                //   site:  b tramp
+                //   tramp: mrs xN, tpidrro_el0
+                //          ldr xN, [xN, #(tsd_key * 8)]
+                //          b (site + 4)
+                if (word & !31) == 0xd53b_d060 && (word & 31) != 31 && cave_off + 12 <= cave_size {
+                    let rt = word & 31;
+                    let site_va = dest + (idx as u64) * 4;
+                    let tramp_va = cave_base + cave_off;
+                    let delta_to = (tramp_va as i64) - (site_va as i64);
+                    let delta_back = ((site_va + 4) as i64) - ((tramp_va + 8) as i64);
+                    if (-0x0800_0000..0x0800_0000).contains(&delta_to)
+                        && (-0x0800_0000..0x0800_0000).contains(&delta_back)
+                    {
+                        let b_to = 0x1400_0000u32 | (((delta_to >> 2) as u32) & 0x03ff_ffff);
+                        let mrs_host = 0xd53b_d060u32 | rt;
+                        let ldr_tsd =
+                            0xf940_0000u32 | ((tsd_key & 0xfff) << 10) | (rt << 5) | rt;
+                        let b_back = 0x1400_0000u32 | (((delta_back >> 2) as u32) & 0x03ff_ffff);
+                        let tptr = tramp_va as *mut u32;
+                        unsafe {
+                            tptr.add(0).write(mrs_host);
+                            tptr.add(1).write(ldr_tsd);
+                            tptr.add(2).write(b_back);
+                        }
+                        *slot = b_to;
+                        cave_off += 12;
+                        bridged += 1;
+                        continue;
+                    }
+                }
+            }
+            if let Some((replacement, _)) = bridge_instruction(word) {
+                *slot = replacement;
+                bridged += 1;
+            } else if pacstrip::may_contain_pac(word) {
+                if let (Some(replacement), Some(_)) = pacstrip::rewrite_word(word) {
+                    *slot = replacement;
+                    pac += 1;
+                }
+            }
+        }
+        return (bridged, pac, cave_off);
+    }
+    let (b, p) = patch_exec_mapping(dest, size);
+    (b, p, 0)
+}
+
+#[allow(dead_code)]
 fn patch_exec_mapping(dest: u64, size: u64) -> (u64, u64) {
     let mut bridged = 0u64;
     let mut pac = 0u64;

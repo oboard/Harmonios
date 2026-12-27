@@ -170,15 +170,29 @@ pub unsafe extern "C" fn open(
         }
         _ => return 22,
     }
+    if flags & 0x0008 != 0 {
+        options.append(true);
+    }
     if flags & 0x0200 != 0 {
-        options.create(true);
+        if flags & 0x0800 != 0 {
+            options.create_new(true);
+        } else {
+            options.create(true);
+        }
     }
     if flags & 0x0400 != 0 {
         options.truncate(true);
     }
+    let mut custom = 0i32;
     if flags & 0x0004 != 0 {
+        custom |= libc::O_NONBLOCK;
+    }
+    if flags & 0x0100 != 0 {
+        custom |= libc::O_NOFOLLOW;
+    }
+    if custom != 0 {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
+        options.custom_flags(custom);
     }
     let _ = (parent, mode);
     let resolved = resolve_guest_path(&text);
@@ -426,16 +440,98 @@ pub unsafe extern "C" fn mutate(
         }
         Some(resolve_guest_path(&String::from_utf8_lossy(bytes)))
     };
+    let raw_str = |pointer: *const u8, size: usize| -> Option<String> {
+        if size == 0 || size >= 1024 || pointer.is_null() {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(pointer, size) };
+        if bytes.contains(&0) {
+            return None;
+        }
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    };
     let Some(source) = path(from, from_size) else {
         return 22;
     };
-    let _ = argument;
     match operation {
-        10 => std::fs::remove_file(&source).map_or_else(|e| darwin_error(&e), |()| 0),
+        9 => {
+            // link / linkat: `to` is existing target, `from` is new link path
+            let Some(existing) = path(to, to_size) else {
+                return 22;
+            };
+            std::fs::hard_link(&existing, &source).map_or_else(|e| darwin_error(&e), |()| 0)
+        }
+        10 => {
+            if (argument & 0x80) != 0 {
+                std::fs::remove_dir(&source).map_or_else(|e| darwin_error(&e), |()| 0)
+            } else {
+                std::fs::remove_file(&source).map_or_else(|e| darwin_error(&e), |()| 0)
+            }
+        }
+        33 => {
+            // access(path, W_OK)
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let Ok(c_path) = std::ffi::CString::new(source.as_os_str().as_bytes()) else {
+                    return 22;
+                };
+                if unsafe { libc::access(c_path.as_ptr(), libc::W_OK) } == 0 {
+                    0
+                } else {
+                    darwin_error(&std::io::Error::last_os_error())
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                0
+            }
+        }
+        57 => {
+            // symlink / symlinkat: `to` is raw target string, `from` is link path
+            let Some(target_str) = raw_str(to, to_size) else {
+                return 22;
+            };
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&target_str, &source)
+                    .map_or_else(|e| darwin_error(&e), |()| 0)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = target_str;
+                45
+            }
+        }
         128 => {
             let Some(destination) = path(to, to_size) else {
                 return 22;
             };
+            #[cfg(target_os = "macos")]
+            if (argument & 2) != 0 {
+                // RENAME_SWAP (renameatx_np / renamex_np / exchangedata)
+                use std::os::unix::ffi::OsStrExt;
+                let Ok(c_src) = std::ffi::CString::new(source.as_os_str().as_bytes()) else {
+                    return 22;
+                };
+                let Ok(c_dst) = std::ffi::CString::new(destination.as_os_str().as_bytes()) else {
+                    return 22;
+                };
+                unsafe extern "C" {
+                    fn renamex_np(
+                        from: *const libc::c_char,
+                        to: *const libc::c_char,
+                        flags: libc::c_uint,
+                    ) -> libc::c_int;
+                }
+                if unsafe { renamex_np(c_src.as_ptr(), c_dst.as_ptr(), argument) } == 0 {
+                    return 0;
+                }
+                return darwin_error(&std::io::Error::last_os_error());
+            }
+            if (argument & 4) != 0 && destination.symlink_metadata().is_ok() {
+                return 17; // EEXIST (RENAME_EXCL)
+            }
             std::fs::rename(&source, &destination).map_or_else(|e| darwin_error(&e), |()| 0)
         }
         136 => std::fs::create_dir(&source).map_or_else(|e| darwin_error(&e), |()| 0),
@@ -455,7 +551,7 @@ pub unsafe extern "C" fn stat(
     if output.is_null() || output_size < 144 {
         return 14;
     }
-    if flags != 0 {
+    if flags > 1 {
         return 22;
     }
     if length == 0 || path.is_null() {
@@ -484,7 +580,12 @@ pub unsafe extern "C" fn stat(
         return 22;
     };
     let mut info: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::lstat(c_path.as_ptr(), &mut info) } != 0 {
+    let rc = if flags == 1 {
+        unsafe { libc::lstat(c_path.as_ptr(), &mut info) }
+    } else {
+        unsafe { libc::stat(c_path.as_ptr(), &mut info) }
+    };
+    if rc != 0 {
         return darwin_errno();
     }
     info.st_uid = 0;

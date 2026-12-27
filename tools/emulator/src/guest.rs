@@ -589,7 +589,11 @@ fn run_dyld_inner(
     };
     recover::set_armed(false);
     let elapsed = started.elapsed();
-    if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() && returned.is_none() {
+    if returned.is_none()
+        && (std::env::var_os("HM_TRACE_BOOTSTRAP").is_some()
+            || signals::stop() != Stop::None
+            || guest_exe_path.contains("SpringBoard"))
+    {
         let stop_pc = signals::stop_pc();
         eprintln!(
             "[guest] main_unwound pid={} exec={guest_exe_path} stop={} pc={stop_pc:#x} (cache+{:#x}) traps={}",
@@ -842,8 +846,8 @@ fn spawn_workqueue_workers(
     let count: u32 = std::env::var("HM_WQ_THREADS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(4)
-        .clamp(1, 8);
+        .unwrap_or(16)
+        .clamp(1, 24);
     for slot in 0..count {
         let stop = stop.clone();
         let _anon_mutex = anon_mutex.clone();

@@ -382,6 +382,8 @@ struct MemoryEntry {
     size: u64,
     base_offset: u64,
     immutable: bool,
+    #[cfg(unix)]
+    shm_path: Option<String>,
 }
 
 impl Drop for MemoryEntry {
@@ -406,6 +408,87 @@ struct FileportEntry {
 unsafe extern "C" {
     #[link_name = "close"]
     fn host_close_fd(fd: i32) -> i32;
+}
+
+#[cfg(unix)]
+fn create_cross_process_mem_entry_fd(alloc_len: u64) -> Option<(i32, String)> {
+    let sock_path = hub_sock_path()?;
+    let dir = std::path::Path::new(&sock_path)
+        .parent()?
+        .join("mem_entries");
+    let _ = std::fs::create_dir_all(&dir);
+    static NEXT_MEM_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT_MEM_ENTRY_ID.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("me_{}_{}.shm", std::process::id(), seq));
+    let path_str = path.to_string_lossy().into_owned();
+    let c_path = std::ffi::CString::new(path_str.as_bytes()).ok()?;
+    unsafe extern "C" {
+        fn open(path: *const std::ffi::c_char, oflag: i32, ...) -> i32;
+        fn ftruncate(fd: i32, length: i64) -> i32;
+    }
+    #[cfg(target_os = "macos")]
+    const O_CREAT_TRUNC_RDWR: i32 = 0x0002 | 0x0200 | 0x0400; // O_RDWR | O_CREAT | O_TRUNC
+    #[cfg(not(target_os = "macos"))]
+    const O_CREAT_TRUNC_RDWR: i32 = 0x0002 | 0x0040 | 0x0200; // O_RDWR | O_CREAT | O_TRUNC
+    let fd = unsafe { open(c_path.as_ptr(), O_CREAT_TRUNC_RDWR, 0o600u32) };
+    if fd < 0 {
+        return None;
+    }
+    if unsafe { ftruncate(fd, alloc_len as i64) } != 0 {
+        unsafe {
+            host_close_fd(fd);
+        }
+        return None;
+    }
+    Some((fd, path_str))
+}
+
+#[cfg(unix)]
+fn open_cross_process_fd(path: &str, read_only: bool) -> i32 {
+    let Ok(c_path) = std::ffi::CString::new(path.as_bytes()) else {
+        return -1;
+    };
+    unsafe extern "C" {
+        fn open(path: *const std::ffi::c_char, oflag: i32, ...) -> i32;
+    }
+    const O_RDONLY: i32 = 0;
+    const O_RDWR: i32 = 2;
+    if read_only {
+        return unsafe { open(c_path.as_ptr(), O_RDONLY, 0u32) };
+    }
+    let fd = unsafe { open(c_path.as_ptr(), O_RDWR, 0u32) };
+    if fd >= 0 {
+        fd
+    } else {
+        unsafe { open(c_path.as_ptr(), O_RDONLY, 0u32) }
+    }
+}
+
+#[cfg(unix)]
+fn host_fd_to_path(fd: i32) -> Option<String> {
+    if fd < 0 {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        }
+        const F_GETPATH: i32 = 50;
+        let mut buf = [0u8; 1024];
+        if unsafe { fcntl(fd, F_GETPATH, buf.as_mut_ptr()) } == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            if end > 0 {
+                return std::str::from_utf8(&buf[..end]).ok().map(|s| s.to_string());
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = fd;
+        None
+    }
 }
 
 impl Drop for FileportEntry {
@@ -527,8 +610,9 @@ pub fn start_ipc_poll_pump(
     std::thread::Builder::new()
         .name(format!("hm-ipc-pump-{pid}"))
         .spawn(move || {
+            let mut last_active = std::time::Instant::now();
             while !stop.load(Ordering::Acquire) {
-                let messages = match transport.poll_mach_msgs(pid, 16) {
+                let messages = match transport.poll_mach_msgs(pid, 64) {
                     Ok(list) => list,
                     Err(e) => {
                         if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
@@ -539,9 +623,15 @@ pub fn start_ipc_poll_pump(
                     }
                 };
                 if messages.is_empty() {
-                    std::thread::sleep(Duration::from_millis(10));
+                    let sleep_dur = if last_active.elapsed() < Duration::from_millis(250) {
+                        Duration::from_micros(150)
+                    } else {
+                        Duration::from_millis(5)
+                    };
+                    std::thread::sleep(sleep_dur);
                     continue;
                 }
+                last_active = std::time::Instant::now();
                 for msg in messages {
                     let owner = unsafe { &*(process_addr as *const Process) };
                     if let Some(rest) = msg.service.strip_prefix("pd_rescue:") {
@@ -983,6 +1073,124 @@ pub fn start_ipc_poll_pump(
                                                     .remote_services
                                                     .insert(gid, (target_pid, target_svc.clone()));
                                                 drop(state);
+                                                #[cfg(unix)]
+                                                if let Some(transport) = ipc_transport() {
+                                                    let me_key = format!(
+                                                        "mem_entry:{desc_from_pid}:{orig_name:#x}"
+                                                    );
+                                                    if let Ok(Some((_, val))) =
+                                                        transport.lookup_service(&me_key)
+                                                    {
+                                                        let parts: Vec<&str> =
+                                                            val.splitn(4, ':').collect();
+                                                        if parts.len() == 4 {
+                                                            let size = parts[0]
+                                                                .parse::<u64>()
+                                                                .unwrap_or(0);
+                                                            let base_offset = parts[1]
+                                                                .parse::<u64>()
+                                                                .unwrap_or(0);
+                                                            let immutable = parts[2] == "1";
+                                                            let shm_path = parts[3].to_string();
+                                                            let fd = open_cross_process_fd(
+                                                                &shm_path, immutable,
+                                                            );
+                                                            if fd >= 0 && size > 0 {
+                                                                let mut st = hub
+                                                                    .inner
+                                                                    .lock()
+                                                                    .unwrap_or_else(|e| {
+                                                                        e.into_inner()
+                                                                    });
+                                                                st.memory_entries.insert(
+                                                                    gid,
+                                                                    MemoryEntry {
+                                                                        fd,
+                                                                        owns_fd: true,
+                                                                        src_addr: 0,
+                                                                        size,
+                                                                        base_offset,
+                                                                        immutable,
+                                                                        shm_path: Some(shm_path),
+                                                                    },
+                                                                );
+                                                                drop(st);
+                                                                let _ = transport.register_service(
+                                                                    pid,
+                                                                    &format!(
+                                                                        "mem_entry:{pid}:{new_name:#x}"
+                                                                    ),
+                                                                    &val,
+                                                                );
+                                                            }
+                                                        }
+                                                    } else if let Ok(Some((_, val))) = transport
+                                                        .lookup_service(&format!(
+                                                            "iosurf_port:{desc_from_pid}:{orig_name:#x}"
+                                                        ))
+                                                    {
+                                                        if let Ok(surface_id) = val.parse::<u32>() {
+                                                            let mut st = hub
+                                                                .inner
+                                                                .lock()
+                                                                .unwrap_or_else(|e| e.into_inner());
+                                                            st.iosurface_ports
+                                                                .insert(gid, surface_id);
+                                                            drop(st);
+                                                            let _ = transport.register_service(
+                                                                pid,
+                                                                &format!(
+                                                                    "iosurf_port:{pid}:{new_name:#x}"
+                                                                ),
+                                                                &val,
+                                                            );
+                                                        }
+                                                    } else if let Ok(Some((_, val))) = transport
+                                                        .lookup_service(&format!(
+                                                            "fileport:{desc_from_pid}:{orig_name:#x}"
+                                                        ))
+                                                    {
+                                                        let parts: Vec<&str> =
+                                                            val.splitn(3, '\t').collect();
+                                                        if parts.len() == 3 {
+                                                            let kind = if parts[0] == "1" {
+                                                                crate::vfs::DescriptorKind::Socket
+                                                            } else {
+                                                                crate::vfs::DescriptorKind::File
+                                                            };
+                                                            let guest_path =
+                                                                parts[1].as_bytes().to_vec();
+                                                            let host_path = parts[2];
+                                                            let fd = open_cross_process_fd(
+                                                                host_path, false,
+                                                            );
+                                                            if fd >= 0 {
+                                                                let mut st = hub
+                                                                    .inner
+                                                                    .lock()
+                                                                    .unwrap_or_else(|e| {
+                                                                        e.into_inner()
+                                                                    });
+                                                                st.fileports.insert(
+                                                                    gid,
+                                                                    FileportEntry {
+                                                                        host_fd: fd,
+                                                                        path: guest_path,
+                                                                        kind,
+                                                                    },
+                                                                );
+                                                                drop(st);
+                                                                let _ = transport.register_service(
+                                                                    pid,
+                                                                    &format!(
+                                                                        "fileport:{pid}:{new_name:#x}"
+                                                                    ),
+                                                                    &val,
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
                                             write_u32(&mut bytes, off, new_name);
                                             if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
@@ -2326,6 +2534,13 @@ impl MachHub {
                     is_send_once: false,
                 },
             );
+            #[cfg(unix)]
+            let parent_shm_path = state
+                .bindings
+                .get(&(process.pid, parent_port))
+                .and_then(|b| state.memory_entries.get(&b.global_id))
+                .and_then(|e| e.shm_path.clone());
+            let new_base_offset = parent_info.base_offset.saturating_add(req_offset);
             state.memory_entries.insert(
                 global_id,
                 MemoryEntry {
@@ -2337,10 +2552,22 @@ impl MachHub {
                         0
                     },
                     size: rounded_size,
-                    base_offset: parent_info.base_offset.saturating_add(req_offset),
+                    base_offset: new_base_offset,
                     immutable: parent_info.immutable,
+                    #[cfg(unix)]
+                    shm_path: parent_shm_path.clone(),
                 },
             );
+            drop(state);
+            #[cfg(unix)]
+            if let (Some(t), Some(path)) = (ipc_transport(), parent_shm_path) {
+                let imm = if parent_info.immutable { 1 } else { 0 };
+                let _ = t.register_service(
+                    process.pid,
+                    &format!("mem_entry:{}:{port:#x}", process.pid),
+                    &format!("{rounded_size}:{new_base_offset}:{imm}:{path}"),
+                );
+            }
             return Some((port, rounded_size));
         }
 
@@ -2361,8 +2588,20 @@ impl MachHub {
         // or `process` uses real host VM mappings (`process.map_file.is_some()`).
         let use_shared_fd = named_create || process.map_file.is_some();
         let mut backing_fd = -1i32;
+        #[cfg(unix)]
+        let mut backing_shm_path: Option<String> = None;
         if use_shared_fd {
-            if let Some(fd) = crate::iosurface::create_shared_fd(alloc_len) {
+            #[cfg(unix)]
+            let created_fd = if let Some((x_fd, x_path)) = create_cross_process_mem_entry_fd(alloc_len)
+            {
+                backing_shm_path = Some(x_path);
+                Some(x_fd)
+            } else {
+                crate::iosurface::create_shared_fd(alloc_len)
+            };
+            #[cfg(not(unix))]
+            let created_fd = crate::iosurface::create_shared_fd(alloc_len);
+            if let Some(fd) = created_fd {
                 if !named_create
                     && aligned_addr >= 0x4000
                     && aligned_addr.checked_add(alloc_len).is_some()
@@ -2547,6 +2786,7 @@ impl MachHub {
                 is_send_once: false,
             },
         );
+        let immutable = !named_create && want_copy;
         state.memory_entries.insert(
             global_id,
             MemoryEntry {
@@ -2555,9 +2795,23 @@ impl MachHub {
                 src_addr: if named_create { 0 } else { req_offset },
                 size: rounded_size,
                 base_offset: page_offset,
-                immutable: !named_create && want_copy,
+                immutable,
+                #[cfg(unix)]
+                shm_path: backing_shm_path.clone(),
             },
         );
+        drop(state);
+        #[cfg(unix)]
+        if backing_fd >= 0 {
+            if let (Some(t), Some(path)) = (ipc_transport(), backing_shm_path) {
+                let imm = if immutable { 1 } else { 0 };
+                let _ = t.register_service(
+                    process.pid,
+                    &format!("mem_entry:{}:{port:#x}", process.pid),
+                    &format!("{rounded_size}:{page_offset}:{imm}:{path}"),
+                );
+            }
+        }
         Some((port, rounded_size))
     }
 
@@ -2656,6 +2910,15 @@ impl MachHub {
             },
         );
         state.iosurface_ports.insert(global_id, surface_id);
+        drop(state);
+        #[cfg(unix)]
+        if let Some(t) = ipc_transport() {
+            let _ = t.register_service(
+                process.pid,
+                &format!("iosurf_port:{}:{port:#x}", process.pid),
+                &surface_id.to_string(),
+            );
+        }
         Some(port)
     }
 
@@ -2873,6 +3136,22 @@ impl MachHub {
                 kind,
             },
         );
+        drop(state);
+        #[cfg(unix)]
+        if let Some(t) = ipc_transport() {
+            if let Some(host_path) = host_fd_to_path(host_fd) {
+                let kind_num = match kind {
+                    crate::vfs::DescriptorKind::Socket => 1,
+                    crate::vfs::DescriptorKind::File => 0,
+                };
+                let guest_str = String::from_utf8_lossy(path);
+                let _ = t.register_service(
+                    process.pid,
+                    &format!("fileport:{}:{port:#x}", process.pid),
+                    &format!("{kind_num}\t{guest_str}\t{host_path}"),
+                );
+            }
+        }
         Some(port)
     }
 

@@ -712,7 +712,17 @@ pub unsafe extern "C" fn hm_process_attach_dynamic_thread(
     let Some(process) = process.as_ref() else {
         return 0;
     };
-    process.thread_objects.attach(process, slot as usize, tsd)
+    let port = process.thread_objects.attach(process, slot as usize, tsd);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if port != 0 {
+        let eff_tsd = if tsd != 0 {
+            tsd
+        } else {
+            process.tsd_base.load(Ordering::Acquire)
+        };
+        crate::host::cache::set_host_guest_tsd(eff_tsd);
+    }
+    port
 }
 
 #[no_mangle]
@@ -795,6 +805,8 @@ pub(super) fn set_tsd(process: &Process, tsd: u64) {
     } else {
         process.tsd_base.store(tsd, Ordering::Release);
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    crate::host::cache::set_host_guest_tsd(tsd);
 }
 
 pub(super) fn id(process: &Process) -> u64 {
@@ -852,6 +864,8 @@ pub unsafe extern "C" fn hm_process_attach_thread(
         reply: 0,
         mask: 0,
     });
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    crate::host::cache::set_host_guest_tsd(tsd);
     port
 }
 

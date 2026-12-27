@@ -1999,6 +1999,16 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
             vector,
             started.elapsed(),
         ) {
+            #[cfg(unix)]
+            if crate::mach_hub::hub_sock_path().is_some() && (a[1] & 0x4000) == 0 {
+                // Pending-connect sync XPC wait (`opts = 0x40700020e`, no
+                // `MACH_RCV_SYNC_WAIT`) has `dmr_reply_port == 0` because the
+                // queued message was never sent; injecting `msgh_id=71` on
+                // `port` triggers libdispatch's "Reply received on unexpected
+                // port" abort, whereas `MACH_RCV_PORT_CHANGED` cleanly disposes
+                // the special reply port and returns NULL.
+                return Some(0x1000_4006);
+            }
             let _ = enqueue_kernel_notification(process, port, 71, None);
             if let Some(result) = receive_ready(process, frame, vector) {
                 return Some(result);
@@ -2336,6 +2346,16 @@ fn should_unblock_local_only_sync_reply_wait(
     // synchronous replies; only unblock those if they remain completely
     // orphaned (`local-only`, `self_so == 0`, `local_n == 0`) for >= 3s
     // (fixes `lsd` hanging all of SpringBoard at boot on iOS 27.3).
+    // In multi-process desktop VPM (`hub.sock` relay), both connected
+    // (`0x4000`) and pending-connect (`opts = 0x40700020e` while `libxpc`
+    // completes `bootstrap_look_up` in `launchd`) sync XPC waits appear
+    // `local-only` locally. Unblocking a pending-connect wait at 200ms
+    // injects `MACH_NOTIFY_SEND_ONCE` before `dmr_reply_port` is populated,
+    // causing `libdispatch` to abort with "Reply received on unexpected port".
+    #[cfg(unix)]
+    if crate::mach_hub::hub_sock_path().is_some() && elapsed < Duration::from_secs(5) {
+        return false;
+    }
     if (a[1] & 0x4000) != 0 && elapsed < Duration::from_secs(3) {
         return false;
     }
