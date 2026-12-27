@@ -1354,6 +1354,9 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                         }
                     }
                 }
+                if (isUserApp) {
+                    InstallGuestAppGroupContainerFallback(ccCalls);
+                }
                 if (isWeatherWidgetOrDaemon || (isUserApp && (linkedKits & kLinkedNetwork))) {
                     const bool dnsOk = hm::probe::kits::InstallDnsKit(ccCalls);
                     const bool urlOk = hm::probe::kits::InstallUrlSessionKit(ccCalls);

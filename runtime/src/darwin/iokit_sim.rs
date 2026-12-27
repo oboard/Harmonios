@@ -332,6 +332,15 @@ pub fn set_display_geometry(width_px: u32, height_px: u32, ppi: u32, hz: u32) {
                         let _ = std::fs::remove_file(root.join("private/var/.mg_cache_mode_v1"));
                     }
                     let snap = super::vpm_proc::snapshot_processes();
+                    let old_sb_pids: Vec<u32> = snap
+                        .iter()
+                        .filter(|p| {
+                            !p.exited
+                                && p.pid > 1
+                                && p.executable.rsplit('/').next() == Some("SpringBoard")
+                        })
+                        .map(|p| p.pid)
+                        .collect();
                     for p in &snap {
                         if !p.exited && p.pid > 1 && p.executable.rsplit('/').next() == Some("backboardd") {
                             let _ = super::vpm_proc::kill_guest_process(p.pid, 9);
@@ -343,7 +352,10 @@ pub fn set_display_geometry(width_px: u32, height_px: u32, ppi: u32, hz: u32) {
                     }
                     let snap2 = super::vpm_proc::snapshot_processes();
                     for p in &snap2 {
-                        if !p.exited && p.pid > 1 && p.executable.rsplit('/').next() == Some("SpringBoard") {
+                        if !p.exited
+                            && old_sb_pids.contains(&p.pid)
+                            && p.executable.rsplit('/').next() == Some("SpringBoard")
+                        {
                             let _ = super::vpm_proc::kill_guest_process(p.pid, 9);
                         }
                     }

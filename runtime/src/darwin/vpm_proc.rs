@@ -3166,7 +3166,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         .join("System/Library/MediaCapture/ISP.mediacapture")
         .is_file();
     CAMERA_PROVIDER_ENABLED.store(camera_enabled, std::sync::atomic::Ordering::Relaxed);
-    let stamp_path = xpc_dir.join(".launchd.compiled_only_v79");
+    let stamp_path = xpc_dir.join(".launchd.compiled_only_v80");
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
     let native_profile = crate::services::profile::enabled_profile_summary();
     let stamp_expected = format!(
@@ -3657,6 +3657,17 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                     .is_some_and(|l| FORCE_RUN_AT_LOAD_LABELS.contains(&l))
                 {
                     job.insert("RunAtLoad".to_string(), plist::Value::Boolean(true));
+                }
+                if job
+                    .get("Label")
+                    .and_then(plist::Value::as_string)
+                    .is_some_and(|l| matches!(l, "com.apple.SpringBoard" | "com.apple.Carousel"))
+                {
+                    // Ensure launchd unconditionally respawns the system shell after
+                    // backboardd restarts (e.g. iPhone Duo outer <-> inner display switch)
+                    // instead of leaving the screen stuck on the spinner.
+                    job.insert("KeepAlive".to_string(), plist::Value::Boolean(true));
+                    job.insert("ThrottleInterval".to_string(), plist::Value::Integer(1.into()));
                 }
                 if job.get("Label").and_then(plist::Value::as_string) == Some("com.apple.configd")
                     && !allowed.contains("/System/Library/SystemConfiguration/IPMonitor.bundle/IPMonitor")
