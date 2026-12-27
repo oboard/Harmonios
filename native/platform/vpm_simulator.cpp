@@ -3162,9 +3162,10 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
             const uint32_t earlyPanelH = sim.config.height ? sim.config.height : 2778;
             const uint32_t earlyPanelPpi = sim.config.ppi ? sim.config.ppi : 458;
             const uint32_t earlyPanelHz = sim.config.refreshHz ? sim.config.refreshHz : 120;
-            // Seed active panel geometry before `hm_vpm_prune_uncompiled_launchd_jobs`
-            // runs `seed_simulator_boot_preferences`, so `.mg_cache_mode_v1` reflects
-            // the actual device resolution instead of the default 1284x2778@3x.
+            // Seed active panel geometry AND renderScale from features.json BEFORE
+            // `hm_vpm_prune_uncompiled_launchd_jobs` runs `seed_simulator_boot_preferences`,
+            // so `.mg_cache_mode_v1` reflects the actual scaled resolution and `@2x`/`@3x`
+            // backing scale instead of defaulting to 1.0x @3x.
             hm_iokit_set_root_and_panel(
                 sim.config.iosRoot.c_str(),
                 sim.config.iosRoot.size(),
@@ -3172,6 +3173,18 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                 earlyPanelH,
                 earlyPanelPpi,
                 earlyPanelHz);
+            {
+                float earlyRenderScale = 0.0f;
+                std::ifstream featCfg(sim.config.iosRoot + "/System/Library/Caches/harmonios/features.json");
+                if (featCfg.is_open()) {
+                    std::string raw((std::istreambuf_iterator<char>(featCfg)), std::istreambuf_iterator<char>());
+                    earlyRenderScale = ParseJsonFloatField(raw, "renderScale", 0.0f);
+                }
+                if (earlyPanelW <= 512 && earlyPanelH <= 512) {
+                    earlyRenderScale = 1.0f;
+                }
+                hm_sim_set_display_render_scale(earlyRenderScale);
+            }
             const uint32_t prunedJobs = hm_vpm_prune_uncompiled_launchd_jobs(sim.config.iosRoot.c_str());
             if (prunedJobs > 0) {
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
