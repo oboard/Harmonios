@@ -316,7 +316,6 @@ const EXTRA_BOOT_DAEMON_PATHS: &[&str] = &[
     "System/Library/CoreServices/SpringBoard.app/SpringBoard",
     "System/Library/CoreServices/coreservicesd",
     "usr/libexec/misd",
-    "System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/com.apple.MobileInstallationHelperService.xpc/com.apple.MobileInstallationHelperService",
     "usr/libexec/mobileactivationd",
     "usr/libexec/nanoregistryd",
     "usr/libexec/nanoregistrylaunchd",
@@ -1745,7 +1744,7 @@ fn stage_and_collect_system_app_execs(
             extracted_execs,
         );
     }
-    collect_system_extension_execs(ios_root, seen_guest_paths, extracted_execs);
+    collect_system_extension_execs(ios_root, seen_guest_paths, extracted_execs)?;
     Ok(())
 }
 
@@ -1902,11 +1901,110 @@ fn collect_bundles_recursive(
     }
 }
 
+fn framework_file(rel: &str) -> bool {
+    rel.contains(".framework/")
+}
+
+fn macho_magic(bytes: &[u8]) -> bool {
+    matches!(bytes.get(..4), Some([0xcf, 0xfa, 0xed, 0xfe] | [0xca, 0xfe, 0xba, 0xbe | 0xbf]))
+}
+
+fn has_macho_header(path: &Path) -> Result<bool> {
+    let mut magic = [0; 4];
+    let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    match file.read_exact(&mut magic) {
+        Ok(()) => Ok(macho_magic(&magic)),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(format!("read {}: {e}", path.display())),
+    }
+}
+
+// Files normally streamed directly into RootFS may themselves be Mach-O images
+// with arbitrary extensions. Keep only those binaries for AOT, and stream assets
+// (including large .car files and localization data) without duplicating them.
+fn stage_framework_binary(
+    root: &Path,
+    rel: &str,
+    payload: &ipsw_fs::StreamedPayload<'_>,
+) -> Result<bool> {
+    use ipsw_fs::StreamedPayload;
+    if !framework_file(rel) {
+        return Ok(false);
+    }
+    let binary = match payload {
+        StreamedPayload::Bytes(data) => macho_magic(data),
+        StreamedPayload::SpillFile(path, _) => has_macho_header(path)?,
+        _ => false,
+    };
+    if !binary {
+        return Ok(false);
+    }
+    let dest = root.join(rel);
+    let parent = dest.parent().ok_or("missing framework parent")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    if fs::symlink_metadata(&dest).is_ok_and(|m| m.is_symlink()) {
+        fs::remove_file(&dest).map_err(|e| e.to_string())?;
+    }
+    match payload {
+        StreamedPayload::Bytes(data) => fs::write(&dest, data),
+        StreamedPayload::SpillFile(path, _) => fs::copy(path, &dest).map(|_| ()),
+        _ => unreachable!(),
+    }.map_err(|e| format!("stage {rel}: {e}"))?;
+    Ok(true)
+}
+
+// Walk the entire mounted image once, including embedded and versioned
+// frameworks. Directory links are aliases, not additional trees to descend.
+fn collect_framework_execs(
+    root: &Path,
+    seen: &mut BTreeSet<String>,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
+    let mut stack = vec![root.to_path_buf()];
+    let mut binaries = BTreeMap::new();
+    while let Some(dir) = stack.pop() {
+        super::check_cancelled()?;
+        for item in fs::read_dir(&dir).map_err(|e| format!("scan {}: {e}", dir.display()))? {
+            let entry = item.map_err(|e| e.to_string())?;
+            let ty = entry.file_type().map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if ty.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !ty.is_file() {
+                continue;
+            }
+            let rel = path.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy();
+            if !framework_file(&rel) || !has_macho_header(&path)? {
+                continue;
+            }
+            let guest = format!("/{rel}");
+            if seen.contains(&guest) {
+                continue;
+            }
+            let bytes = fs::read(&path).map_err(|e| format!("read {guest}: {e}"))?;
+            let Ok(image) = harmonios_format::macho::parse(&bytes) else {
+                continue;
+            };
+            if matches!(image.file_type, 2 | 6 | 8) {
+                binaries.insert(guest, path);
+            }
+        }
+    }
+    for (guest, path) in binaries {
+        if seen.insert(guest.clone()) {
+            out.push((guest, path));
+        }
+    }
+    Ok(())
+}
+
 fn collect_system_extension_execs(
     ios_root: &Path,
     seen_guest_paths: &mut BTreeSet<String>,
     extracted_execs: &mut Vec<(String, PathBuf)>,
-) {
+) -> Result<()> {
     // 1. All ExtensionKit system extensions (PosterBoard wallpaper providers,
     //    WidgetKit/Controls/Thumbnail/WebContent extensions, etc.)
     collect_bundles_in_dir(
@@ -1965,44 +2063,7 @@ fn collect_system_extension_execs(
             }
         }
     }
-    // 3. Framework & PrivateFramework plugins
-    for fw_root in ["System/Library/Frameworks", "System/Library/PrivateFrameworks"] {
-        if let Ok(rd) = fs::read_dir(ios_root.join(fw_root)) {
-            for ent in rd.flatten() {
-                let name = ent.file_name().to_string_lossy().into_owned();
-                if name.ends_with(".framework") && ent.path().is_dir() {
-                    collect_bundles_in_dir(
-                        ios_root,
-                        &ent.path().join("PlugIns"),
-                        &format!("/{fw_root}/{name}/PlugIns"),
-                        ".appex",
-                        seen_guest_paths,
-                        extracted_execs,
-                    );
-                }
-            }
-        }
-    }
-    // 4. Essential framework XPCServices required for ExtensionKit, PosterBoard
-    //    wallpaper rendering, ImageIO, UIKit, and Metal shader compilation.
-    for fw_rel in [
-        "System/Library/Frameworks/ExtensionFoundation.framework",
-        "System/Library/PrivateFrameworks/PaperBoardUI.framework",
-        "System/Library/Frameworks/ImageIO.framework",
-        "System/Library/Frameworks/Metal.framework",
-        "System/Library/PrivateFrameworks/BackBoardServices.framework",
-        "System/Library/PrivateFrameworks/UIKitCore.framework",
-        "System/Library/PrivateFrameworks/UIFoundation.framework",
-    ] {
-        collect_bundles_in_dir(
-            ios_root,
-            &ios_root.join(fw_rel).join("XPCServices"),
-            &format!("/{fw_rel}/XPCServices"),
-            ".xpc",
-            seen_guest_paths,
-            extracted_execs,
-        );
-    }
+    collect_framework_execs(ios_root, seen_guest_paths, extracted_execs)
 }
 
 pub fn prune_launchd_cache_and_collect_programs(ios_root: &Path) -> Result<Vec<String>> {
@@ -2243,13 +2304,20 @@ fn find_device_tree_member_in_ipsw(ipsw_path: &Path) -> Result<(String, Vec<u8>)
 
 /// Reject a mismatched guest before replacing any VM files. Use the
 /// DeviceTree, since both products identify themselves as Apple TVOS.
+/// Supports both `.ipsw` ZIP archives and Apple TV full OTA `.aea` archives.
 pub fn validate_tv_firmware(path: &Path, target: &str) -> Result<()> {
     let expected = match target {
         "tvOS" => Some(TvGuest::AppleTv),
         "HomeView" => Some(TvGuest::HomeView),
         _ => None,
     };
-    let (_, bytes) = find_device_tree_member_in_ipsw(path)?;
+    let (_, bytes) = if super::ota_aea::is_aea_file(path) {
+        let fcs_cache = std::env::temp_dir().join("harmonios_fcs_keys");
+        let _ = fs::create_dir_all(&fcs_cache);
+        super::ota_aea::extract_device_tree_from_ota_aea(path, &fcs_cache)?
+    } else {
+        find_device_tree_member_in_ipsw(path)?
+    };
     let dt = parse_device_tree(&decode_device_tree_bytes(&bytes)?)?;
     let model = dt.prop("model").map(harmonios_format::iokit_registry::cstr_bytes).unwrap_or_default();
     let actual = TvGuest::from_model(model);
@@ -3042,7 +3110,7 @@ fn compile_daemons_parallel(
                                     | "/usr/libexec/xpcproxy"
                                     | "/usr/libexec/backboardd"
                                     | "/System/Library/CoreServices/SpringBoard.app/SpringBoard"
-                            ) {
+                            ) || framework_file(guest_path) {
                                 Err(format!("critical system target {guest_path} failed: {err}"))
                             } else {
                                 eprintln!("    [skip non-AOT daemon {guest_path}]: {err}");
@@ -3395,7 +3463,8 @@ fn needs_local_ios_root_stage(guest_rel: &str, name: &str) -> bool {
     }
     // Keep Info.plist + extensionless Mach-O executables inside app/extension/daemon bundles
     // so Pass 3 AOT compilation discovers 100% of apps, appex, xpc, and Support daemons.
-    let in_bundle_area = rel_matches_prefix(rel, "Applications")
+    let in_bundle_area = framework_file(rel)
+        || rel_matches_prefix(rel, "Applications")
         || rel_matches_prefix(rel, "System/Applications")
         || rel_matches_prefix(rel, "System/Library/CoreServices")
         || rel_matches_prefix(rel, "System/Library/ExtensionKit/Extensions")
@@ -4621,6 +4690,18 @@ pub fn build_iossystm_only_from_ipsw_streaming_for_module<'a>(
         rf_readers.extend(sys_readers);
         rf_dmg_opt = sys_tmp_dmg;
     } else {
+        // Split firmware may put framework binaries on either APFS image.
+        for vol in 0..sys_readers[0].volumes().len() {
+            sys_readers[0].extract_volume_streaming(
+                vol, &ios_root, &spill_path, true,
+                |rel, name, dir| should_skip_rootfs_entry(rel, name, dir)
+                    || (!dir && !framework_file(rel)),
+                max_bytes_for_rootfs_entry,
+                needs_local_ios_root_stage,
+                |rel, payload| stage_framework_binary(&ios_root, rel, &payload).map(|_| ()),
+                |_| {},
+            )?;
+        }
         drop(sys_readers);
         if let Some(tmp_dmg) = sys_tmp_dmg {
             let _ = fs::remove_file(&tmp_dmg);
@@ -4635,7 +4716,7 @@ pub fn build_iossystm_only_from_ipsw_streaming_for_module<'a>(
     let mut system_apps_extracted = 0usize;
 
     if let Some(rootfs_member) = summary.rootfs_member.as_deref() {
-        super::emit_progress(30, "正在按需提取系统守护进程与扩展可执行文件...");
+        super::emit_progress(30, "正在提取系统守护进程与扩展可执行文件...");
         if !rootfs_same_as_sys {
             let (rf_reader, tmp_rf) = ipsw_fs::ApfsReader::open_ipsw_member(
                 ipsw_path,
@@ -4672,16 +4753,16 @@ pub fn build_iossystm_only_from_ipsw_streaming_for_module<'a>(
                     if is_dir {
                         return false;
                     }
-                    !needs_local_ios_root_stage(rel, name)
+                    !framework_file(rel) && !needs_local_ios_root_stage(rel, name)
                 },
                 max_bytes_for_rootfs_entry,
                 needs_local_ios_root_stage,
-                |_rel, _payload| Ok(()),
+                |rel, payload| stage_framework_binary(&ios_root, rel, &payload).map(|_| ()),
                 |s| {
                     let pct = (38 + ((s.files as u32) / 40).min(14)).min(52);
                     super::emit_progress(
                         pct,
-                        &format!("正在按需提取系统二进制 ({} 个)...", s.files),
+                        &format!("正在提取系统二进制 ({} 个)...", s.files),
                     );
                 },
                 )?;
@@ -4698,7 +4779,10 @@ pub fn build_iossystm_only_from_ipsw_streaming_for_module<'a>(
     super::check_cancelled()?;
     super::emit_progress(54, "正在构建设备树注册表与 launchd 配置...");
     install_iokit_registry_to_root(&dt_im4p_bytes, &ios_root)?;
-    let core_programs = prepare_ios_data_volume_and_launchd(&ios_root, false)?;
+    // This overlay is unpacked over a live data volume. Never reseed persona,
+    // user preferences or the timezone during a system-only repair.
+    stage_system_apps(&ios_root)?;
+    let core_programs = prune_launchd_cache_and_collect_programs(&ios_root)?;
 
     let mut seen_guest_paths = BTreeSet::new();
     for guest_path in core_programs {
@@ -4917,164 +5001,416 @@ fn build_unified_environment_from_ipsw_streaming_impl<'a>(
     };
     let spill_path = work_dir.join(".stream_entry.tmp");
 
-    super::emit_progress(2, "Inspecting IPSW & DeviceTree...");
-    let summary = ipsw_fs::inspect_ipsw(ipsw_path)?;
-    let (_dt_member, dt_im4p_bytes) = find_device_tree_member_in_ipsw(ipsw_path)?;
-    let sys_member = summary
-        .system_os_member
-        .clone()
-        .or_else(|| summary.rootfs_member.clone())
-        .ok_or("IPSW BuildManifest.plist missing Cryptex1,SystemOS and OS entries")?;
-    let rootfs_same_as_sys = summary.rootfs_member.as_deref() == Some(sys_member.as_str());
-
-    // ------------------------------------------------------------------------
-    // Pass 1: Mount SystemOS directly from IPSW via on-demand AEA (zero 6 GB DMG!)
-    // ------------------------------------------------------------------------
-    super::emit_progress(5, "正在直连挂载 SystemOS 加密镜像...");
-    let (mut sys_reader, sys_tmp_dmg) = ipsw_fs::ApfsReader::open_ipsw_member(
-        ipsw_path,
-        &sys_member,
-        &fcs_cache,
-        &work_dir,
-        |w, total| {
-            if let Some(scaled) = w.saturating_mul(18).checked_div(total) {
-                let pct = 5 + scaled.min(18) as u32;
-                super::emit_progress(
-                    pct,
-                    &format!(
-                        "解密 SystemOS ({:.1}/{:.1} GB)...",
-                        w as f64 / 1e9,
-                        total as f64 / 1e9
-                    ),
-                );
-            }
-        },
-    )?;
-
     let cache_dir = work_dir.join("extracted_cache");
-    super::emit_progress(12, "正在提取 dyld 共享缓存...");
-    let extracted_cache = ipsw_fs::extract_cache_from_apfs_reader(&mut sys_reader, &cache_dir)?;
-    let primary_cache = extracted_cache
-        .get("dyld_shared_cache_arm64e")
-        .cloned()
-        .or_else(|| extracted_cache.values().next().cloned())
-        .ok_or("dyld_shared_cache_arm64e not found in SystemOS DMG")?;
-
-    let _ = ipsw_fs::extract_sysroot_resources_with_reader(
-        &summary.build_version,
-        Some(&mut sys_reader),
-        None,
-        None,
-        false,
-        sysroot_dir,
-    );
-    let mut refreshed_boot_inputs = false;
-    for rel in ["usr/lib/dyld", "usr/lib/libobjc-trampolines.dylib"] {
-        let dst = sysroot_dir.join(rel);
-        let src = cache_dir.join(rel);
-        if src.is_file() && (!skip_ioscache_build || !dst.is_file()) {
-            if let Some(parent) = dst.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if fs::copy(&src, &dst).is_ok() {
-                refreshed_boot_inputs = true;
-            }
-        }
-    }
-
-    let mut system_apps_extracted = 0usize;
-    if rootfs_same_as_sys {
-        super::emit_progress(22, "正在扫描镜像内置系统应用...");
-        system_apps_extracted =
-            ipsw_fs::extract_system_apps_from_reader(&mut sys_reader, &sysroot_dir.join("system_apps"))?;
-    }
-
-    let mut sys_readers = [sys_reader];
-    if let Some(ref mut sw) = shard_writer {
+    let (
+        summary,
+        dt_im4p_bytes,
+        rootfs_same_as_sys,
+        primary_cache,
+        refreshed_boot_inputs,
+        mut system_apps_extracted,
+        unresolved_root_files,
+        qc_patch,
+        mut rf_readers,
+        mut rf_dmg_opt,
+    ) = if super::ota_aea::is_aea_file(ipsw_path) {
+        // --------------------------------------------------------------------
+        // Native Apple TV 4K full OTA `.aea` single-pass streaming pipeline
+        // --------------------------------------------------------------------
+        super::emit_progress(4, "正在解密并流式解压完整 OTA 镜像 (.aea)...");
+        fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+        let mut extracted_cache: BTreeMap<String, PathBuf> = BTreeMap::new();
         let mut total_files = 0usize;
         let mut total_bytes = 0u64;
-        for vol_idx in 0..sys_readers[0].volumes().len() {
-            let st = sys_readers[0].extract_volume_streaming(
-                vol_idx,
-                &ios_root,
-                &spill_path,
-                true,
-                should_skip_rootfs_entry,
-                max_bytes_for_rootfs_entry,
-                needs_local_ios_root_stage,
-                |rel, payload| {
-                    if rootfs_same_as_sys && ipsw_fs::should_mirror_to_sysroot(rel) {
-                        let dst = sysroot_dir.join(rel);
-                        if !dst.is_file() {
-                            if let Some(parent) = dst.parent() {
+        let mut refreshed_boot = false;
+        let ota_summary = super::ota_aea::stream_ota_aea(ipsw_path, &fcs_cache, |rel, _mode, data| {
+            let name = Path::new(rel)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            let is_dir = matches!(data, super::ota_aea::OtaEntryData::Dir);
+
+            // Always capture dyld_shared_cache_* into cache_dir
+            if rel.starts_with("System/Library/Caches/com.apple.dyld/dyld_shared_cache_") {
+                if let super::ota_aea::OtaEntryData::File(reader, _) = data {
+                    let dst = cache_dir.join(name);
+                    let mut out = fs::File::create(&dst).map_err(|e| e.to_string())?;
+                    std::io::copy(reader, &mut out).map_err(|e| e.to_string())?;
+                    extracted_cache.insert(name.to_string(), dst);
+                }
+                return Ok(());
+            }
+
+            if should_skip_rootfs_entry(rel, name, is_dir) {
+                return Ok(());
+            }
+
+            let stage_local = shard_writer.is_none() || needs_local_ios_root_stage(rel, name);
+            let mirror_sysroot = ipsw_fs::should_mirror_to_sysroot(rel)
+                || rel == "usr/lib/dyld"
+                || rel == "usr/lib/libobjc-trampolines.dylib";
+
+            match data {
+                super::ota_aea::OtaEntryData::Dir => {
+                    if stage_local {
+                        if let Some(dest) = ipsw_fs::resolve_virtual_dest(&ios_root, rel) {
+                            let _ = fs::create_dir_all(&dest);
+                        }
+                    } else if let Some(ref mut sw) = shard_writer {
+                        sw.write_streamed_payload(rel, ipsw_fs::StreamedPayload::EmptyDir)?;
+                    }
+                }
+                super::ota_aea::OtaEntryData::Symlink(target) => {
+                    if stage_local {
+                        if let Some(dest) = ipsw_fs::resolve_virtual_dest(&ios_root, rel) {
+                            if let Some(parent) = dest.parent() {
                                 let _ = fs::create_dir_all(parent);
                             }
-                            match payload {
-                                ipsw_fs::StreamedPayload::Bytes(b) => {
-                                    let _ = fs::write(&dst, b);
+                            let mut sym_bytes = Vec::with_capacity(
+                                ipsw_fs::HM_VIRTUAL_SYMLINK_MAGIC.len() + target.len(),
+                            );
+                            sym_bytes.extend_from_slice(ipsw_fs::HM_VIRTUAL_SYMLINK_MAGIC);
+                            sym_bytes.extend_from_slice(target.as_bytes());
+                            let _ = fs::write(&dest, sym_bytes);
+                        }
+                    } else if let Some(ref mut sw) = shard_writer {
+                        sw.write_streamed_payload(rel, ipsw_fs::StreamedPayload::Symlink(target))?;
+                    }
+                }
+                super::ota_aea::OtaEntryData::File(reader, sz) => {
+                    if let Some(max_b) = max_bytes_for_rootfs_entry(rel, name) {
+                        if sz > max_b {
+                            return Ok(());
+                        }
+                    }
+                    total_files += 1;
+                    total_bytes += sz;
+                    if total_files % 2000 == 0 {
+                        let pct = (6 + ((total_files as u32) / 4000).min(24)).min(30);
+                        super::emit_progress(
+                            pct,
+                            &format!(
+                                "解压 OTA RootFS ({total_files} 文件 / {:.1} MB)...",
+                                total_bytes as f64 / (1024.0 * 1024.0)
+                            ),
+                        );
+                    }
+                    if stage_local {
+                        if let Some(dest) = ipsw_fs::resolve_virtual_dest(&ios_root, rel) {
+                            if let Some(parent) = dest.parent() {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                            let mut out = fs::File::create(&dest).map_err(|e| e.to_string())?;
+                            std::io::copy(reader, &mut out).map_err(|e| e.to_string())?;
+                            if mirror_sysroot {
+                                let sdst = sysroot_dir.join(rel);
+                                if !sdst.is_file() || rel == "usr/lib/dyld" || rel == "usr/lib/libobjc-trampolines.dylib" {
+                                    if let Some(parent) = sdst.parent() {
+                                        let _ = fs::create_dir_all(parent);
+                                    }
+                                    if fs::copy(&dest, &sdst).is_ok()
+                                        && (rel == "usr/lib/dyld" || rel == "usr/lib/libobjc-trampolines.dylib")
+                                    {
+                                        refreshed_boot = true;
+                                    }
                                 }
-                                ipsw_fs::StreamedPayload::SpillFile(p, _) => {
-                                    let _ = fs::copy(p, &dst);
+                            }
+                        }
+                    } else if sz <= 4 * 1024 * 1024 {
+                        let mut buf = Vec::with_capacity(sz as usize);
+                        std::io::Read::read_to_end(reader, &mut buf).map_err(|e| e.to_string())?;
+                        if mirror_sysroot {
+                            let sdst = sysroot_dir.join(rel);
+                            if !sdst.is_file() {
+                                if let Some(parent) = sdst.parent() {
+                                    let _ = fs::create_dir_all(parent);
                                 }
-                                ipsw_fs::StreamedPayload::Symlink(_)
-                                | ipsw_fs::StreamedPayload::EmptyDir => {}
+                                let _ = fs::write(&sdst, &buf);
+                            }
+                        }
+                        let payload = ipsw_fs::StreamedPayload::Bytes(&buf);
+                        if !stage_framework_binary(&ios_root, rel, &payload)? {
+                            if let Some(ref mut sw) = shard_writer {
+                                sw.write_streamed_payload(rel, payload)?;
+                            }
+                        }
+                    } else {
+                        let mut out = fs::File::create(&spill_path).map_err(|e| e.to_string())?;
+                        let written = std::io::copy(reader, &mut out).map_err(|e| e.to_string())?;
+                        drop(out);
+                        if mirror_sysroot {
+                            let sdst = sysroot_dir.join(rel);
+                            if !sdst.is_file() {
+                                if let Some(parent) = sdst.parent() {
+                                    let _ = fs::create_dir_all(parent);
+                                }
+                                let _ = fs::copy(&spill_path, &sdst);
+                            }
+                        }
+                        let payload = ipsw_fs::StreamedPayload::SpillFile(&spill_path, written);
+                        if !stage_framework_binary(&ios_root, rel, &payload)? {
+                            if let Some(ref mut sw) = shard_writer {
+                                sw.write_streamed_payload(rel, payload)?;
                             }
                         }
                     }
-                    sw.write_streamed_payload(rel, payload)
-                },
-                |s| {
-                    let pct = if rootfs_same_as_sys {
-                        (24 + (((s.files + s.symlinks) as u32) / 10000).min(48)).min(72)
-                    } else {
-                        (24 + (((s.files + s.symlinks) as u32) / 512).min(6)).min(30)
-                    };
+                }
+            }
+            Ok(())
+        })?;
+
+        // Materialize hardlinks from AssetData/payloadv2/links.txt for staged files
+        for (src_rel, dst_rel) in super::ota_aea::parse_ota_links(&ota_summary.links_txt) {
+            if let (Some(src_path), Some(dst_path)) = (
+                ipsw_fs::resolve_virtual_dest(&ios_root, &src_rel),
+                ipsw_fs::resolve_virtual_dest(&ios_root, &dst_rel),
+            ) {
+                if src_path.is_file() && !dst_path.exists() {
+                    if let Some(parent) = dst_path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    if fs::hard_link(&src_path, &dst_path).is_err() {
+                        let _ = fs::copy(&src_path, &dst_path);
+                    }
+                }
+            }
+        }
+
+        let primary_cache = extracted_cache
+            .get("dyld_shared_cache_arm64e")
+            .cloned()
+            .or_else(|| extracted_cache.values().next().cloned())
+            .ok_or("dyld_shared_cache_arm64e not found in OTA AEA")?;
+
+        let (product_version, build_version) = fs::read(
+            ios_root.join("System/Library/CoreServices/SystemVersion.plist"),
+        )
+        .ok()
+        .and_then(|raw| plist::Value::from_reader(std::io::Cursor::new(raw.as_slice())).ok())
+        .and_then(|v| v.into_dictionary())
+        .map(|d| {
+            let pv = d
+                .get("ProductVersion")
+                .and_then(|v| v.as_string())
+                .unwrap_or("")
+                .to_string();
+            let bv = d
+                .get("ProductBuildVersion")
+                .and_then(|v| v.as_string())
+                .unwrap_or("")
+                .to_string();
+            (pv, bv)
+        })
+        .unwrap_or_default();
+
+        let summary = ipsw_fs::IpswSummary {
+            path: ipsw_path.to_string_lossy().to_string(),
+            product_version,
+            build_version,
+            system_os_member: None,
+            rootfs_member: None,
+            ramdisk_member: None,
+            file_size: fs::metadata(ipsw_path).map(|m| m.len()).unwrap_or(0),
+        };
+        let mut unresolved: Vec<&str> = Vec::new();
+        for &rel in SIMULATOR_ROOT_FILES {
+            if ipsw_fs::resolve_virtual_dest(&ios_root, rel)
+                .and_then(|p| ipsw_fs::resolve_virtual_file(&ios_root, &p))
+                .is_none()
+            {
+                unresolved.push(rel);
+            }
+        }
+        super::emit_progress(31, "正在解析 WindowServer 符号补丁...");
+        let qc_patch = resolve_quartzcore_windowserver_patches_with_reader(&primary_cache, None)?;
+        (
+            summary,
+            ota_summary.device_tree_bytes,
+            true,
+            primary_cache,
+            refreshed_boot,
+            0usize,
+            unresolved,
+            qc_patch,
+            Vec::new(),
+            None,
+        )
+    } else {
+        super::emit_progress(2, "Inspecting IPSW & DeviceTree...");
+        let summary = ipsw_fs::inspect_ipsw(ipsw_path)?;
+        let (_dt_member, dt_im4p_bytes) = find_device_tree_member_in_ipsw(ipsw_path)?;
+        let sys_member = summary
+            .system_os_member
+            .clone()
+            .or_else(|| summary.rootfs_member.clone())
+            .ok_or("IPSW BuildManifest.plist missing Cryptex1,SystemOS and OS entries")?;
+        let rootfs_same_as_sys = summary.rootfs_member.as_deref() == Some(sys_member.as_str());
+
+        // ------------------------------------------------------------------------
+        // Pass 1: Mount SystemOS directly from IPSW via on-demand AEA (zero 6 GB DMG!)
+        // ------------------------------------------------------------------------
+        super::emit_progress(5, "正在直连挂载 SystemOS 加密镜像...");
+        let (mut sys_reader, sys_tmp_dmg) = ipsw_fs::ApfsReader::open_ipsw_member(
+            ipsw_path,
+            &sys_member,
+            &fcs_cache,
+            &work_dir,
+            |w, total| {
+                if let Some(scaled) = w.saturating_mul(18).checked_div(total) {
+                    let pct = 5 + scaled.min(18) as u32;
                     super::emit_progress(
                         pct,
                         &format!(
-                            "解压 {} ({} 文件 / {:.1} MB)...",
-                            if rootfs_same_as_sys { "RootFS" } else { "SystemOS" },
-                            total_files + s.files,
-                            (total_bytes + s.bytes) as f64 / (1024.0 * 1024.0)
+                            "解密 SystemOS ({:.1}/{:.1} GB)...",
+                            w as f64 / 1e9,
+                            total as f64 / 1e9
                         ),
                     );
-                },
-            )?;
-            total_files += st.files;
-            total_bytes += st.bytes;
-        }
-    } else {
-        let _ = extract_full_rootfs_from_readers(
-            &mut sys_readers,
-            &ios_root,
-            true,
-            24,
-            if rootfs_same_as_sys { 72 } else { 30 },
-            if rootfs_same_as_sys { "全量解压 RootFS" } else { "全量解压 SystemOS" },
+                }
+            },
         )?;
-    }
-    let mut unresolved_root_files: Vec<&str> = Vec::new();
-    for &rel in SIMULATOR_ROOT_FILES {
-        if try_extract_from_readers(&ios_root, &mut sys_readers, rel)?.is_none() {
-            unresolved_root_files.push(rel);
+
+        super::emit_progress(12, "正在提取 dyld 共享缓存...");
+        let extracted_cache = ipsw_fs::extract_cache_from_apfs_reader(&mut sys_reader, &cache_dir)?;
+        let primary_cache = extracted_cache
+            .get("dyld_shared_cache_arm64e")
+            .cloned()
+            .or_else(|| extracted_cache.values().next().cloned())
+            .ok_or("dyld_shared_cache_arm64e not found in SystemOS DMG")?;
+
+        let _ = ipsw_fs::extract_sysroot_resources_with_reader(
+            &summary.build_version,
+            Some(&mut sys_reader),
+            None,
+            None,
+            false,
+            sysroot_dir,
+        );
+        let mut refreshed_boot_inputs = false;
+        for rel in ["usr/lib/dyld", "usr/lib/libobjc-trampolines.dylib"] {
+            let dst = sysroot_dir.join(rel);
+            let src = cache_dir.join(rel);
+            if src.is_file() && (!skip_ioscache_build || !dst.is_file()) {
+                if let Some(parent) = dst.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if fs::copy(&src, &dst).is_ok() {
+                    refreshed_boot_inputs = true;
+                }
+            }
         }
-    }
-    super::emit_progress(31, "正在解析 WindowServer 符号补丁...");
-    let qc_patch =
-        resolve_quartzcore_windowserver_patches_with_reader(&primary_cache, Some(&mut sys_readers[0]))?;
-    let mut rf_readers: Vec<ipsw_fs::ApfsReader> = Vec::new();
-    let mut rf_dmg_opt: Option<PathBuf> = None;
-    if rootfs_same_as_sys {
-        // Reuse the already-open APFS reader for Pass 3 core daemon lookups without
-        // re-opening or re-extracting the exact same RootFS DMG a second time!
-        rf_readers.extend(sys_readers);
-        rf_dmg_opt = sys_tmp_dmg;
-    } else {
-        drop(sys_readers);
-        if let Some(tmp_dmg) = sys_tmp_dmg {
-            let _ = fs::remove_file(&tmp_dmg);
+
+        let mut system_apps_extracted = 0usize;
+        if rootfs_same_as_sys {
+            super::emit_progress(22, "正在扫描镜像内置系统应用...");
+            system_apps_extracted = ipsw_fs::extract_system_apps_from_reader(
+                &mut sys_reader,
+                &sysroot_dir.join("system_apps"),
+            )?;
         }
-    }
+
+        let mut sys_readers = [sys_reader];
+        if let Some(ref mut sw) = shard_writer {
+            let mut total_files = 0usize;
+            let mut total_bytes = 0u64;
+            for vol_idx in 0..sys_readers[0].volumes().len() {
+                let st = sys_readers[0].extract_volume_streaming(
+                    vol_idx,
+                    &ios_root,
+                    &spill_path,
+                    true,
+                    should_skip_rootfs_entry,
+                    max_bytes_for_rootfs_entry,
+                    needs_local_ios_root_stage,
+                    |rel, payload| {
+                        if rootfs_same_as_sys && ipsw_fs::should_mirror_to_sysroot(rel) {
+                            let dst = sysroot_dir.join(rel);
+                            if !dst.is_file() {
+                                if let Some(parent) = dst.parent() {
+                                    let _ = fs::create_dir_all(parent);
+                                }
+                                match payload {
+                                    ipsw_fs::StreamedPayload::Bytes(b) => {
+                                        let _ = fs::write(&dst, b);
+                                    }
+                                    ipsw_fs::StreamedPayload::SpillFile(p, _) => {
+                                        let _ = fs::copy(p, &dst);
+                                    }
+                                    ipsw_fs::StreamedPayload::Symlink(_)
+                                    | ipsw_fs::StreamedPayload::EmptyDir => {}
+                                }
+                            }
+                        }
+                        if stage_framework_binary(&ios_root, rel, &payload)? {
+                            return Ok(());
+                        }
+                        sw.write_streamed_payload(rel, payload)
+                    },
+                    |s| {
+                        let pct = if rootfs_same_as_sys {
+                            (24 + (((s.files + s.symlinks) as u32) / 10000).min(48)).min(72)
+                        } else {
+                            (24 + (((s.files + s.symlinks) as u32) / 512).min(6)).min(30)
+                        };
+                        super::emit_progress(
+                            pct,
+                            &format!(
+                                "解压 {} ({} 文件 / {:.1} MB)...",
+                                if rootfs_same_as_sys { "RootFS" } else { "SystemOS" },
+                                total_files + s.files,
+                                (total_bytes + s.bytes) as f64 / (1024.0 * 1024.0)
+                            ),
+                        );
+                    },
+                )?;
+                total_files += st.files;
+                total_bytes += st.bytes;
+            }
+        } else {
+            let _ = extract_full_rootfs_from_readers(
+                &mut sys_readers,
+                &ios_root,
+                true,
+                24,
+                if rootfs_same_as_sys { 72 } else { 30 },
+                if rootfs_same_as_sys { "全量解压 RootFS" } else { "全量解压 SystemOS" },
+            )?;
+        }
+        let mut unresolved_root_files: Vec<&str> = Vec::new();
+        for &rel in SIMULATOR_ROOT_FILES {
+            if try_extract_from_readers(&ios_root, &mut sys_readers, rel)?.is_none() {
+                unresolved_root_files.push(rel);
+            }
+        }
+        super::emit_progress(31, "正在解析 WindowServer 符号补丁...");
+        let qc_patch = resolve_quartzcore_windowserver_patches_with_reader(
+            &primary_cache,
+            Some(&mut sys_readers[0]),
+        )?;
+        let mut rf_readers: Vec<ipsw_fs::ApfsReader> = Vec::new();
+        let mut rf_dmg_opt: Option<PathBuf> = None;
+        if rootfs_same_as_sys {
+            rf_readers.extend(sys_readers);
+            rf_dmg_opt = sys_tmp_dmg;
+        } else {
+            drop(sys_readers);
+            if let Some(tmp_dmg) = sys_tmp_dmg {
+                let _ = fs::remove_file(&tmp_dmg);
+            }
+        }
+        (
+            summary,
+            dt_im4p_bytes,
+            rootfs_same_as_sys,
+            primary_cache,
+            refreshed_boot_inputs,
+            system_apps_extracted,
+            unresolved_root_files,
+            qc_patch,
+            rf_readers,
+            rf_dmg_opt,
+        )
+    };
 
     super::check_cancelled()?;
     // Build sysroot/libhm_ioscache.so + cache-data.pack + cache-info.json before RootFS
@@ -5172,6 +5508,9 @@ fn build_unified_environment_from_ipsw_streaming_impl<'a>(
                                         | ipsw_fs::StreamedPayload::EmptyDir => {}
                                     }
                                 }
+                            }
+                            if stage_framework_binary(&ios_root, rel, &payload)? {
+                                return Ok(());
                             }
                             sw.write_streamed_payload(rel, payload)
                         },
@@ -6498,6 +6837,40 @@ mod tests {
     }
 
     #[test]
+    fn framework_scan_covers_embedded_versioned_and_arbitrary_binaries() {
+        let base = std::env::temp_dir().join(format!("hm_ntk_xpc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut expected = BTreeSet::new();
+        let binary = make_minimal_arm64_mh_bundle();
+        for rel in [
+            "System/Library/PrivateFrameworks/New.framework/XPCServices/Make.xpc/Make",
+            "Applications/A.app/Frameworks/Outer.framework/Frameworks/Inner.framework/Inner",
+            "System/Cryptexes/OS/a/b/c/d/e/f/F.framework/Versions/A/F",
+            "Library/More.framework/PlugIns/Extension.appex/Extension",
+        ] {
+            assert!(needs_local_ios_root_stage(rel, rel.rsplit('/').next().unwrap()));
+            let exe = base.join(rel);
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::write(exe, &binary).unwrap();
+            expected.insert(format!("/{rel}"));
+        }
+        let rel = "Library/More.framework/Support/odd.name";
+        assert!(stage_framework_binary(&base, rel, &ipsw_fs::StreamedPayload::Bytes(&binary)).unwrap());
+        expected.insert(format!("/{rel}"));
+        assert!(!stage_framework_binary(&base, "Library/More.framework/Assets.car",
+            &ipsw_fs::StreamedPayload::Bytes(b"resource")).unwrap());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&base, base.join("Library/More.framework/loop")).unwrap();
+        let mut seen = BTreeSet::new();
+        let mut extracted = Vec::new();
+        collect_system_extension_execs(&base, &mut seen, &mut extracted).unwrap();
+        collect_system_extension_execs(&base, &mut seen, &mut extracted).unwrap();
+        fs::remove_dir_all(&base).unwrap();
+        assert_eq!(seen, expected);
+        assert_eq!(extracted.len(), expected.len());
+    }
+
+    #[test]
     fn collect_system_preference_bundles_discovers_nested_and_compiles_mh_bundle() {
         let base = std::env::temp_dir().join(format!(
             "hm_pref_bundles_test_{}",
@@ -6524,7 +6897,7 @@ mod tests {
 
         let mut seen = BTreeSet::new();
         let mut extracted = Vec::new();
-        collect_system_extension_execs(&base, &mut seen, &mut extracted);
+        collect_system_extension_execs(&base, &mut seen, &mut extracted).unwrap();
 
         let guest_paths: Vec<&str> = extracted.iter().map(|(g, _)| g.as_str()).collect();
         assert_eq!(

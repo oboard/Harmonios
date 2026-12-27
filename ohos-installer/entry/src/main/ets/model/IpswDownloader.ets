@@ -252,7 +252,7 @@ export class IpswDownloader {
     if (names.length === 0) return;
     for (let i = 0; i < names.length; i++) {
       const name = names[i];
-      if (!name.endsWith('.ipsw') && !name.endsWith('.part') && !name.endsWith('.dlstate.json')) {
+      if (!name.endsWith('.ipsw') && !name.endsWith('.aea') && !name.endsWith('.part') && !name.endsWith('.dlstate.json')) {
         continue;
       }
       const src = `${legacyDir}/${name}`;
@@ -553,7 +553,7 @@ export class IpswDownloader {
           this.snap.statusText = '正在校验已有固件完整性...';
           this.snap.phase = 'verifying';
           this.emit();
-          const ok = this.verifyZipFile(this.finalPath, expectedSize > 0 ? expectedSize : st.size);
+          const ok = this.verifyFirmwareFile(this.finalPath, expectedSize > 0 ? expectedSize : st.size);
           if (ok) {
             this.snap.phase = 'completed';
             this.snap.verified = true;
@@ -916,16 +916,21 @@ export class IpswDownloader {
     this.snap.speedBytesPerSec = 0;
     this.snap.etaSeconds = 0;
     this.snap.progress = 99;
-    this.snap.statusText = '下载完成，正在自动校验 IPSW 完整性（大小 / ZIP 头 / 中央目录）...';
+    const isAea = this.snap.fileName.toLowerCase().endsWith('.aea');
+    this.snap.statusText = isAea
+      ? '下载完成，正在自动校验 AEA 完整 OTA 完整性（大小 / AEA1 头）...'
+      : '下载完成，正在自动校验 IPSW 完整性（大小 / ZIP 头 / 中央目录）...';
     this.emit();
     await this.publishNotification('正在校验固件完整性...', 99);
 
-    const ok = this.verifyZipFile(this.partPath, this.snap.totalBytes);
+    const ok = this.verifyFirmwareFile(this.partPath, this.snap.totalBytes);
     if (!ok) {
       this.stopTimers();
       await this.stopBackgroundTask();
       this.snap.phase = 'error';
-      this.snap.error = '完整性校验失败：文件大小或 ZIP 尾部签名异常，请重新下载';
+      this.snap.error = isAea
+        ? '完整性校验失败：文件大小或 AEA1 文件头异常，请重新下载'
+        : '完整性校验失败：文件大小或 ZIP 尾部签名异常，请重新下载';
       this.snap.statusText = this.snap.error;
       this.emit();
       await this.publishNotification('固件校验失败，请重试', 0, true);
@@ -955,6 +960,40 @@ export class IpswDownloader {
     this.snap.statusText = '下载完成且校验通过！可直接点击安装';
     this.emit();
     await this.publishNotification('固件下载并校验完成', 100, true);
+  }
+
+  private verifyFirmwareFile(path: string, expectedSize: number): boolean {
+    if (this.snap.fileName.toLowerCase().endsWith('.aea') || path.toLowerCase().endsWith('.aea')) {
+      return this.verifyAeaFile(path, expectedSize);
+    }
+    return this.verifyZipFile(path, expectedSize);
+  }
+
+  private verifyAeaFile(path: string, expectedSize: number): boolean {
+    let fd = -1;
+    try {
+      const st = fs.statSync(path);
+      if (st.size <= 16 || (expectedSize > 0 && st.size !== expectedSize)) {
+        hilog.error(DL_DOMAIN, DL_TAG, 'AEA size mismatch actual=%{public}d expected=%{public}d', st.size, expectedSize);
+        return false;
+      }
+      const f = fs.openSync(path, fs.OpenMode.READ_ONLY);
+      fd = f.fd;
+      // Verify Apple Encrypted Archive magic "AEA1"
+      const head = new ArrayBuffer(4);
+      fs.readSync(fd, head, { offset: 0, length: 4 });
+      const hBytes = new Uint8Array(head);
+      if (hBytes[0] !== 0x41 || hBytes[1] !== 0x45 || hBytes[2] !== 0x41 || hBytes[3] !== 0x31) {
+        hilog.error(DL_DOMAIN, DL_TAG, 'invalid AEA1 header magic');
+        return false;
+      }
+      return true;
+    } catch (err) {
+      hilog.error(DL_DOMAIN, DL_TAG, 'verifyAeaFile failed: %{public}s', String(err));
+      return false;
+    } finally {
+      safeCloseFd(fd);
+    }
   }
 
   private verifyZipFile(path: string, expectedSize: number): boolean {

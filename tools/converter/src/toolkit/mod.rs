@@ -12,11 +12,13 @@ pub mod extract;
 pub mod hap_repack;
 pub mod ios_system_prep;
 pub mod ipsw_fs;
+pub mod lzraven;
 mod fixtures;
 mod headers;
 pub mod macho;
 pub mod native_install;
 mod objc;
+pub mod ota_aea;
 mod pacstrip;
 mod reports;
 pub mod rootfs_pack;
@@ -804,61 +806,90 @@ pub fn rebuild_ioscache_from_ipsw(ipsw_path: &Path, sysroot_dir: &Path) -> Resul
 
     let run = (|| -> Result<()> {
         check_cancelled()?;
-        emit_progress(3, "正在校验并读取 IPSW 固件清单...");
-        let summary = ipsw_fs::inspect_ipsw(ipsw_path)?;
-        let sys_member = summary
-            .system_os_member
-            .clone()
-            .or_else(|| summary.rootfs_member.clone())
-            .ok_or("IPSW BuildManifest.plist missing Cryptex1,SystemOS and OS entries")?;
-
-        emit_progress(8, "正在直连挂载 SystemOS...");
-        let (mut sys_reader, sys_tmp_dmg) = ipsw_fs::ApfsReader::open_ipsw_member(
-            ipsw_path,
-            &sys_member,
-            &fcs_cache,
-            &work_dir,
-            |w, total| {
-                if let Some(scaled) = w.saturating_mul(18).checked_div(total) {
-                    emit_progress(
-                        8 + scaled.min(18) as u32,
-                        &format!(
-                            "解密 SystemOS ({:.1}/{:.1} GB)...",
-                            w as f64 / 1e9,
-                            total as f64 / 1e9
-                        ),
-                    );
-                }
-            },
-        )?;
-
         let cache_dir = work_dir.join("extracted_cache");
-        emit_progress(18, "正在提取 dyld 共享缓存...");
-        let extracted_cache = ipsw_fs::extract_cache_from_apfs_reader(&mut sys_reader, &cache_dir)?;
-        let primary = extracted_cache
-            .get("dyld_shared_cache_arm64e")
-            .cloned()
-            .or_else(|| extracted_cache.values().next().cloned())
-            .ok_or("dyld_shared_cache_arm64e not found in SystemOS DMG")?;
-
-        let mut missing_boot_inputs: Vec<&str> = Vec::new();
-        for rel in ["usr/lib/dyld", "usr/lib/libobjc-trampolines.dylib"] {
-            let dst = sysroot_dir.join(rel);
-            let src = cache_dir.join(rel);
-            if src.is_file() {
-                if let Some(parent) = dst.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+        let (primary, missing_boot_inputs, fallback_rootfs_member) = if ota_aea::is_aea_file(ipsw_path) {
+            emit_progress(5, "正在解密并流式提取 OTA 完整镜像中的 dyld 共享缓存...");
+            let extracted_cache = ota_aea::extract_cache_from_ota_aea(ipsw_path, &cache_dir, &fcs_cache)?;
+            let primary = extracted_cache
+                .get("dyld_shared_cache_arm64e")
+                .cloned()
+                .or_else(|| extracted_cache.values().next().cloned())
+                .ok_or("dyld_shared_cache_arm64e not found in OTA AEA")?;
+            let mut missing: Vec<&str> = Vec::new();
+            for rel in ["usr/lib/dyld", "usr/lib/libobjc-trampolines.dylib"] {
+                let dst = sysroot_dir.join(rel);
+                let src = cache_dir.join(rel);
+                if src.is_file() {
+                    if let Some(parent) = dst.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if std::fs::copy(&src, &dst).is_ok() {
+                        continue;
+                    }
                 }
-                if std::fs::copy(&src, &dst).is_ok() {
-                    continue;
-                }
+                missing.push(rel);
             }
-            missing_boot_inputs.push(rel);
-        }
-        drop(sys_reader);
-        if let Some(tmp) = sys_tmp_dmg {
-            let _ = std::fs::remove_file(tmp);
-        }
+            (primary, missing, None)
+        } else {
+            emit_progress(3, "正在校验并读取 IPSW 固件清单...");
+            let summary = ipsw_fs::inspect_ipsw(ipsw_path)?;
+            let sys_member = summary
+                .system_os_member
+                .clone()
+                .or_else(|| summary.rootfs_member.clone())
+                .ok_or("IPSW BuildManifest.plist missing Cryptex1,SystemOS and OS entries")?;
+
+            emit_progress(8, "正在直连挂载 SystemOS...");
+            let (mut sys_reader, sys_tmp_dmg) = ipsw_fs::ApfsReader::open_ipsw_member(
+                ipsw_path,
+                &sys_member,
+                &fcs_cache,
+                &work_dir,
+                |w, total| {
+                    if let Some(scaled) = w.saturating_mul(18).checked_div(total) {
+                        emit_progress(
+                            8 + scaled.min(18) as u32,
+                            &format!(
+                                "解密 SystemOS ({:.1}/{:.1} GB)...",
+                                w as f64 / 1e9,
+                                total as f64 / 1e9
+                            ),
+                        );
+                    }
+                },
+            )?;
+
+            emit_progress(18, "正在提取 dyld 共享缓存...");
+            let extracted_cache = ipsw_fs::extract_cache_from_apfs_reader(&mut sys_reader, &cache_dir)?;
+            let primary = extracted_cache
+                .get("dyld_shared_cache_arm64e")
+                .cloned()
+                .or_else(|| extracted_cache.values().next().cloned())
+                .ok_or("dyld_shared_cache_arm64e not found in SystemOS DMG")?;
+
+            let mut missing_boot_inputs: Vec<&str> = Vec::new();
+            for rel in ["usr/lib/dyld", "usr/lib/libobjc-trampolines.dylib"] {
+                let dst = sysroot_dir.join(rel);
+                let src = cache_dir.join(rel);
+                if src.is_file() {
+                    if let Some(parent) = dst.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if std::fs::copy(&src, &dst).is_ok() {
+                        continue;
+                    }
+                }
+                missing_boot_inputs.push(rel);
+            }
+            drop(sys_reader);
+            if let Some(tmp) = sys_tmp_dmg {
+                let _ = std::fs::remove_file(tmp);
+            }
+            let fallback_rf = summary
+                .rootfs_member
+                .filter(|rf| rf != &sys_member);
+            (primary, missing_boot_inputs, fallback_rf)
+        };
 
         check_cancelled()?;
         // Force-rebuild libhm_ioscache.so + cache-data.pack + cache-info.json
@@ -875,8 +906,8 @@ pub fn rebuild_ioscache_from_ipsw(ipsw_path: &Path, sysroot_dir: &Path) -> Resul
         // provide directly, so switching iOS versions (e.g. 27.0 -> 27.3) never keeps a
         // stale file inside libhm_iosboot.so.
         if !missing_boot_inputs.is_empty() {
-            if let Some(rootfs_member) = summary.rootfs_member.as_deref() {
-                if rootfs_member != sys_member {
+            if let Some(rootfs_member) = fallback_rootfs_member.as_deref() {
+                if true {
                     emit_progress(84, "正在按需提取 dyld 与 libobjc-trampolines.dylib...");
                     if let Ok((mut rf_reader, rf_tmp)) = ipsw_fs::ApfsReader::open_ipsw_member(
                         ipsw_path,

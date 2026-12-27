@@ -1017,7 +1017,6 @@ struct Index {
   }
 
   private syncIpswSelectionForVm(vm: VmInstance): void {
-    if (isTvGuest(vm.osType)) return;
     const targetDevice = resolveIpswDeviceId(vm.osType, vm.deviceModel);
     this.ipswDeviceId = targetDevice;
     if (this.selectedIpsw.identifier !== targetDevice) {
@@ -1060,14 +1059,14 @@ struct Index {
       ? this.newVmModel
       : (modelOptions[0]?.model ?? DEFAULT_DEVICE_MODEL);
     const targetDevice = resolveIpswDeviceId(this.newVmOsType, model);
-    const preferred = isTvGuest(this.newVmOsType) ? undefined : resolvePreferredFirmware(targetDevice);
+    const preferred = resolvePreferredFirmware(targetDevice);
     const next = addVmInstance(
       this.vmRegistry,
       this.newVmName,
       this.newVmOsType,
       model,
-      isTvGuest(this.newVmOsType) ? '' : (preferred ? preferred.version : this.selectedIpsw.version),
-      isTvGuest(this.newVmOsType) ? '' : (preferred ? preferred.buildId : this.selectedIpsw.buildId)
+      preferred ? preferred.version : this.selectedIpsw.version,
+      preferred ? preferred.buildId : this.selectedIpsw.buildId
     );
     this.persistVmRegistry(next);
     const createdVm = getActiveVm(next);
@@ -1083,10 +1082,6 @@ struct Index {
     this.syncActiveVmToEngine(vm);
     this.vmManagerVisible = false;
     this.activeTab = 1;
-    if (isTvGuest(vm.osType)) {
-      this.onPickAndImportIpsw();
-      return;
-    }
     this.syncIpswSelectionForVm(vm);
     this.ipswPickerVisible = true;
     this.loadIpswCatalog(this.ipswDeviceId, false);
@@ -1194,7 +1189,9 @@ struct Index {
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const options = new picker.DocumentSelectOptions();
-      options.fileSuffixFilters = ['iOS Firmware|.ipsw'];
+      options.fileSuffixFilters = this.activeVm().osType === 'tvos'
+        ? ['Apple Firmware|.ipsw,.aea']
+        : ['iOS Firmware|.ipsw'];
       options.maxSelectNumber = 1;
       const uris = await new picker.DocumentViewPicker(context).select(options);
       if (uris.length === 0) {
@@ -1271,7 +1268,9 @@ struct Index {
       }
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const options = new picker.DocumentSelectOptions();
-      options.fileSuffixFilters = ['iOS Firmware|.ipsw'];
+      options.fileSuffixFilters = this.activeVm().osType === 'tvos'
+        ? ['Apple Firmware|.ipsw,.aea']
+        : ['iOS Firmware|.ipsw'];
       options.maxSelectNumber = 1;
       const uris = await new picker.DocumentViewPicker(context).select(options);
       if (uris.length === 0) {
@@ -4508,25 +4507,7 @@ struct Index {
 
   @Builder
   private ipswImportCard() {
-    if (this.isTvInstance()) {
-      Column({ space: 12 }) {
-        SectionHeader({ title: `${this.activeVmOsName()} 系统固件 · 实验性` })
-        Text(this.activeVm().osType === 'tvos'
-          ? '选择 AppleTV14,1 本地镜像。完整 OTA 请先在电脑上用 prepare_tvos.py 转换。'
-          : '选择包含 HomeAccessory17,1 的 IPSW。组合固件会自动选择桌面款。')
-          .fontSize(14)
-          .fontColor($r('app.color.text_secondary'))
-        Button('导入本地 .ipsw')
-          .width('100%')
-          .enabled(this.snapshot !== undefined && this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
-          .onClick(() => this.onPickAndImportIpsw())
-      }
-      .padding(16)
-      .backgroundColor($r('app.color.card_background'))
-      .borderRadius(20)
-    } else {
-      this.standardIpswImportCard()
-    }
+    this.standardIpswImportCard()
   }
 
   @Builder
@@ -4840,7 +4821,7 @@ struct Index {
         .edgeEffect(EdgeEffect.Spring)
       }
 
-      Button('选择本地 .ipsw 镜像')
+      Button(this.activeVm().osType === 'tvos' ? '选择本地 .ipsw / .aea 镜像' : '选择本地 .ipsw 镜像')
         .width('100%')
         .height(44)
         .fontSize(14.5)

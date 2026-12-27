@@ -55,6 +55,7 @@ interface AppleDbSourceRaw {
   deviceMap?: string[];
   links?: AppleDbLinkRaw[];
   size?: number;
+  prerequisiteBuild?: string | string[];
 }
 
 interface AppleDbRowRaw {
@@ -76,7 +77,7 @@ export interface SupportedIpswRule {
 
 /**
  * 镜像列表白名单匹配表（正则）。
- * 目前仅适配 iOS 27+、watchOS 27+（及 iPadOS 27+），
+ * 目前适配 iOS 27+、watchOS 27+、iPadOS 27+、tvOS 27+（Apple TV 4K）及 HomeView 27+，
  * 未命中任何规则的镜像不会在下载或安装列表中显示。
  */
 export const SUPPORTED_IPSW_RULES: SupportedIpswRule[] = [
@@ -93,6 +94,16 @@ export const SUPPORTED_IPSW_RULES: SupportedIpswRule[] = [
   {
     name: 'iPadOS 27+',
     identifierPattern: /^iPad\d+,\d+$/,
+    versionPattern: /^(2[7-9]|[3-9]\d|\d{3,})(\.\d+)*$/
+  },
+  {
+    name: 'tvOS 27+',
+    identifierPattern: /^AppleTV\d+,\d+$/,
+    versionPattern: /^(2[7-9]|[3-9]\d|\d{3,})(\.\d+)*$/
+  },
+  {
+    name: 'HomeView 27+',
+    identifierPattern: /^HomeAccessory\d+,\d+$/,
     versionPattern: /^(2[7-9]|[3-9]\d|\d{3,})(\.\d+)*$/
   }
 ];
@@ -151,6 +162,18 @@ export const IPSW_DEVICE_PRESETS: IpswDevicePreset[] = [
     archNote: 'arm64e · 折叠双屏'
   },
   {
+    identifier: 'AppleTV14,1',
+    label: 'Apple TV 4K',
+    rangeHint: 'tvOS 27+ · 完整 OTA',
+    archNote: 'arm64e · 实验性'
+  },
+  {
+    identifier: 'HomeAccessory17,1',
+    label: 'Apple HomeView',
+    rangeHint: 'HomeView 27+',
+    archNote: 'arm64e · 实验性'
+  },
+  {
     identifier: 'iPhone12,1',
     label: 'iPhone 11',
     rangeHint: 'iOS 27+',
@@ -160,6 +183,8 @@ export const IPSW_DEVICE_PRESETS: IpswDevicePreset[] = [
 
 export const VERIFIED_IPSW_BUILD = '24C69';
 export const VERIFIED_WATCH_BUILD = '24S118';
+export const VERIFIED_HOMEVIEW_BUILD = '24V669';
+export const VERIFIED_TVOS_BUILD = '24K312';
 
 export const FALLBACK_IPSW_FIRMWARES: IpswFirmwareItem[] = [
   {
@@ -365,11 +390,67 @@ export const FALLBACK_WATCH_FIRMWARES: IpswFirmwareItem[] = [
   }
 ];
 
+export const FALLBACK_HOMEVIEW_FIRMWARES: IpswFirmwareItem[] = [
+  {
+    identifier: 'HomeAccessory17,1',
+    deviceName: 'Apple HomeView',
+    version: '27.3',
+    buildId: '24V669',
+    filesize: 8534079936,
+    url: 'https://updates.cdn-apple.com/2026FallFCS/3f1c29a3-3ef4-4b35-b4fd-c3db59a4fe11/HomeAccessory17,1,HomeAccessory17,2_27.3_24V669_Restore.ipsw',
+    signed: true,
+    releaseDate: '2026-12-10',
+    verified: false
+  },
+  {
+    identifier: 'HomeAccessory17,1',
+    deviceName: 'Apple HomeView',
+    version: '27.3.1',
+    buildId: '24V690',
+    filesize: 8530893079,
+    url: 'https://updates.cdn-apple.com/2026FallFCS/139a9ff9-719c-46d2-a193-1d8fcbca0154/HomeAccessory17,1,HomeAccessory17,2_27.3.1_24V690_Restore.ipsw',
+    signed: true,
+    releaseDate: '2026-12-21',
+    verified: false
+  }
+];
+
+export const FALLBACK_TVOS_FIRMWARES: IpswFirmwareItem[] = [
+  {
+    identifier: 'AppleTV14,1',
+    deviceName: 'Apple TV 4K',
+    version: '27.3',
+    buildId: '24K312',
+    filesize: 4966055936,
+    url: 'https://updates.cdn-apple.com/2026FallFCS/a93d10cd-4d00-446a-9de2-b795e2d4c68e/com_apple_MobileAsset_SoftwareUpdate/e5684ea174d0f327dbd3b8ecb297520eb0aa24f6d6d0a79facce1273800e80b3.aea',
+    signed: true,
+    releaseDate: '2026-12-14',
+    verified: false
+  },
+  {
+    identifier: 'AppleTV14,1',
+    deviceName: 'Apple TV 4K',
+    version: '27.3.1',
+    buildId: '24K330',
+    filesize: 4966055936,
+    url: 'https://updates.cdn-apple.com/2026FallFCS/34d43620-5439-480a-b8b6-1b97cd4690f5/com_apple_MobileAsset_SoftwareUpdate/84644fe77a035fdeb2e3631d223cffde200c96a229137a13fcbcfa386e2284ae.aea',
+    signed: true,
+    releaseDate: '2026-12-21',
+    verified: false
+  }
+];
+
 export const DEFAULT_IPSW_FIRMWARE: IpswFirmwareItem = FALLBACK_IPSW_FIRMWARES[0]; // iOS 27.3 (24C69)
 export const DEFAULT_WATCH_FIRMWARE: IpswFirmwareItem = FALLBACK_WATCH_FIRMWARES[0]; // watchOS 27.2 (24S118)
+export const DEFAULT_HOMEVIEW_FIRMWARE: IpswFirmwareItem = FALLBACK_HOMEVIEW_FIRMWARES[0]; // HomeView 27.3 (24V669)
+export const DEFAULT_TVOS_FIRMWARE: IpswFirmwareItem = FALLBACK_TVOS_FIRMWARES[0]; // tvOS 27.3 (24K312)
 
 function ipswPrefixForOs(osType: string): string {
-  return osType === 'watch' ? 'Watch' : (osType === 'ipados' ? 'iPad' : 'iPhone');
+  if (osType === 'watch') return 'Watch';
+  if (osType === 'ipados') return 'iPad';
+  if (osType === 'tvos') return 'AppleTV';
+  if (osType === 'homeview') return 'HomeAccessory';
+  return 'iPhone';
 }
 
 export function resolveIpswDeviceId(osType: string, deviceModel: string): string {
@@ -385,6 +466,12 @@ export function resolveIpswDeviceId(osType: string, deviceModel: string): string
 export function getFallbackFirmwares(deviceId: string): IpswFirmwareItem[] {
   if (deviceId.startsWith('Watch')) {
     return filterSupportedIpswFirmwares(FALLBACK_WATCH_FIRMWARES);
+  }
+  if (deviceId.startsWith('HomeAccessory')) {
+    return filterSupportedIpswFirmwares(FALLBACK_HOMEVIEW_FIRMWARES.filter((f) => f.identifier === deviceId));
+  }
+  if (deviceId.startsWith('AppleTV')) {
+    return filterSupportedIpswFirmwares(FALLBACK_TVOS_FIRMWARES.filter((f) => f.identifier === deviceId));
   }
   return filterSupportedIpswFirmwares(FALLBACK_IPSW_FIRMWARES.filter((f) => f.identifier === deviceId));
 }
@@ -431,6 +518,12 @@ export function formatIpswOsName(identifier: string): string {
   }
   if (identifier.startsWith('iPad')) {
     return 'iPadOS';
+  }
+  if (identifier.startsWith('AppleTV')) {
+    return 'tvOS';
+  }
+  if (identifier.startsWith('HomeAccessory')) {
+    return 'HomeView';
   }
   return 'iOS';
 }
@@ -563,6 +656,128 @@ async function fetchWatchFirmwaresFromAppleDb(identifier: string): Promise<IpswF
   }
 }
 
+async function fetchAppleDbJson(url: string, readTimeoutMs: number = 30000): Promise<string> {
+  const req = http.createHttp();
+  try {
+    const resp = await req.request(url, {
+      method: http.RequestMethod.GET,
+      expectDataType: http.HttpDataType.STRING,
+      usingProtocol: http.HttpProtocol.HTTP1_1,
+      maxLimit: 10 * 1024 * 1024,
+      connectTimeout: 15000,
+      readTimeout: readTimeoutMs,
+      header: {
+        'Accept': 'application/json',
+        'Accept-Encoding': 'gzip'
+      }
+    });
+    if (resp.responseCode < 200 || resp.responseCode >= 300) {
+      throw new Error(`HTTP ${resp.responseCode}`);
+    }
+    return typeof resp.result === 'string' ? resp.result : String(resp.result);
+  } finally {
+    req.destroy();
+  }
+}
+
+async function fetchTvosFullOtaFromAppleDb(identifier: string): Promise<IpswFirmwareItem[]> {
+  const rawMain = await fetchAppleDbJson('https://api.appledb.dev/ios/tvOS/main.json', 60000);
+  const rows = JSON.parse(rawMain) as AppleDbRowRaw[];
+  if (!Array.isArray(rows)) {
+    throw new Error('Invalid tvOS catalog payload');
+  }
+  const preset = IPSW_DEVICE_PRESETS.find((p) => p.identifier === identifier);
+  const deviceName = preset ? preset.label : identifier;
+  const candidates: AppleDbRowRaw[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row || !row.version || !row.build || row.beta === true || row.rc === true) {
+      continue;
+    }
+    const verLower = row.version.toLowerCase();
+    if (verLower.includes('beta') || verLower.includes('rc') || verLower.includes('sdk') || verLower.includes('sim')) {
+      continue;
+    }
+    if (seen.has(row.build) || !isSupportedIpswFirmware(identifier, row.version, row.build)) {
+      continue;
+    }
+    seen.add(row.build);
+    candidates.push(row);
+  }
+  candidates.sort((a, b) => (b.released || '').localeCompare(a.released || ''));
+  const recent = candidates.slice(0, 6);
+  const items: IpswFirmwareItem[] = [];
+  for (let i = 0; i < recent.length; i++) {
+    const row = recent[i];
+    const build = row.build || '';
+    const version = row.version || '';
+    try {
+      const detailText = await fetchAppleDbJson(
+        `https://api.appledb.dev/ios/tvOS;${encodeURIComponent(build)}.json`,
+        20000
+      );
+      const detail = JSON.parse(detailText) as AppleDbRowRaw;
+      const sources = Array.isArray(detail.sources) ? detail.sources : [];
+      let foundUrl = '';
+      let foundSize = 0;
+      for (let s = 0; s < sources.length; s++) {
+        const src = sources[s];
+        if (!src || src.type !== 'ota' || !Array.isArray(src.deviceMap) || !src.deviceMap.includes(identifier)) {
+          continue;
+        }
+        // Full OTA has no prerequisiteBuild (delta OTAs require a base build and cannot boot standalone)
+        if (src.prerequisiteBuild !== undefined && src.prerequisiteBuild !== null) {
+          if (typeof src.prerequisiteBuild === 'string' && src.prerequisiteBuild.length > 0) {
+            continue;
+          }
+          if (Array.isArray(src.prerequisiteBuild) && src.prerequisiteBuild.length > 0) {
+            continue;
+          }
+        }
+        const links = Array.isArray(src.links) ? src.links : [];
+        for (let l = 0; l < links.length; l++) {
+          const lnk = links[l];
+          const u = lnk?.url || '';
+          if (u.startsWith('https://') && u.endsWith('.aea')) {
+            foundUrl = u;
+            foundSize = typeof src.size === 'number' ? src.size : 0;
+            if (lnk?.preferred) {
+              break;
+            }
+          }
+        }
+        if (foundUrl) {
+          break;
+        }
+      }
+      if (!foundUrl) {
+        continue;
+      }
+      const isSigned = detail.signed === true || (Array.isArray(detail.signed) && detail.signed.includes(identifier));
+      items.push({
+        identifier: identifier,
+        deviceName: deviceName,
+        version: version,
+        buildId: build,
+        filesize: foundSize,
+        url: foundUrl,
+        signed: isSigned,
+        releaseDate: (detail.released || row.released || '').substring(0, 10),
+        verified: false
+      });
+    } catch (_) {
+      // Skip individual build detail fetch failures and continue
+    }
+  }
+  if (items.length === 0) {
+    throw new Error('Empty tvOS full OTA list');
+  }
+  items.sort((a, b) => b.releaseDate.localeCompare(a.releaseDate));
+  hilog.info(IPSW_LOG_DOMAIN, IPSW_LOG_TAG, 'Fetched %{public}d tvOS full OTA items for %{public}s', items.length, identifier);
+  return items;
+}
+
 export async function fetchIpswFirmwares(
   identifier: string,
   forceRefresh: boolean = false
@@ -584,6 +799,21 @@ export async function fetchIpswFirmwares(
       const fallback = identifier === 'Watch7,1' ? filterSupportedIpswFirmwares(FALLBACK_WATCH_FIRMWARES) : [];
       return {
         items: fallback,
+        fromNetwork: false,
+        error: msg
+      };
+    }
+  }
+  if (identifier.startsWith('AppleTV')) {
+    try {
+      const items = await fetchTvosFullOtaFromAppleDb(identifier);
+      catalogCache.set(identifier, items);
+      return { items: items, fromNetwork: true };
+    } catch (err) {
+      const msg = formatHttpError(err as Object);
+      hilog.warn(IPSW_LOG_DOMAIN, IPSW_LOG_TAG, 'tvOS fetch failed for %{public}s: %{public}s', identifier, msg);
+      return {
+        items: getFallbackFirmwares(identifier),
         fromNetwork: false,
         error: msg
       };
@@ -645,11 +875,7 @@ export async function fetchIpswFirmwares(
   } catch (err) {
     const msg = formatHttpError(err as Object);
     hilog.warn(IPSW_LOG_DOMAIN, IPSW_LOG_TAG, 'ipsw fetch failed for %{public}s: %{public}s', identifier, msg);
-    const fallback = identifier === 'iPhone14,8'
-      ? filterSupportedIpswFirmwares(FALLBACK_IPSW_FIRMWARES)
-      : identifier === 'Watch7,1'
-        ? filterSupportedIpswFirmwares(FALLBACK_WATCH_FIRMWARES)
-        : [];
+    const fallback = getFallbackFirmwares(identifier);
     return {
       items: fallback,
       fromNetwork: false,

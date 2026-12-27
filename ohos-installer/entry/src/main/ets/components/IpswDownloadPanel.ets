@@ -316,7 +316,7 @@ export struct IpswDownloadStartControls {
           })
         }
         .width('100%')
-        Text('多连接分段下载支持断点续传、后台保活与系统通知；完成后自动校验文件大小与 ZIP 结构，默认 4 连接。')
+        Text('多连接分段下载支持断点续传、后台保活与系统通知；完成后自动校验文件大小与镜像结构，默认 4 连接。')
           .fontSize(11)
           .lineHeight(16)
           .fontColor($r('app.color.text_secondary'))
