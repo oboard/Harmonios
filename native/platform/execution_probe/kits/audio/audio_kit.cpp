@@ -1,5 +1,6 @@
 #include "audio_kit.h"
 #include "cache_image.h"
+#include "vpm_hardware_bridge.h"
 
 #include <algorithm>
 #include <chrono>
@@ -471,14 +472,35 @@ void *HookAudioSessionEmptyArray(void *, void *)
 void HookAudioSessionRequestPerm(void *, void *, void *block)
 {
     GuestX18Guard guard;
+    const bool granted = hm_vpm_hw_is_mic_permission_granted();
     if (block) {
         using PermBlock = void (*)(void *, bool);
         struct BlockLit { void *isa; int32_t flags; int32_t reserved; void *invoke; };
         auto *lit = reinterpret_cast<BlockLit *>(block);
         if (lit && lit->invoke) {
-            reinterpret_cast<PermBlock>(hm_pac_strip_instruction(reinterpret_cast<uint64_t>(lit->invoke)))(block, false);
+            reinterpret_cast<PermBlock>(hm_pac_strip_instruction(reinterpret_cast<uint64_t>(lit->invoke)))(block, granted);
         }
     }
+}
+
+int64_t HookAudioSessionRecordPermission(void *, void *)
+{
+    GuestX18Guard guard;
+    // AVAudioSessionRecordPermissionGranted = 'grnt' (0x67726e74)
+    // AVAudioSessionRecordPermissionDenied  = 'deny' (0x64656e79)
+    return hm_vpm_hw_is_mic_permission_granted() ? 0x67726e74LL : 0x64656e79LL;
+}
+
+bool HookAudioSessionInputAvailable(void *, void *)
+{
+    GuestX18Guard guard;
+    return hm_vpm_hw_is_mic_permission_granted();
+}
+
+int64_t HookAudioSessionInputChannels(void *, void *)
+{
+    GuestX18Guard guard;
+    return hm_vpm_hw_is_mic_permission_granted() ? 1 : 0;
 }
 
 bool HookAudioSessionIsKindOfClass(void *, void *, void *cls)
@@ -605,7 +627,7 @@ void *HookAudioSessionSharedInstance(void *, void *)
         addMethod(cls, calls.selector("mode"), reinterpret_cast<void *>(&HookAudioSessionMode), "@@:");
         addMethod(cls, calls.selector("categoryOptions"), reinterpret_cast<void *>(&HookAudioSessionZeroInt), "Q@:");
         addMethod(cls, calls.selector("routeSharingPolicy"), reinterpret_cast<void *>(&HookAudioSessionZeroInt), "Q@:");
-        addMethod(cls, calls.selector("recordPermission"), reinterpret_cast<void *>(&HookAudioSessionZeroInt), "Q@:");
+        addMethod(cls, calls.selector("recordPermission"), reinterpret_cast<void *>(&HookAudioSessionRecordPermission), "Q@:");
         addMethod(cls, calls.selector("outputVolume"), reinterpret_cast<void *>(&HookAudioSessionVolume), "f@:");
         addMethod(cls, calls.selector("sampleRate"), reinterpret_cast<void *>(&HookAudioSessionSampleRate), "d@:");
         addMethod(cls, calls.selector("preferredSampleRate"), reinterpret_cast<void *>(&HookAudioSessionSampleRate), "d@:");
@@ -616,11 +638,11 @@ void *HookAudioSessionSharedInstance(void *, void *)
         addMethod(cls, calls.selector("outputNumberOfChannels"), reinterpret_cast<void *>(&HookAudioSessionChannels), "q@:");
         addMethod(cls, calls.selector("maximumOutputNumberOfChannels"), reinterpret_cast<void *>(&HookAudioSessionChannels), "q@:");
         addMethod(cls, calls.selector("preferredOutputNumberOfChannels"), reinterpret_cast<void *>(&HookAudioSessionChannels), "q@:");
-        addMethod(cls, calls.selector("inputNumberOfChannels"), reinterpret_cast<void *>(&HookAudioSessionZeroInt), "q@:");
-        addMethod(cls, calls.selector("maximumInputNumberOfChannels"), reinterpret_cast<void *>(&HookAudioSessionZeroInt), "q@:");
+        addMethod(cls, calls.selector("inputNumberOfChannels"), reinterpret_cast<void *>(&HookAudioSessionInputChannels), "q@:");
+        addMethod(cls, calls.selector("maximumInputNumberOfChannels"), reinterpret_cast<void *>(&HookAudioSessionInputChannels), "q@:");
         addMethod(cls, calls.selector("isOtherAudioPlaying"), reinterpret_cast<void *>(&HookAudioSessionFalse), "B@:");
         addMethod(cls, calls.selector("secondaryAudioShouldBeSilencedHint"), reinterpret_cast<void *>(&HookAudioSessionFalse), "B@:");
-        addMethod(cls, calls.selector("isInputAvailable"), reinterpret_cast<void *>(&HookAudioSessionFalse), "B@:");
+        addMethod(cls, calls.selector("isInputAvailable"), reinterpret_cast<void *>(&HookAudioSessionInputAvailable), "B@:");
         addMethod(cls, calls.selector("availableCategories"), reinterpret_cast<void *>(&HookAudioSessionEmptyArray), "@@:");
         addMethod(cls, calls.selector("availableModes"), reinterpret_cast<void *>(&HookAudioSessionEmptyArray), "@@:");
         addMethod(cls, calls.selector("availableInputs"), reinterpret_cast<void *>(&HookAudioSessionEmptyArray), "@@:");
@@ -628,13 +650,13 @@ void *HookAudioSessionSharedInstance(void *, void *)
         addMethod(cls, calls.selector("requestRecordPermission:"), reinterpret_cast<void *>(&HookAudioSessionRequestPerm), "v@:@?");
         addMethod(cls, calls.selector("setDelegate:"), reinterpret_cast<void *>(&HookAudioSessionSetDelegate), "v@:@");
         addMethod(cls, calls.selector("delegate"), reinterpret_cast<void *>(&HookAudioSessionDelegate), "@@:");
-        addMethod(cls, calls.selector("inputIsAvailable"), reinterpret_cast<void *>(&HookAudioSessionFalse), "B@:");
+        addMethod(cls, calls.selector("inputIsAvailable"), reinterpret_cast<void *>(&HookAudioSessionInputAvailable), "B@:");
         addMethod(cls, calls.selector("currentHardwareSampleRate"), reinterpret_cast<void *>(&HookAudioSessionSampleRate), "d@:");
-        addMethod(cls, calls.selector("currentHardwareInputNumberOfChannels"), reinterpret_cast<void *>(&HookAudioSessionZeroInt), "q@:");
+        addMethod(cls, calls.selector("currentHardwareInputNumberOfChannels"), reinterpret_cast<void *>(&HookAudioSessionInputChannels), "q@:");
         addMethod(cls, calls.selector("currentHardwareOutputNumberOfChannels"), reinterpret_cast<void *>(&HookAudioSessionChannels), "q@:");
         addMethod(cls, calls.selector("opaqueSessionID"), reinterpret_cast<void *>(&HookAudioSessionOpaqueSessionID), "I@:");
         addMethod(cls, calls.selector("isActive"), reinterpret_cast<void *>(&HookAudioSessionTrue), "B@:");
-        addMethod(cls, calls.selector("isAudioInputAvailable"), reinterpret_cast<void *>(&HookAudioSessionFalse), "B@:");
+        addMethod(cls, calls.selector("isAudioInputAvailable"), reinterpret_cast<void *>(&HookAudioSessionInputAvailable), "B@:");
         addMethod(cls, calls.selector("isInputGainSettable"), reinterpret_cast<void *>(&HookAudioSessionFalse), "B@:");
         addMethod(cls, calls.selector("inputGain"), reinterpret_cast<void *>(&HookAudioSessionZeroFloat), "f@:");
         addMethod(cls, calls.selector("promptStyle"), reinterpret_cast<void *>(&HookAudioSessionZeroInt), "Q@:");

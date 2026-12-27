@@ -463,6 +463,11 @@ pub(crate) fn is_watchos() -> bool {
     current_machine().starts_with("Watch")
 }
 
+#[no_mangle]
+pub extern "C" fn hm_sysctl_is_watchos() -> bool {
+    is_watchos()
+}
+
 pub(crate) fn is_iphone_duo() -> bool {
     current_machine() == "iPhone19,4"
 }

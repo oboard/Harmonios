@@ -11,6 +11,8 @@
 #include <unordered_map>
 #include <unordered_set>
 
+extern "C" bool hm_sysctl_is_watchos();
+
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
 namespace hm::probe::kits {
 namespace {
@@ -448,7 +450,9 @@ void *HookUserDefaultsObjectForKey(void *self, void *cmd, void *key)
     }
 
     GuestSceneCalls calls;
-    if (hm_liquidGlassEnabled.load(std::memory_order_relaxed) && calls.lookup(key, "UTF8String")) {
+    if (hm_liquidGlassEnabled.load(std::memory_order_relaxed) &&
+        !hm_sysctl_is_watchos() &&
+        calls.lookup(key, "UTF8String")) {
         if (GuestStringToUtf8(calls, key) == "com.apple.SwiftUI.IgnoreSolariumHardwareCheck") {
             return calls.callObjects(calls.getClass("NSNumber"), "numberWithBool:", reinterpret_cast<void *>(1));
         }
@@ -478,7 +482,9 @@ bool HookUserDefaultsBoolForKey(void *self, void *cmd, void *key)
         return orig ? orig(self, cmd, key) : false;
     }
     GuestSceneCalls calls;
-    if (hm_liquidGlassEnabled.load(std::memory_order_relaxed) && calls.lookup(key, "UTF8String")) {
+    if (hm_liquidGlassEnabled.load(std::memory_order_relaxed) &&
+        !hm_sysctl_is_watchos() &&
+        calls.lookup(key, "UTF8String")) {
         if (GuestStringToUtf8(calls, key) == "com.apple.SwiftUI.IgnoreSolariumHardwareCheck") {
             return true;
         }
