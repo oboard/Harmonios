@@ -1611,7 +1611,8 @@ pub(crate) fn dispatch_fcntl(
             handle_move_data_extents(process, state, guest_fd, host_fd, arg)
         }
 
-        // Read advisory & speculative read validation.
+        // Read advisory & speculative read validation + host kernel readahead
+        // (modeled after iDroid #5198).
         FcntlCommand::RdAdvise => {
             if arg != 0 && process.copy_in.is_some() {
                 let mut raw = [0u8; 16];
@@ -1620,6 +1621,9 @@ pub(crate) fn dispatch_fcntl(
                 let ra_count = i32::from_le_bytes(raw[8..12].try_into().unwrap());
                 if ra_offset < 0 || ra_count < 0 {
                     return Err(Errno::Einval.code());
+                }
+                if ra_count > 0 {
+                    advise_host_readahead(host_fd, ra_offset, i64::from(ra_count));
                 }
             }
             Ok(0)
@@ -1644,14 +1648,20 @@ pub(crate) fn dispatch_fcntl(
                 if fsr_offset < 0 || fsr_length < 0 {
                     return Err(Errno::Einval.code());
                 }
+                if fsr_length > 0 {
+                    advise_host_readahead(host_fd, fsr_offset, fsr_length);
+                }
             }
             Ok(0)
         }
 
         // Caching, I/O policy, and behavioral hints stored per-fd.
         FcntlCommand::RdAhead => {
+            let enabled = arg != 0;
             let mut fds = state.fds.lock().unwrap_or_else(|e| e.into_inner());
-            fds.entry(guest_fd).or_default().rdahead = arg != 0;
+            fds.entry(guest_fd).or_default().rdahead = enabled;
+            drop(fds);
+            advise_host_sequential(host_fd, enabled);
             Ok(0)
         }
         FcntlCommand::NoCache | FcntlCommand::NoCacheExt => {
@@ -2579,6 +2589,73 @@ pub(crate) fn dispatch_pthread_fchdir(
         .insert(std::thread::current().id(), resolved);
     process.complete_bsd_ok(frame, 0)
 }
+
+const READAHEAD_CHUNK_BYTES: i64 = 1024 * 1024;
+const READAHEAD_MAX_BYTES: i64 = 16 * 1024 * 1024;
+
+/// Computes bounded `<= 1 MiB` readahead chunks (capped at 16 MiB total) for
+/// `F_RDADVISE` and `F_SPECULATIVE_READ` (modeled after iDroid #5198).
+fn readahead_chunks(offset: i64, length: i64) -> impl Iterator<Item = (i64, i64)> {
+    let total = length.clamp(0, READAHEAD_MAX_BYTES);
+    let mut done = 0i64;
+    std::iter::from_fn(move || {
+        if done >= total || offset < 0 {
+            return None;
+        }
+        let start = offset.checked_add(done)?;
+        let chunk = (total - done).min(READAHEAD_CHUNK_BYTES);
+        done += chunk;
+        Some((start, chunk))
+    })
+}
+
+/// Issues host kernel `posix_fadvise(POSIX_FADV_WILLNEED)` in bounded chunks on
+/// Linux/OHOS so cold iOS app launches prefetch `Assets.car`, fonts, and ICU data.
+#[cfg(target_os = "linux")]
+fn advise_host_readahead(host_fd: i32, offset: i64, length: i64) {
+    if host_fd < 0 || offset < 0 || length <= 0 {
+        return;
+    }
+    extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+    const POSIX_FADV_WILLNEED: i32 = 3;
+    for (start, chunk) in readahead_chunks(offset, length) {
+        unsafe {
+            let _ = posix_fadvise(host_fd, start, chunk, POSIX_FADV_WILLNEED);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn advise_host_readahead(_host_fd: i32, offset: i64, length: i64) {
+    let _ = readahead_chunks(offset, length).count();
+}
+
+/// Translates Darwin `F_RDAHEAD` to host `posix_fadvise(SEQUENTIAL/NORMAL)` on
+/// Linux/OHOS.
+#[cfg(target_os = "linux")]
+fn advise_host_sequential(host_fd: i32, enabled: bool) {
+    if host_fd < 0 {
+        return;
+    }
+    extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+    const POSIX_FADV_NORMAL: i32 = 0;
+    const POSIX_FADV_SEQUENTIAL: i32 = 2;
+    let advice = if enabled {
+        POSIX_FADV_SEQUENTIAL
+    } else {
+        POSIX_FADV_NORMAL
+    };
+    unsafe {
+        let _ = posix_fadvise(host_fd, 0, 0, advice);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn advise_host_sequential(_host_fd: i32, _enabled: bool) {}
 
 #[cfg(test)]
 mod tests {
@@ -3543,5 +3620,30 @@ mod tests {
         assert_eq!(fg.nzcv & CARRY, 0);
         let n = fg.result[0] as usize;
         assert_eq!(&unsafe { &*host.get() }.mem[300..300 + n - 1], b"/private/var/mobile/doc.txt");
+    }
+
+    #[test]
+    fn readahead_chunks_splits_into_1mib_steps_and_caps_at_16mib() {
+        let small: Vec<_> = readahead_chunks(4096, 65536).collect();
+        assert_eq!(small, vec![(4096, 65536)]);
+
+        let multi: Vec<_> = readahead_chunks(0, 2 * READAHEAD_CHUNK_BYTES + 12345).collect();
+        assert_eq!(
+            multi,
+            vec![
+                (0, READAHEAD_CHUNK_BYTES),
+                (READAHEAD_CHUNK_BYTES, READAHEAD_CHUNK_BYTES),
+                (2 * READAHEAD_CHUNK_BYTES, 12345),
+            ]
+        );
+
+        let capped: Vec<_> = readahead_chunks(8192, 64 * 1024 * 1024).collect();
+        assert_eq!(capped.len(), 16);
+        assert_eq!(capped.iter().map(|(_, len)| *len).sum::<i64>(), READAHEAD_MAX_BYTES);
+        assert_eq!(capped[0].0, 8192);
+        assert_eq!(capped[15].0, 8192 + 15 * READAHEAD_CHUNK_BYTES);
+
+        assert!(readahead_chunks(-1, 4096).next().is_none());
+        assert!(readahead_chunks(0, 0).next().is_none());
     }
 }

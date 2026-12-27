@@ -1,3 +1,19 @@
+### 2026-12-27 移植 `tiann/iDroid` 核心性能优化（系统路径无锁缓存、`madvise`/`fcntl` 内核预读、`ulock_wake` 无锁空唤醒跳过与 `metal2vulkan` 管线/命令池优化）
+
+- **本轮从 `tiann/iDroid`（`#5179`、`#5198`、`#3663`、`#5020`）移植并经单测验证的 6 项性能优化**：
+  1. **无锁直接映射系统路径解析缓存**（[sys_path_cache.h](file:///Users/oboard/Development/Harmonios/native/platform/sys_path_cache.h)、[guest_files.cpp](file:///Users/oboard/Development/Harmonios/native/platform/guest_files.cpp)，源自 iDroid `#5179`）：为不可变 iOS 系统前缀（`/System` 排除 `/System/Library/Caches` 与 `/System/Volumes`、`/usr` 排除 `/usr/local`、`/bin`、`/sbin`）建立 4096 槽位 `alignas(64)` `atomic_flag` 非阻塞缓存（按 `root` 隔离），并在文件系统变更路径触及缓存前缀时递增原子 generation 立即失效，消除冷启动和运行期大量重复 `lstat()`。
+  2. **Darwin `madvise` 真实内核预读/访问模式透传**（[darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp)，源自 iDroid `#5198`）：在无锁快速路径中将 `MADV_NORMAL(0)` / `MADV_RANDOM(1)` / `MADV_SEQUENTIAL(2)` / `MADV_WILLNEED(3)` 页对齐后按 `<= 1 MiB` 分块（单次上限 `16 MiB`）透传给宿主 `madvise()`，减少冷启动同步主缺页（`majflt`）；保留 `MADV_DONTNEED..MADV_PAGEOUT` 的安全无害行为。
+  3. **Darwin `fcntl(F_RDADVISE / F_SPECULATIVE_READ / F_RDAHEAD)` 真实内核预读**（[fcntl_ops.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/fcntl_ops.rs)，源自 iDroid `#5198`）：在 Linux/OHOS 下将 `F_RDADVISE`、`F_SPECULATIVE_READ` 按 `<= 1 MiB` 分块（上限 `16 MiB`）透传给 `posix_fadvise(POSIX_FADV_WILLNEED)`，将 `F_RDAHEAD` 透传给 `POSIX_FADV_SEQUENTIAL`/`POSIX_FADV_NORMAL`，保持全部 XNU 参数校验语义。
+  4. **`ulock_wake` 64-Stripe 原子计数无锁空唤醒跳过**（[ulock.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/ulock.rs)，源自 iDroid `#5179`）：为 64 个 waiter shard 各增加缓存行对齐的 `AtomicUsize` 活跃 waiter 计数，按 Dekker 顺序在 `wait()` 登记前 `SeqCst` 递增、在 `wake()` 入口 `SeqCst` fence + `Acquire` 判零直接返回 `ENOENT`，消除大量空 `ulock_wake` 的 shard 锁竞争。
+  5. **`metal2vulkan-runtime` 永久性管线创建失败缓存**（[making.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/pipeline/making.rs)，源自 iDroid `#3663`）：在 `Making<K, V>` 中新增 `Entry::Failed(Error)`，仅缓存确定永久性错误（`Unsupported`/`Vulkan`/`Invalid`/`NotImplemented`/`AppleOnly`，排除瞬时 `OutOfMemory`/`DeviceLost`），避免每帧重复编译被驱动永久拒绝的管线。
+  6. **`metal2vulkan-runtime` Command Pool 定期 `RELEASE_RESOURCES` 释放**（[spares.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/spares.rs)，源自 iDroid `#5020`）：每个复用 command pool 累积 `64` 次重用后在 `reset_command_pool` 传入 `VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT`，防止移动端驱动（Arm Mali / Maleoon）在长时间滚动中滞留每-image-view 内存导致宿主 VMA 暴涨。
+- **审计确认 Harmonios 已有（无需重复移植）的 iDroid 同类优化**：
+  - `metal2vulkan-runtime` 新版 `render_target.rs` 已对 `Memoryless` 附件使用 `DontCare::Discarded`（`STORE_OP_DONT_CARE`）；`shader_cache/worker.rs` 已将 pipeline cache 持久化异步化；`vpm_simulator.cpp` 已具备前后台大核绑核与 `setpriority`；`vpm_proc.rs` 已实现 `pid_suspend`/`pid_resume` 进程挂起。
+- **本机单元测试验证结果（尚未部署真机复测 FPS/冷启耗时）**：
+  - C++17 & C++20 [native_sys_path_cache.cpp](file:///Users/oboard/Development/Harmonios/tests/native_sys_path_cache.cpp)：**passed**（0 warnings），[guest_files.cpp](file:///Users/oboard/Development/Harmonios/native/platform/guest_files.cpp) C++17 `-fsyntax-only` 通过。
+  - Rust `harmonios-runtime` `ulock` + `fcntl_ops`：**18 passed, 0 failed**（`0.38s`）。
+  - Rust `metal2vulkan-runtime` `pipeline::making::tests`：**2 passed, 0 failed**（`0.00s`）。
+
 ### 2026-12-27 真实 `iPhone19,4` 虚拟机冷启恢复 **右侧竖向 Dock + `13:20` 状态栏**、`OHNativeWindow` 几何恢复与 WatchOS 洋红块定位（`MRT-AL10` / `v1001543`–`v1001544`）
 
 - **已验证成果（`MRT-AL10` `10.0.0.140:37269`，`v1001544`）**：

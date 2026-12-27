@@ -13,6 +13,7 @@
 #include "mach_receive.h"
 #include "ca_renderer_state.h"
 #include <sched.h>
+#include <sys/mman.h>
 #include <sys/time.h>
 
 namespace hm::probe {
@@ -580,7 +581,35 @@ bool DispatchDarwinTrapCore(StateT &state, void *context, uint32_t instruction, 
             }
         }
         if (fastNum == 75 && state.regs[2] <= 10) {
-            // madvise(addr, len, MADV_NORMAL..MADV_PAGEOUT): advisory no-op.
+            // madvise(addr, len, MADV_NORMAL..MADV_PAGEOUT):
+            // Honor Darwin read-ahead / access-pattern hints (MADV_NORMAL=0,
+            // MADV_RANDOM=1, MADV_SEQUENTIAL=2, MADV_WILLNEED=3) in <=1 MiB
+            // chunks capped at 16 MiB (modeled after iDroid #5198) to reduce
+            // synchronous major page faults during cold app launch and asset
+            // loading, while keeping MADV_DONTNEED..MADV_PAGEOUT as safe no-ops.
+            const uint64_t addr = state.regs[0];
+            const uint64_t len = state.regs[1];
+            const uint64_t advice = state.regs[2];
+            if (advice <= 3 && addr != 0 && len != 0) {
+                int hostAdvice = MADV_NORMAL;
+                if (advice == 1) hostAdvice = MADV_RANDOM;
+                else if (advice == 2) hostAdvice = MADV_SEQUENTIAL;
+                else if (advice == 3) hostAdvice = MADV_WILLNEED;
+
+                constexpr uint64_t kPageSize = 4096;
+                constexpr uint64_t kChunkBytes = 1024ULL * 1024ULL;
+                constexpr uint64_t kMaxBytes = 16ULL * 1024ULL * 1024ULL;
+                const uint64_t alignedStart = addr & ~(kPageSize - 1ULL);
+                const uint64_t delta = addr - alignedStart;
+                uint64_t total = (len > kMaxBytes) ? kMaxBytes : len;
+                total = (total + delta + kPageSize - 1ULL) & ~(kPageSize - 1ULL);
+                if (total > kMaxBytes) total = kMaxBytes;
+                for (uint64_t off = 0; off < total; off += kChunkBytes) {
+                    const uint64_t chunk = (total - off > kChunkBytes) ? kChunkBytes : (total - off);
+                    (void)madvise(reinterpret_cast<void *>(alignedStart + off),
+                                  static_cast<size_t>(chunk), hostAdvice);
+                }
+            }
             recordSyscallPerf(fastNum, true, 0, 0, 0);
             state.regs[0] = 0;
             state.pstate &= ~(1ULL << 29);

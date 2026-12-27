@@ -1,5 +1,6 @@
 #include "guest_files.h"
 #include "rootfs_pack.h"
+#include "sys_path_cache.h"
 #include "city_info_db.h"
 #include "cache_image.h"
 #include "darwin_errno.h"
@@ -999,6 +1000,18 @@ uint32_t ResolveSimPathRoot(std::string root, std::string_view guestPath,
     while (root.size() > 1 && root.back() == '/') root.pop_back();
 
     out = SimResolvedPath {};
+    // Lock-free direct-mapped cache for immutable iOS system prefixes
+    // (/System, /usr, /bin, /sbin), modeled after iDroid #5179.
+    // Avoids host lstat() syscalls on repeated framework/bundle probes.
+    if (guestPath.size() > 1 && guestPath[0] == '/') {
+        std::string_view lookupGuest = guestPath;
+        if (lookupGuest.size() > 1 && lookupGuest.back() == '/') {
+            lookupGuest.remove_suffix(1);
+        }
+        if (hm::GlobalSysPathCache().Lookup(root, lookupGuest, out.hostPath, out.canonicalGuest)) {
+            return 0;
+        }
+    }
     // Fast path: for clean absolute paths under canonical non-symlink prefixes
     // (/System/Library/, /private/, /usr/, /Applications/), a single lstat()
     // verifies that no ancestor is a HostBind or virtual symlink (which would
@@ -1030,6 +1043,7 @@ uint32_t ResolveSimPathRoot(std::string root, std::string_view guestPath,
                 if (out.canonicalGuest.size() > 1 && out.canonicalGuest.back() == '/') {
                     out.canonicalGuest.pop_back();
                 }
+                hm::GlobalSysPathCache().Store(root, out.canonicalGuest, out.hostPath);
                 return 0;
             }
         }
@@ -1794,6 +1808,7 @@ extern "C" uint32_t hm_guest_file_mutate(const void *context, uint32_t operation
         if (srcResolved.kind != SimResolvedPath::Kind::Normal) return 13;
         if (IsSimReadOnlyGuestPath(srcResolved.canonicalGuest)) return 30; // EROFS
         if (operation == 33) return 0;
+        hm::GlobalSysPathCache().InvalidateIfCacheable(srcResolved.canonicalGuest);
         if (operation == 136) {
             mode_t m = static_cast<mode_t>(argument & 07777U);
             if ((m & 0700) == 0) m |= 0700;
@@ -1824,6 +1839,7 @@ extern "C" uint32_t hm_guest_file_mutate(const void *context, uint32_t operation
             if (const uint32_t dErr = ResolveSimPath(image, destination, false, dstResolved)) return dErr;
             if (dstResolved.kind != SimResolvedPath::Kind::Normal) return 13;
             if (IsSimReadOnlyGuestPath(dstResolved.canonicalGuest)) return 30;
+            hm::GlobalSysPathCache().InvalidateIfCacheable(dstResolved.canonicalGuest);
             if (argument & 0x2U) {
 #ifdef SYS_renameat2
                 if (syscall(SYS_renameat2, AT_FDCWD, srcResolved.hostPath.c_str(),
