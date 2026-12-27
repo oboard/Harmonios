@@ -514,13 +514,24 @@ impl NativeCfprefsdEngine {
     }
 
     fn encode_read_reply_dict(out: &mut Vec<u8>, values: &plist::Dictionary) {
+        let mut bplist = Vec::new();
+        let _ = plist::to_writer_binary(&mut bplist, &plist::Value::Dictionary(values.clone()));
         Self::push_u32(out, XPC_TYPE_DICTIONARY);
         let len_pos = out.len();
         Self::push_u32(out, 0);
         let content_start = out.len();
-        Self::push_u32(out, 1); // 1 entry: CFPreferencesCurrentApplicationValues
-        Self::push_key(out, b"CFPreferencesCurrentApplicationValues");
-        Self::encode_plist_dict(out, values, 1);
+        if bplist.is_empty() {
+            Self::push_u32(out, 0);
+        } else {
+            Self::push_u32(out, 1); // 1 entry: CFPreferencesPropertyList (binary plist)
+            Self::push_key(out, b"CFPreferencesPropertyList");
+            Self::push_u32(out, XPC_TYPE_DATA);
+            Self::push_u32(out, bplist.len() as u32);
+            out.extend_from_slice(&bplist);
+            while !out.len().is_multiple_of(4) {
+                out.push(0);
+            }
+        }
         let body_len = (out.len() - content_start) as u32;
         out[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
     }
@@ -906,12 +917,16 @@ mod tests {
             .handle_message(Some(&rbuf[24..rlen]), 0x103)
             .expect("read reply");
         let root = XpcDecoder::parse_root(&reply[24..]).expect("xpc root");
-        let values =
-            XpcDecoder::dictionary_get(root, b"CFPreferencesCurrentApplicationValues").unwrap();
+        let bplist = XpcDecoder::data(
+            XpcDecoder::dictionary_get(root, b"CFPreferencesPropertyList").unwrap(),
+        )
+        .unwrap();
+        let values = plist::from_bytes::<plist::Value>(bplist)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
         assert_eq!(
-            XpcDecoder::bool_val(
-                XpcDecoder::dictionary_get(values, b"SBShowBatteryPercentage").unwrap()
-            ),
+            values.get("SBShowBatteryPercentage").and_then(|v| v.as_boolean()),
             Some(true)
         );
 
@@ -1027,9 +1042,15 @@ mod tests {
             false,
         );
         let root1 = XpcDecoder::parse_root(&reply1[24..]).unwrap();
-        let vals1 =
-            XpcDecoder::dictionary_get(root1, b"CFPreferencesCurrentApplicationValues").unwrap();
-        assert_eq!(vals1.count, 0);
+        let b1 = XpcDecoder::data(
+            XpcDecoder::dictionary_get(root1, b"CFPreferencesPropertyList").unwrap(),
+        )
+        .unwrap();
+        let vals1 = plist::from_bytes::<plist::Value>(b1)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(vals1.len(), 0);
 
         // 2. Write `SetupDone = true` externally (simulating `vpm_seed`).
         let prefs_dir = dir.join("private/var/mobile/Library/Preferences");
@@ -1051,12 +1072,15 @@ mod tests {
             false,
         );
         let root2 = XpcDecoder::parse_root(&reply2[24..]).unwrap();
-        let vals2 =
-            XpcDecoder::dictionary_get(root2, b"CFPreferencesCurrentApplicationValues").unwrap();
-        assert_eq!(
-            XpcDecoder::bool_val(XpcDecoder::dictionary_get(vals2, b"SetupDone").unwrap()),
-            Some(true)
-        );
+        let b2 = XpcDecoder::data(
+            XpcDecoder::dictionary_get(root2, b"CFPreferencesPropertyList").unwrap(),
+        )
+        .unwrap();
+        let vals2 = plist::from_bytes::<plist::Value>(b2)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(vals2.get("SetupDone").and_then(|v| v.as_boolean()), Some(true));
 
         // 4. External update adding a new key must also invalidate cache.
         let mut buddy2 = plist::Dictionary::new();
@@ -1074,12 +1098,15 @@ mod tests {
             false,
         );
         let root3 = XpcDecoder::parse_root(&reply3[24..]).unwrap();
-        let vals3 =
-            XpcDecoder::dictionary_get(root3, b"CFPreferencesCurrentApplicationValues").unwrap();
-        assert_eq!(
-            XpcDecoder::string(XpcDecoder::dictionary_get(vals3, b"Language").unwrap()),
-            Some("zh-Hans-CN")
-        );
+        let b3 = XpcDecoder::data(
+            XpcDecoder::dictionary_get(root3, b"CFPreferencesPropertyList").unwrap(),
+        )
+        .unwrap();
+        let vals3 = plist::from_bytes::<plist::Value>(b3)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(vals3.get("Language").and_then(|v| v.as_string()), Some("zh-Hans-CN"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1115,13 +1142,16 @@ mod tests {
             false,
         );
         let root = XpcDecoder::parse_root(&reply[24..]).unwrap();
-        let vals =
-            XpcDecoder::dictionary_get(root, b"CFPreferencesCurrentApplicationValues").unwrap();
-        assert_eq!(
-            XpcDecoder::int64(XpcDecoder::dictionary_get(vals, b"HostValue").unwrap()),
-            Some(42)
-        );
-        assert!(XpcDecoder::dictionary_get(vals, b"Wrong").is_none());
+        let b = XpcDecoder::data(
+            XpcDecoder::dictionary_get(root, b"CFPreferencesPropertyList").unwrap(),
+        )
+        .unwrap();
+        let vals = plist::from_bytes::<plist::Value>(b)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(vals.get("HostValue").and_then(|v| v.as_signed_integer()), Some(42));
+        assert!(vals.get("Wrong").is_none());
 
         // Write with explicit host UUID writes under ByHost/<domain>.<host>.plist.
         let mut wbuf = [0u8; 512];
@@ -1176,16 +1206,16 @@ mod tests {
             false,
         );
         let root = XpcDecoder::parse_root(&reply[24..]).unwrap();
-        let vals =
-            XpcDecoder::dictionary_get(root, b"CFPreferencesCurrentApplicationValues").unwrap();
-        assert_eq!(
-            XpcDecoder::string(XpcDecoder::dictionary_get(vals, b"UserKey").unwrap()),
-            Some("ok")
-        );
-        assert_eq!(
-            XpcDecoder::bool_val(XpcDecoder::dictionary_get(vals, b"SBDontLockEver").unwrap()),
-            Some(true)
-        );
+        let b = XpcDecoder::data(
+            XpcDecoder::dictionary_get(root, b"CFPreferencesPropertyList").unwrap(),
+        )
+        .unwrap();
+        let vals = plist::from_bytes::<plist::Value>(b)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(vals.get("UserKey").and_then(|v| v.as_string()), Some("ok"));
+        assert_eq!(vals.get("SBDontLockEver").and_then(|v| v.as_boolean()), Some(true));
 
         // Managed-only read returns only managed keys.
         let mreply = read_domain_values(
@@ -1197,13 +1227,16 @@ mod tests {
             true,
         );
         let mroot = XpcDecoder::parse_root(&mreply[24..]).unwrap();
-        let mvals =
-            XpcDecoder::dictionary_get(mroot, b"CFPreferencesCurrentApplicationValues").unwrap();
-        assert!(XpcDecoder::dictionary_get(mvals, b"UserKey").is_none());
-        assert_eq!(
-            XpcDecoder::bool_val(XpcDecoder::dictionary_get(mvals, b"SBDontLockEver").unwrap()),
-            Some(true)
-        );
+        let mb = XpcDecoder::data(
+            XpcDecoder::dictionary_get(mroot, b"CFPreferencesPropertyList").unwrap(),
+        )
+        .unwrap();
+        let mvals = plist::from_bytes::<plist::Value>(mb)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert!(mvals.get("UserKey").is_none());
+        assert_eq!(mvals.get("SBDontLockEver").and_then(|v| v.as_boolean()), Some(true));
 
         // Container lookup with `/var/...` falls back to `/private/var/...`.
         let mut app_dict = plist::Dictionary::new();
@@ -1220,12 +1253,15 @@ mod tests {
             false,
         );
         let croot = XpcDecoder::parse_root(&creply[24..]).unwrap();
-        let cvals =
-            XpcDecoder::dictionary_get(croot, b"CFPreferencesCurrentApplicationValues").unwrap();
-        assert_eq!(
-            XpcDecoder::string(XpcDecoder::dictionary_get(cvals, b"Token").unwrap()),
-            Some("abc")
-        );
+        let cb = XpcDecoder::data(
+            XpcDecoder::dictionary_get(croot, b"CFPreferencesPropertyList").unwrap(),
+        )
+        .unwrap();
+        let cvals = plist::from_bytes::<plist::Value>(cb)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(cvals.get("Token").and_then(|v| v.as_string()), Some("abc"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

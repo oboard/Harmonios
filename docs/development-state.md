@@ -1,3 +1,21 @@
+### 2026-12-27 `v1001558` Rust `cfprefsd` 正式打通并默认开启（`CFPreferencesPropertyList` binary plist 协议对齐）
+
+- **根因定位（`v1001557` 实机抓包）**：在 `mach_hub.rs` 采样真实 iOS 27.3 `cfprefsd -> SpringBoard` XPC 回复确认，系统返回键名并非 `CFPreferencesCurrentApplicationValues`（`0xf000` 字典），而是 **`CFPreferencesPropertyList` = `0x8000`（`XPC_TYPE_DATA`，binary plist 字节流）**（另附可选 `CFPreferencesShmem{Name,Index,State}`）。
+- **改动**：
+  1. [cfprefsd.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/cfprefsd.rs#L516-L536)：`encode_read_reply_dict` 改为 `plist::to_writer_binary` 序列化后写入 `CFPreferencesPropertyList`（`XPC_TYPE_DATA`），同步更新全部单元测试（**6/6 passed**）。
+  2. [mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs#L4509-L4524)：保留 `pre_ool_payloads` 回退，移除临时抓包日志。
+  3. [profile.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/profile.rs#L67-L74)：将 `cfprefsd` 设为 `default_enabled: true`。
+- **真机验证（`MRT-AL10` / `iPhone Duo` / `v1001558` / PID `14069`）**：
+  - `ps` 确认 **`/usr/sbin/cfprefsd` 已完全消失**，由 Rust 原生服务接管；
+  - **零 `Setup.app`、零 `purplebuddy`、零 `voicedial` 崩溃**，截图确认完整简体中文桌面、右侧 Dock 与 3D 外壳正常渲染；
+  - `BOOT_READY 24.489s`；启动期 `SimMemStats#2`：`procs=32 thr=348 VmRSS=3220MB(anon=395) VmSwap=113MB MemAvail=2588MB vmas=22805`；
+  - 全部 9 个壁纸/小组件宿主与扩展（`PosterBoard`、`WidgetRenderer_Default`、`MercuryPosterExtension` 等）均成功启动常驻（未再被 `pressure-cold-ui` 误杀），后续需进一步排查其画面仍为空白/白色的 XPC 渲染链路。
+
+### 2026-12-27 `v1001555`/`v1001556` 真机定位 Rust `cfprefsd` 根因与 OOL 回退修复
+
+- **已修复并保留（[mach_hub.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach_hub.rs)）**：`NativeServiceKind::Cfprefsd` 补齐 `pre_ool_payloads` 回退（与 `Containermanagerd` 一致）。`v1001555` 将 `BOOT_READY` 从 `35.6s` 压到 **`26.2s`**、`SimPipeline createUs=63.5ms maxUs=12.4ms driverHits=140/140`、`v1001556` **`BOOT_READY 24.3s`**（`anon=661–703MB`）。
+- **`Setup.app` 根因已 100% 缩小（待抓真实 `cfprefsd` 回复格式对照）**：`v1001556` `[native-cfprefsd]` 实机 `hilog` 显示 `op=1 domain="com.apple.purplebuddy"` **已正确命中 `private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist` 并读取 `keys=11`**（`managed=true` 返 `keys=0`，`managed=false` 返 `keys=11`）。因此问题不在路径查找，而在 `encode_read_reply_dict` 的 XPC 回复协议/键名（当前写死 `CFPreferencesCurrentApplicationValues`，与真实 iOS 27 `CoreFoundation` 回复不匹配）；临时诊断日志已清理，`default_enabled` 保持 `false`。
+
 ### 2026-12-27 `v1001553`/`v1001554` 真机 A/B 验证 Rust `notifyd`/`cfprefsd` 与壁纸/小组件驱逐保护
 
 - **壁纸/小组件驱逐保护（[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp#L3491-L3504)）**：
