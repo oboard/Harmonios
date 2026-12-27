@@ -3183,7 +3183,11 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         ".launchd.compiled_only_v80"
     });
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
-    let native_profile = crate::services::profile::enabled_profile_summary();
+    let mut native_profile = crate::services::profile::enabled_profile_summary();
+    if super::sysctl::is_watchos() {
+        // Re-prune existing Watch instances from launchd.plist.orig.
+        native_profile.push_str(";watch_nfc=off");
+    }
     let stamp_expected = format!(
         "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};native={}\n",
         targets_arr.len(),
@@ -3563,6 +3567,9 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
                     "com.apple.healthlited",
                     "com.apple.locationd",
                     "com.apple.passd",
+                    // With nfcd and passd absent, the Watch wallet companion repeatedly
+                    // traps and restarts when Carousel handles the side button.
+                    "com.apple.nanopassd",
                     "com.apple.CommCenterGizmo",
                 ];
                 let bt_missing_firmware = label == "com.apple.bluetoothd"

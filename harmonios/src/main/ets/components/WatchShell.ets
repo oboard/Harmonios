@@ -44,6 +44,16 @@ export struct WatchShell {
     this.stopCrownCoasting();
     this.clearCrownHoldTimer();
     this.clearCrownReleaseTimer();
+    if (this.crownPressed) {
+      this.setCrownPressed(false);
+    }
+    if (this.sideBtnPressed) {
+      this.sideBtnPressed = false;
+      this.onButtonEvent(0x0C, 0x30, false);
+    }
+    this.crownHeld = false;
+    this.crownTurning = false;
+    this.crownLastTapUpMs = 0;
   }
 
   private stopCrownCoasting(): void {
@@ -108,10 +118,12 @@ export struct WatchShell {
   }
 
   private handleCrownTouch(event: TouchEvent): void {
-    if (!event.touches || event.touches.length === 0) {
+    // The last finger can already have left touches on Up or Cancel.
+    const touch = event.touches[0] ?? event.changedTouches[0];
+    if (!touch && (event.type === TouchType.Down || event.type === TouchType.Move)) {
       return;
     }
-    const y = event.touches[0].windowY;
+    const y = touch ? touch.windowY : this.crownLastY;
     const now = Date.now();
     if (event.type === TouchType.Down) {
       this.stopCrownCoasting();
@@ -166,7 +178,15 @@ export struct WatchShell {
         this.crownVelocity = (dy * 1000.0) / dt;
         this.turnCrown(dy);
       }
-    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+    } else if (event.type === TouchType.Cancel) {
+      this.clearCrownHoldTimer();
+      this.crownLastTapUpMs = 0;
+      this.crownTurning = false;
+      this.crownHeld = false;
+      if (this.crownPressed) {
+        this.setCrownPressed(false);
+      }
+    } else if (event.type === TouchType.Up) {
       const pendingDelayedPress = this.crownHoldTimer !== -1 && this.crownHeld;
       this.clearCrownHoldTimer();
       if (this.crownHeld) {
@@ -295,7 +315,7 @@ export struct WatchShell {
           }
 
           // Aluminum Case + Digital Crown + Side Button
-          Row({ space: 0 }) {
+          Stack({ alignContent: Alignment.Center }) {
             Stack({ alignContent: Alignment.Center }) {
               // Subtle 3D case depth shadow plate
               Column()
@@ -397,7 +417,11 @@ export struct WatchShell {
             .height(335)
             .justifyContent(FlexAlign.Center)
             .alignItems(HorizontalAlign.Start)
+            // Keep the 42vp button column out of the case/band centering calculation.
+            .translate({ x: 282 / 2 + (44 - 2) / 2 })
           }
+          .width('100%')
+          .height(337)
           .zIndex(2)
 
           // Lower Curved Sport Band with Pin-and-Tuck Holes
