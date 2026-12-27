@@ -1,3 +1,16 @@
+### 2026-12-27 `v1001566` `iPhone Duo` 展开态比例 1:1 与闭合/半折/展开实机验证
+
+- **改动（[DuoShell.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/components/DuoShell.ets)）**：
+  - `openFit` 改为按 `this.frameLandscape` 动态匹配 `display=1` 实际方向（`2007×2853` 竖屏 / `2853×2007` 横屏），彻底消除展开态画面被横向拉宽的问题；
+  - `duoStage` 内层 `XComponent` 宽度移除 `!this.frameLandscape` 限制，展开时始终铺满双半屏（零左半屏黑边）；
+  - 配合 `3588d6b7` 去掉提前强制上报横屏的 `effective_landscape` 覆盖。
+- **真机验证（`MRT-AL10` / `iPhone19,4` / `v1001566` / PID `31802`）**：
+  - `Loaded saved Duo posture=2`、`BOOT_READY 28.515s`（`frames=33`）、宿主保持竖屏 `1272×2860`；
+  - **展开 `180°`**：1:1 比例清晰显示（圆形 Dock 图标、顶部 `22:26` 状态栏、无拉宽、无左半屏黑边）；
+  - **半折 `90°`**：书本折痕阴影居中自然分屏；
+  - **闭合 `0°` → 重新展开 `180°`**：全程无崩溃、无卡菊花；
+  - **待续项**：`display=0` 与 `display=1` 热切换时，若目标面板处于静止状态未发出新 `SwapEnd`，画面仍停留于上一面板的末帧——下一步在 `iokit_sim.rs` 按 `display` 缓存末帧并在切换时立即重绘。
+
 ### 2026-12-27 `v1001565` `iPhone Duo` 真双屏 (`disp0`+`dispsec`) 与内屏全屏激活（零左半屏黑边）
 
 - **根因定位（`v1001562`–`v1001564` 真机验证）**：

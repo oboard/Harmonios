@@ -66,8 +66,12 @@ export struct DuoShell {
     const fitH = Math.max(140, stageH - bezelW * 2 - (this.showBezel ? 8 : 0));
 
     // Both folded and unfolded states use contain box fit inside the stage.
+    // Match the unfolded chassis aspect ratio to the guest inner frame orientation
+    // so a portrait 2007x2853 inner framebuffer is never stretched across a 2853x2007 box.
     const closedFit = computeDuoViewport(fitW, fitH, DUO_OUTER_DISPLAY.width, DUO_OUTER_DISPLAY.height);
-    const openFit = computeDuoViewport(fitW, fitH, DUO_INNER_DISPLAY.width, DUO_INNER_DISPLAY.height);
+    const openW = this.frameLandscape ? DUO_INNER_DISPLAY.width : DUO_INNER_DISPLAY.height;
+    const openH = this.frameLandscape ? DUO_INNER_DISPLAY.height : DUO_INNER_DISPLAY.width;
+    const openFit = computeDuoViewport(fitW, fitH, openW, openH);
 
     // Drive ALL visual geometry strictly from the continuous angle [0, 180]
     // so there is NEVER a discrete jump at the 30° posture threshold.
@@ -214,7 +218,7 @@ export struct DuoShell {
           .height('100%')
           .hitTestBehavior(HitTestMode.None)
         }
-        .width(this.hingeAngle <= 1 || !this.frameLandscape
+        .width(this.hingeAngle <= 1
           ? this.computeLayout().baseW
           : this.computeLayout().baseW * 2)
         .height(this.computeLayout().baseH)
