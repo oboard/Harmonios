@@ -39,6 +39,8 @@ const BOOT_CORE_EXE_SUBSTRS: &[&str] = &[
     "/launchd",
     "SpringBoard",
     "Carousel",
+    "PineBoard",
+    "BreadBoard",
     "backboardd",
     "assistivetouchd",
     "AssistiveTouch.app/",
@@ -69,6 +71,8 @@ const BOOT_CORE_EXE_SUBSTRS: &[&str] = &[
 const BOOT_CORE_ARG1_SUBSTRS: &[&str] = &[
     "SpringBoard",
     "Carousel",
+    "PineBoard",
+    "BreadBoard",
     "backboardd",
     "runningboardd",
     "UIKitApplication:",
@@ -125,7 +129,7 @@ pub fn classify_process(
     if basename == "xpcproxy" {
         f |= PROF_XPC_PROXY;
     }
-    if matches!(basename, "SpringBoard" | "Carousel") {
+    if matches!(basename, "SpringBoard" | "Carousel" | "PineBoard" | "BreadBoard") {
         f |= PROF_SPRINGBOARD;
     }
     if basename == "backboardd" {
@@ -310,6 +314,11 @@ mod tests {
         assert_eq!(sb & PROF_USER_APP, 0);
         assert_eq!(compute_worker_count(sb, false, false), 24);
 
+        for board in ["PineBoard", "BreadBoard"] {
+            let exe = format!("/System/Library/CoreServices/{board}.app/{board}");
+            assert_eq!(classify_process(&exe, "", 44, false, false), sb);
+        }
+
         let icon = classify_process("/System/Library/CoreServices/iconservicesagent", "", 40, false, false);
         assert_ne!(icon & PROF_DISABLE_ICON_GLASS, 0);
         assert_ne!(icon & PROF_IDLE_KIT_TRIGGER, 0);
@@ -319,7 +328,7 @@ mod tests {
         assert_ne!(app & PROF_USER_APP, 0);
         assert_ne!(app & PROF_FOREGROUND_APP, 0);
         assert_ne!(app & PROF_NEEDS_METAL_DEVICE, 0);
-        assert_eq!(compute_worker_count(app, false, false), 12);
+        assert_eq!(compute_worker_count(app, false, false), 32);
 
         let proxy = classify_process("/usr/libexec/xpcproxy", "com.apple.liveactivitiesd", 12, false, false);
         assert_ne!(proxy & PROF_XPC_PROXY, 0);
@@ -333,7 +342,7 @@ mod tests {
 
     #[test]
     fn xpcproxy_springboard_respawn_is_foreground_priority() {
-        for arg1 in ["com.apple.SpringBoard", "com.apple.backboardd", "com.apple.Carousel", "com.apple.assistivetouchd"] {
+        for arg1 in ["com.apple.SpringBoard", "com.apple.backboardd", "com.apple.Carousel", "com.apple.PineBoard", "com.apple.BreadBoard", "com.apple.assistivetouchd"] {
             let f = classify_process("/usr/libexec/xpcproxy", arg1, 95, false, false);
             assert_ne!(f & PROF_XPC_PROXY, 0);
             assert_ne!(f & PROF_BOOT_CORE_SERVICE, 0);

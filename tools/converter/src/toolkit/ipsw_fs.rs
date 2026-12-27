@@ -2663,6 +2663,20 @@ pub fn verify_ipsw_integrity(ipsw_path: &Path) -> Result<()> {
     Ok(())
 }
 
+// HomeView restores may list the wall model before the tabletop model.
+// Use the same identity for the system image and the device tree.
+fn preferred_identity(dict: &plist::Dictionary) -> Option<&plist::Dictionary> {
+    let ids = dict.get("BuildIdentities")?.as_array()?;
+    let mut identities = ids.iter().filter_map(plist::Value::as_dictionary);
+    let first = identities.clone().next()?;
+    identities.find(|id| {
+        id.get("Info").and_then(plist::Value::as_dictionary)
+            .and_then(|info| info.get("DeviceClass"))
+            .and_then(plist::Value::as_string)
+            .is_some_and(|board| board.eq_ignore_ascii_case("j490ap"))
+    }).or(Some(first))
+}
+
 /// Inspect a local `.ipsw` ZIP file without extracting it to disk.
 pub fn inspect_ipsw(path: &Path) -> Result<IpswSummary> {
     let file = File::open(path).map_err(|e| format!("open IPSW {}: {e}", path.display()))?;
@@ -2704,12 +2718,7 @@ pub fn inspect_ipsw(path: &Path) -> Result<IpswSummary> {
                     .and_then(plist::Value::as_string)
                     .unwrap_or("")
                     .to_string();
-                if let Some(ident) = dict
-                    .get("BuildIdentities")
-                    .and_then(plist::Value::as_array)
-                    .and_then(|a| a.first())
-                    .and_then(plist::Value::as_dictionary)
-                {
+                if let Some(ident) = preferred_identity(dict) {
                     if let Some(manifest) = ident.get("Manifest").and_then(plist::Value::as_dictionary)
                     {
                         let pick_path = |key: &str| -> Option<String> {

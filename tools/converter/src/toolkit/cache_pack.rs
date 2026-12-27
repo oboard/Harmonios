@@ -357,8 +357,8 @@ fn initial_image_queue(
 }
 pub fn audit_full(primary: &Path) -> Result<Value> {
     let c = cache::load(primary)?;
-    if !matches!(c.platform, 2 | 4) || c.os_version < 27 << 16 {
-        return Err("expected iOS/watchOS 27+ device cache".into());
+    if !harmonios_format::macho::is_guest_platform(c.platform) || c.os_version < 27 << 16 {
+        return Err("expected iOS/tvOS/watchOS 27+ device cache".into());
     }
     let mut failures = Vec::new();
     let mut code_sections = 0usize;
@@ -1025,8 +1025,8 @@ pub fn pack(
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let out = out.canonicalize().map_err(|e| e.to_string())?;
     let c = cache::load(primary)?;
-    if !matches!(c.platform, 2 | 4) || c.os_version < 27 << 16 {
-        return Err("expected iOS/watchOS 27+ device cache".into());
+    if !harmonios_format::macho::is_guest_platform(c.platform) || c.os_version < 27 << 16 {
+        return Err("expected iOS/tvOS/watchOS 27+ device cache".into());
     }
     let demand = if let Some(p) = config {
         json(p)?
@@ -1960,8 +1960,8 @@ pub const STANDARD_APP_IMAGES: [&str; 21] = [
 /// so every HSP stays safely below the 4 GiB ZIP32 / `hapsigner` limit.
 pub fn derive_standard_demand(primary: &Path, overrides: Option<&Value>) -> Result<Value> {
     let c = cache::load(primary)?;
-    if !matches!(c.platform, 2 | 4) || c.os_version < 27 << 16 {
-        return Err("expected iOS/watchOS 27+ device cache".into());
+    if !harmonios_format::macho::is_guest_platform(c.platform) || c.os_version < 27 << 16 {
+        return Err("expected iOS/tvOS/watchOS 27+ device cache".into());
     }
     let mut seen: std::collections::HashSet<&str> =
         std::collections::HashSet::with_capacity(c.images.len());

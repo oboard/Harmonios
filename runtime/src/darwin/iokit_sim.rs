@@ -4,6 +4,7 @@
 //!
 //! 100% Pure Rust. Zero Go, Zero Python.
 
+use harmonios_format::iokit_registry::TvGuest;
 use super::{Process, TrapFrame};
 use crate::darwin::abi::{KernReturn, MachMsgReturn, ARM64_PAGE_MASK};
 use crate::iokit_registry::{
@@ -566,6 +567,9 @@ pub fn set_display_render_tier(tier: RenderScaleTier) {
 
 /// Query the active render resolution scale factor (`0.40..=1.00`).
 pub fn display_render_scale() -> f32 {
+    if super::sysctl::tv_guest().is_some() {
+        return 1.0;
+    }
     ensure_render_scale_from_env();
     let bits = RENDER_SCALE_BITS.load(Ordering::Acquire);
     if bits != 0 {
@@ -621,6 +625,8 @@ pub(crate) fn device_profile_for_machine(machine: &str) -> (&'static [u8], u32, 
         "iPad14,8" => (b"iPad Air 11-inch (M2)\0", 2360, None, b"pad\0"),
         "iPad16,1" => (b"iPad mini (A17 Pro)\0", 2266, None, b"pad\0"),
         "iPad13,18" => (b"iPad (10th gen)\0", 2360, None, b"pad\0"),
+        "AppleTV14,1" => (b"Apple TV 4K\0", 2160, None, b"tv\0"),
+        "HomeAccessory17,1" => (b"Apple HomeView\0", 1088, None, b"home\0"),
         "Watch7,1" | "Watch7,3" => (b"Apple Watch Series 9\0", 430, None, b"watch\0"),
         "Watch7,2" | "Watch7,4" => (b"Apple Watch Series 9\0", 484, None, b"watch\0"),
         "Watch7,5" => (b"Apple Watch Ultra 2\0", 502, None, b"watch\0"),
@@ -1131,17 +1137,18 @@ pub fn unregister_shared_event(pid: u32, port: u32, event_id: u64) {
 pub fn parse_swap_end_events(pid: u32, inband: &[u8]) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
     let mut waits = Vec::new();
     let mut signals = Vec::new();
-    if inband.len() < 0x2d0 {
+    let delta = tv_swap_delta(super::sysctl::tv_guest(), inband.len());
+    if inband.len() < 0x2d0 + delta {
         return (waits, signals);
     }
     for slot in 0..5usize {
         let wait_port = u32::from_le_bytes(
-            inband[0x2a8 + 4 * slot..0x2a8 + 4 * slot + 4]
+            inband[0x2a8 + delta + 4 * slot..0x2a8 + delta + 4 * slot + 4]
                 .try_into()
                 .unwrap(),
         );
         let sig_port = u32::from_le_bytes(
-            inband[0x2bc + 4 * slot..0x2bc + 4 * slot + 4]
+            inband[0x2bc + delta + 4 * slot..0x2bc + delta + 4 * slot + 4]
                 .try_into()
                 .unwrap(),
         );
@@ -1513,6 +1520,13 @@ fn ensure_registry_loaded() {
     }
 
     post_process_registry(&mut reg);
+    if super::sysctl::tv_guest() == Some(TvGuest::HomeView) {
+        if let Some(bytes) = reg.ios_root.as_ref().and_then(|root| std::fs::read(root.join(USER_VOLUME_LABEL)).ok()) {
+            if let Some(label) = homeview_label(&bytes) {
+                set_homeview_label(&mut reg, label);
+            }
+        }
+    }
     reg.loaded = true;
 }
 
@@ -2046,6 +2060,9 @@ fn post_process_registry(reg: &mut SimRegistry) {
                 let mut m_bytes = machine.as_bytes().to_vec();
                 m_bytes.push(0);
                 dict_set(d, "model", OsValue::data(m_bytes));
+                if TvGuest::from_model(&machine).is_some() {
+                    continue; // Keep the board list supplied by the device tree.
+                }
                 let mut compat = Vec::new();
                 compat.extend_from_slice(machine.as_bytes());
                 compat.push(0);
@@ -2058,9 +2075,14 @@ fn post_process_registry(reg: &mut SimRegistry) {
         if entry_from_path(reg, "IODeviceTree:/product").is_none() {
             let machine = crate::darwin::sysctl::current_machine();
             let (marketing, subtype, island_loc, idiom) = device_profile_for_machine(&machine);
+            let product: &[u8] = if TvGuest::from_model(&machine).is_some() {
+                marketing
+            } else {
+                b"iPhone\0"
+            };
             let mut prod_props = vec![
-                ("product-name", OsValue::data(b"iPhone\0".to_vec())),
-                ("product-description", OsValue::data(b"iPhone\0".to_vec())),
+                ("product-name", OsValue::data(product.to_vec())),
+                ("product-description", OsValue::data(product.to_vec())),
                 ("marketing-name", OsValue::data(marketing.to_vec())),
                 ("artwork-device-idiom", OsValue::data(idiom.to_vec())),
                 (
@@ -2553,7 +2575,25 @@ fn add_virtual_services(reg: &mut SimRegistry) {
         });
         reg.nodes[platform].children.push(idx);
     }
-    if !has_hid_usage(reg, USAGE_PAGE_DIGITIZER, USAGE_TOUCH_SCREEN) {
+    let tv = super::sysctl::tv_guest();
+    if tv == Some(TvGuest::AppleTv) {
+        // A fallback phone registry may already contain a digitizer.
+        for node in &mut reg.nodes {
+            if node.cls == "IOHIDEventDriver" && node.name == "touchscreen" {
+                node.planes = 0;
+                node.cls = "IOService".into();
+                node.chain.clear();
+            }
+        }
+        if !has_hid_usage(reg, 1, 6) {
+            top += 1;
+            let idx = reg.nodes.len();
+            reg.nodes.push(make_hid_event_service_node(
+                top, platform, "keyboard", "Keyboard", 1, 6, false,
+            ));
+            reg.nodes[platform].children.push(idx);
+        }
+    } else if !has_hid_usage(reg, USAGE_PAGE_DIGITIZER, USAGE_TOUCH_SCREEN) {
         top += 1;
         let idx = reg.nodes.len();
         reg.nodes.push(make_hid_event_service_node(
@@ -2581,7 +2621,7 @@ fn add_virtual_services(reg: &mut SimRegistry) {
         ));
         reg.nodes[platform].children.push(idx);
     }
-    if super::sysctl::is_watchos() {
+    if tv.is_some() || super::sysctl::is_watchos() {
         // Strip phone-only motion HID services from pre-built watchOS registries
         // (matching iDroid fwprep/registry.go: a watch only publishes touchscreen + buttons).
         const WATCH_DROP_HID_NAMES: &[&str] = &[
@@ -3502,6 +3542,55 @@ fn overlay_live_battery(props: &OsValue) -> OsValue {
     snap
 }
 
+// In the extended TV SwapEnd payload the layer IDs and event ports
+// move together. The 64-bit event values stay in the fixed prefix.
+fn tv_swap_delta(tv: Option<TvGuest>, len: usize) -> usize {
+    if tv.is_some() && len >= 0xec { 0x40 } else { 0 }
+}
+
+fn homeview_label(bytes: &[u8]) -> Option<&str> {
+    if bytes.len() != 36 || !bytes.iter().enumerate().all(|(i, b)| {
+        if matches!(i, 8 | 13 | 18 | 23) { *b == b'-' } else { b.is_ascii_hexdigit() }
+    }) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()
+}
+
+const USER_VOLUME_LABEL: &str = "private/var/db/.harmonios-user-volume";
+
+fn set_homeview_label(reg: &mut SimRegistry, label: &str) {
+    for node in &mut reg.nodes {
+        if node.cls == "AppleAPFSVolume" && node.name == "Guest" {
+            if let Some(props) = node.props.as_dict_mut() {
+                dict_set(props, "FullName", OsValue::str(label));
+            }
+        }
+    }
+}
+
+// HomeView has one directory-backed user. Serialize creation with the registry
+// lock and retain the name under this VM's writable Data directory.
+fn create_homeview_volume(reg: &mut SimRegistry, request: &[u8]) -> Result<u32, i32> {
+    if request.len() != 504 || !request.starts_with(b"apfsuuid") || request[92] != 0 {
+        return Err(K_IO_RETURN_BAD_ARGUMENT);
+    }
+    let label = homeview_label(&request[56..92]).ok_or(K_IO_RETURN_BAD_ARGUMENT)?;
+    let path = reg.ios_root.as_ref().ok_or(K_IO_RETURN_NOT_FOUND)?.join(USER_VOLUME_LABEL);
+    match std::fs::read(&path) {
+        Ok(old) if old == label.as_bytes() => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(path.parent().unwrap()).map_err(|_| K_IO_RETURN_NO_SPACE)?;
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, label).and_then(|_| std::fs::rename(tmp, path))
+                .map_err(|_| K_IO_RETURN_NO_SPACE)?;
+        }
+        _ => return Err(K_IO_RETURN_NO_SPACE),
+    }
+    set_homeview_label(reg, label);
+    Ok(7)
+}
+
 fn node_props_snapshot(reg: &SimRegistry, idx: usize) -> OsValue {
     if reg.battery_node == Some(idx) {
         overlay_live_battery(&reg.nodes[idx].props)
@@ -4276,7 +4365,9 @@ pub fn inject_hid_button(usage_page: u32, usage: u32, down: bool, time_ns: u64) 
         if usage_page == USAGE_PAGE_TELEPHONY && usage == USAGE_RINGER {
             RINGER_ON.store(down, Ordering::Release);
         }
-        let target_pair = if usage_page == USAGE_PAGE_TELEPHONY && usage == USAGE_RINGER {
+        let target_pair = if usage_page == 0x07 && super::sysctl::tv_guest() == Some(TvGuest::AppleTv) {
+            (1, 6) // Generic Desktop / Keyboard
+        } else if usage_page == USAGE_PAGE_TELEPHONY && usage == USAGE_RINGER {
             (USAGE_PAGE_TELEPHONY, USAGE_TELEPHONY_PHONE)
         } else {
             (USAGE_PAGE_CONSUMER, USAGE_CONSUMER_CONTROL)
@@ -6663,14 +6754,25 @@ fn serve_iokit_request(
                 if out.ret != 0 {
                     return Some(out);
                 }
+            } else if cls == "AppleAPFSContainer" && selector == 0 && inband_out == 4
+                && super::sysctl::tv_guest() == Some(TvGuest::HomeView)
+            {
+                let mut reg = registry_lock().write().unwrap_or_else(|e| e.into_inner());
+                match create_homeview_volume(&mut reg, &inband) {
+                    Ok(index) => obytes[..4].copy_from_slice(&index.to_le_bytes()),
+                    Err(code) => {
+                        out.ret = code;
+                        return Some(out);
+                    }
+                }
             } else if cls == "AppleAPFSContainer"
                 && selector == 9
                 && inband.len() >= 4
                 && inband_out >= 2
             {
                 let idx = u32::from_le_bytes(inband[0..4].try_into().unwrap()) as usize;
-                const ROLES: [u16; 7] = [0x1, 0x40, 0x10, 0x8, 0xC0, 0x100, 0x140];
-                if idx >= ROLES.len() {
+                const ROLES: [u16; 8] = [0x1, 0x40, 0x10, 0x8, 0xC0, 0x100, 0x140, 2];
+                if idx >= ROLES.len() || (idx == 7 && super::sysctl::tv_guest() != Some(TvGuest::HomeView)) {
                     out.ret = K_IO_RETURN_NOT_FOUND;
                     return Some(out);
                 }
@@ -6844,7 +6946,7 @@ fn serve_iokit_request(
                 } else if selector == 5 {
                     static SWAP_END_LOGS: AtomicU32 = AtomicU32::new(0);
                     if inband.len() >= 0xac {
-                        let mut base_off = 0x98usize;
+                        let mut base_off = 0x98 + tv_swap_delta(super::sysctl::tv_guest(), inband.len());
                         let mut swap_id =
                             u32::from_le_bytes(inband[base_off..base_off + 4].try_into().unwrap());
                         let mut layers = [0u32; 4];
@@ -6855,7 +6957,7 @@ fn serve_iokit_request(
                         }
                         // iOS 27.3 (24C69) shifts IOMobileFramebuffer SwapEnd swap_id/layers
                         // by +0x40 (from 0x98 to 0xd8) inside the 2096-byte struct.
-                        if swap_id == 0 && layers == [0; 4] && inband.len() >= 0xec {
+                        if base_off == 0x98 && swap_id == 0 && layers == [0; 4] && inband.len() >= 0xec {
                             let alt_off = 0xd8usize;
                             let alt_swap_id = u32::from_le_bytes(
                                 inband[alt_off..alt_off + 4].try_into().unwrap(),
@@ -8216,6 +8318,34 @@ mod tests {
         surf_table().release_global(base_id);
         surf_table().release_global(overlay_id);
         surf_table().release_global(cpu_only_id);
+    }
+
+    #[test]
+    fn tv_guest_swap_layout_and_display_profiles() {
+        assert_eq!(tv_swap_delta(None, 0x830), 0);
+        for model in ["AppleTV14,1", "HomeAccessory17,1"] {
+            let tv = TvGuest::from_model(model);
+            assert_eq!(tv_swap_delta(tv, 0xac), 0);
+            assert_eq!(tv_swap_delta(tv, 0x830), 0x40);
+            let (w, h, ppi) = harmonios_format::iokit_registry::builtin_panel_for_model(model).unwrap();
+            let metrics = compute_scaled_framebuffer_dims(w, h, ppi, 1.0);
+            assert_eq!((metrics.render_width, metrics.render_height, metrics.display_scale), (w, h, 2));
+        }
+    }
+
+    #[test]
+    fn homeview_volume_validates_and_preserves_persona() {
+        let root = std::env::temp_dir().join(format!("hm-home-volume-{}", std::process::id()));
+        let mut reg = SimRegistry { ios_root: Some(root.clone()), ..Default::default() };
+        let mut req = [0; 504];
+        req[..8].copy_from_slice(b"apfsuuid");
+        assert_eq!(create_homeview_volume(&mut reg, &req), Err(K_IO_RETURN_BAD_ARGUMENT));
+        req[56..92].copy_from_slice(b"abcd1234-1234-1234-abcd-001122334455");
+        assert_eq!(create_homeview_volume(&mut reg, &req), Ok(7));
+        assert_eq!(create_homeview_volume(&mut reg, &req), Ok(7));
+        req[56] = b'0';
+        assert_eq!(create_homeview_volume(&mut reg, &req), Err(K_IO_RETURN_NO_SPACE));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

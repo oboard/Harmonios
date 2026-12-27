@@ -37,6 +37,11 @@
   2. **`MobileSafari` 后续异常**：已越过 `sandbox_extension_consume(NULL)`，后续遇到 `NSInvalidArgumentException: -[NSFileManager createDirectoryAtURL:withIntermediateDirectories:attributes:error:]: URL is nil`。
   3. **watchOS 待修项**：`NavigationStack` 顶部紫色方块高斯模糊渲染与麦克风音频输入。
 
+### 2026-12-27 Apple TV 与 HomeView 实验性支持（仅单元测试）
+
+- [固件准备、操作和复现记录](experiments/2026-12-27-tv-homeview.md)涵盖 AppleTV14,1 的遥控与有线或无线外屏、HomeAccessory17,1 桌面款的方形触控与本地用户卷。独立视频输出要求宿主系统提供第二块可用显示屏，镜像模式保留本机画面。
+- 66 项单元测试通过。另有线程名控制与旧机型身份断言 2 项失败，在未修改的 `dcd32e34` 复现。预连接外屏现在等待本机渲染表面和运行时就绪，避免提前切换失败。未进行真实 OTA 转换、设备启动、视频输出或集成测试。
+
 ### 2026-12-27 iOS 宿主状态栏全量透传、精确 `@2x` 缩放、鸿蒙原生 AssistiveTouch 与安装器细节优化（`MRT-AL10` / `v1001528`）
 
 - **已验证成果（`MRT-AL10` `10.0.0.140:37269`，iOS 27.3 `24C69` + watchOS 27.2 `24S118`）**：

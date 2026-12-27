@@ -114,6 +114,15 @@
         ]
       },
       {
+        "name": "TvOutputAbility",
+        "startWindowIcon": "$media:startIcon",
+        "startWindowBackground": "$color:start_window_background",
+        "srcEntry": "./ets/simulatorability/TvOutputAbility.ets",
+        "exported": false,
+        "launchType": "multiton",
+        "orientation": "landscape"
+      },
+      {
         "name": "HarmoniosSpecifiedAbility",
         "srcEntry": "./ets/specifiedability/HarmoniosSpecifiedAbility.ets",
         "description": "$string:SpecifiedAbility_desc",

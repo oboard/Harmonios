@@ -17,7 +17,7 @@ pub fn inspect(b: &[u8]) -> Result<Value> {
     let m = harmonios_format::macho::parse(b)?;
     if m.file_type != 6
         || !super::macho::is_arm64e_subtype(m.cpu_subtype)
-        || !matches!(m.platform, Some(2) | Some(4))
+        || !m.platform.is_some_and(harmonios_format::macho::is_guest_platform)
         || m.encrypted
         || m.segments.len() != 2
     {

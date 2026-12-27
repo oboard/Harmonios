@@ -386,6 +386,8 @@ pub(crate) fn device_board_for_model(model: &str) -> (&'static str, &'static str
         "iPad14,8" => ("J607AP", "J607"),
         "iPad16,1" => ("J410AP", "J410"),
         "iPad13,18" => ("J271AP", "J271"),
+        "AppleTV14,1" => ("J255AP", "J255"),
+        "HomeAccessory17,1" => ("J490AP", "J490"),
         "Watch7,1" | "Watch7,3" => ("N207sAP", "N207s"),
         "Watch7,2" | "Watch7,4" => ("N208sAP", "N208s"),
         "Watch7,5" => ("N210AP", "N210"),
@@ -457,6 +459,13 @@ pub(crate) fn current_machine() -> String {
     String::from_utf8_lossy(&guard.machine)
         .trim_end_matches('\0')
         .to_string()
+}
+
+pub(crate) fn tv_guest() -> Option<harmonios_format::iokit_registry::TvGuest> {
+    let guard = identity_store().read().unwrap_or_else(|e| e.into_inner());
+    harmonios_format::iokit_registry::TvGuest::from_model(
+        harmonios_format::iokit_registry::cstr_bytes(&guard.machine),
+    )
 }
 
 pub(crate) fn is_watchos() -> bool {
@@ -533,8 +542,15 @@ pub fn load_identity_from_ios_root(ios_root: &Path) {
         id.target_type = b"D74\0".to_vec();
     }
 
+    // Unlike phone presets, TV guests require the matching hardware tree.
+    // A stale installer preference must not turn PineBoard into a phone guest.
+    let fixed_guest = harmonios_format::iokit_registry::TvGuest::from_model(
+        harmonios_format::iokit_registry::cstr_bytes(&id.machine),
+    ).is_some();
+
     // Apply user-selected device model from installer `features.json` if present.
-    if let Ok(raw) = std::fs::read_to_string(&feat_path) {
+    let features = if fixed_guest { None } else { std::fs::read_to_string(&feat_path).ok() };
+    if let Some(raw) = features {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
             if let Some(model) = val
                 .get("deviceModel")
@@ -560,6 +576,7 @@ pub fn load_identity_from_ios_root(ios_root: &Path) {
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
+        .filter(|_| !fixed_guest)
     {
         let (board, target) = device_board_for_model(&model);
         id.machine = cstr_bytes(&model);
@@ -1485,6 +1502,30 @@ mod tests {
             u32::from_le_bytes(memory[512..516].try_into().unwrap()),
             0xda33_d83d
         );
+    }
+
+    #[test]
+    fn tv_guest_identity_uses_firmware_even_with_stale_phone_preferences() {
+        let root = std::env::temp_dir().join(format!("hm-tv-identity-{}", std::process::id()));
+        let dir = root.join("System/Library/Caches/harmonios");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("features.json"), r#"{"deviceModel":"iPhone14,8"}"#).unwrap();
+        let prev = identity_store().read().unwrap().clone();
+        for (machine, board, target) in [
+            ("AppleTV14,1", "J255AP", "J255"),
+            ("HomeAccessory17,1", "J490AP", "J490"),
+        ] {
+            let id = format!("machine={machine}\nboard={board}\ntarget_type={target}\nos_build=fixture\n");
+            std::fs::write(dir.join("identity"), id).unwrap();
+            load_identity_from_ios_root(&root);
+            let loaded = (current_machine(), current_board(), current_os_build(), tv_guest());
+            *identity_store().write().unwrap() = prev.clone();
+            assert_eq!(loaded.0, machine);
+            assert_eq!(loaded.1, board);
+            assert_eq!(loaded.2, "fixture");
+            assert!(loaded.3.is_some());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -1,3 +1,6 @@
+import { TvPanel } from '../components/TvPanel';
+import { TV_BACK } from '../model/TvControls';
+import { tvOutput, TvSurface } from '../model/TvOutput';
 import { common, Want } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { webview } from '@kit.ArkWeb';
@@ -39,7 +42,7 @@ interface ActiveVmRuntimeConfig {
   systmModule: string;
 }
 
-interface WatchDisplayConfig {
+interface FixedDisplayConfig {
   width: number;
   height: number;
   ppi: number;
@@ -325,6 +328,10 @@ struct SimulatorRunner {
   @State bootErrorText: string = '';
   @State elapsedText: string = '0 ms';
   @State webViews: SimWebViewOverlay[] = [];
+  @State private tvModel: string = '';
+  @State private tvExternal: boolean = false;
+  @State private tvAvailable: boolean = false;
+  @State private tvError: string = '';
   @State isWatchMode: boolean = false;
   @State watchModelLabel: string = 'Apple Watch Series 9';
   @State assistiveTouchEnabled: boolean = true;
@@ -399,7 +406,23 @@ struct SimulatorRunner {
     this.readHostDisplayMetrics();
     this.duoContainerWidthVp = Math.max(1, this.surfaceWidthPx / Math.max(1, this.pixelRatio));
     this.duoContainerHeightVp = Math.max(1, this.surfaceHeightPx / Math.max(1, this.pixelRatio));
-    this.detectWatchModeFromActiveVm();
+    this.detectGuestModeFromActiveVm();
+    if (this.tvModel.length > 0) {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      window.getLastWindow(ctx).then((win: window.Window) => {
+        win.setPreferredOrientation(window.Orientation.AUTO_ROTATION_RESTRICTED).catch(() => {});
+      }).catch(() => {});
+      if (this.tvModel === 'AppleTV14,1') {
+        tvOutput.start(ctx, (key: number) => this.tvPress(key), (surface: TvSurface): boolean => {
+          if (!this.runtime) return false;
+          return this.runtime.attachRenderSurface(surface.id, surface.width, surface.height, surface.density).success;
+        }, () => this.restoreLocalSurface(), (available: boolean, active: boolean, error: string) => {
+          this.tvAvailable = available;
+          this.tvExternal = active;
+          this.tvError = error;
+        });
+      }
+    }
     if (this.isDuoMode && !this.fitBootPanel) {
       this.startDuoHostBridge();
     }
@@ -407,7 +430,7 @@ struct SimulatorRunner {
     this.startBootStatusPoller();
   }
 
-  private detectWatchModeFromActiveVm(): void {
+  private detectGuestModeFromActiveVm(): void {
     try {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
       const filesDir = ctx?.getApplicationContext()?.filesDir ?? '/data/storage/el2/base/files';
@@ -416,7 +439,11 @@ struct SimulatorRunner {
         const parsed = JSON.parse(fs.readTextSync(activeVmPath)) as Record<string, Object>;
         const osType = String(parsed['osType'] ?? '').trim().toLowerCase();
         const vmModel = String(parsed['deviceModel'] ?? parsed['model'] ?? '').trim();
-        if (osType === 'watch') {
+        if (osType === 'tvos' || vmModel === 'AppleTV14,1') {
+          this.tvModel = 'AppleTV14,1';
+        } else if (osType === 'homeview' || vmModel === 'HomeAccessory17,1') {
+          this.tvModel = 'HomeAccessory17,1';
+        } else if (osType === 'watch') {
           this.isWatchMode = true;
         }
         if (vmModel === DUO_MODEL) {
@@ -424,8 +451,8 @@ struct SimulatorRunner {
         }
       }
       const vmCfg = this.resolveActiveVmConfig(filesDir);
-    this.loadAssistiveTouchSetting(vmCfg.iosRoot);
-      this.detectWatchModeFromRoot(vmCfg.iosRoot);
+      this.loadAssistiveTouchSetting(vmCfg.iosRoot);
+      this.detectGuestModeFromRoot(vmCfg.iosRoot);
     } catch (_) {}
   }
 
@@ -665,7 +692,7 @@ struct SimulatorRunner {
     }
   }
 
-  private resolveWatchDisplayConfig(): WatchDisplayConfig {
+  private resolveWatchDisplayConfig(): FixedDisplayConfig {
     if (this.watchModel === 'Watch7,5') {
       return { width: 410, height: 502, ppi: 338, hz: 60 };
     }
@@ -710,6 +737,7 @@ struct SimulatorRunner {
   }
 
   aboutToDisappear(): void {
+    if (this.tvModel === 'AppleTV14,1') tvOutput.dispose();
     this.stopBootStatusPoller();
     this.stopHardwareSyncPoller();
     this.stopWebViewBridgePoller();
@@ -724,7 +752,15 @@ struct SimulatorRunner {
     } catch (_) {}
   }
 
+  private tvPress(code: number): void {
+    if (code && this.firstFramePresented) this.dispatchAssistiveButton(code >>> 16, code & 0xffff, 45);
+  }
+
   onBackPress(): boolean {
+    if (this.tvModel === 'AppleTV14,1' && this.firstFramePresented) {
+      this.tvPress(TV_BACK);
+      return true;
+    }
     const rt = this.runtime;
     if (rt && rt.dispatchIosSimulatorButton && this.firstFramePresented) {
       // Deliver real Apple IOHID Home/Menu button press+release (0x0C / 0x40)
@@ -756,7 +792,12 @@ struct SimulatorRunner {
   }
 
   private onSimulatorActiveChange(): void {
-    if (this.simulatorActive && this.surfaceId.length > 0 && this.runtime) {
+    if (this.tvModel === 'AppleTV14,1') tvOutput.setActive(this.simulatorActive);
+    if (!this.tvExternal && this.simulatorActive) this.restoreLocalSurface();
+  }
+
+  private restoreLocalSurface(): void {
+    if (this.surfaceId.length > 0 && this.runtime) {
       this.runtime.setActiveProjectedWindow?.(0);
       this.runtime.attachRenderSurface(
         this.surfaceId,
@@ -843,7 +884,15 @@ struct SimulatorRunner {
     return this.resolveActiveVmConfig(filesDir).iosRoot;
   }
 
-  private detectWatchModeFromRoot(iosRoot: string): void {
+  private detectGuestModeFromRoot(iosRoot: string): void {
+    try {
+      const identity = fs.readTextSync(`${iosRoot}/System/Library/Caches/harmonios/identity`);
+      const model = identity.split('\n').find((line: string) => line.startsWith('machine='))?.slice(8).trim();
+      if (model === 'AppleTV14,1' || model === 'HomeAccessory17,1') {
+        this.tvModel = model;
+      }
+    } catch (_) {}
+    if (this.tvModel.length > 0) return;
     try {
       const featPath = `${iosRoot}/System/Library/Caches/harmonios/features.json`;
       if (fs.accessSync(featPath)) {
@@ -1008,7 +1057,7 @@ struct SimulatorRunner {
       }
     }
 
-    if (this.surfaceId.length > 0) {
+    if (!this.tvExternal && this.surfaceId.length > 0) {
       this.runtime.setActiveProjectedWindow?.(0);
       const attachRes = this.runtime.attachRenderSurface(
         this.surfaceId,
@@ -1033,18 +1082,23 @@ struct SimulatorRunner {
     const iosRoot = vmCfg.iosRoot;
     this.iosRootDir = iosRoot;
     this.isFirstBoot = !this.hasCompletedBootMarker(iosRoot);
-    this.detectWatchModeFromRoot(iosRoot);
+    this.detectGuestModeFromRoot(iosRoot);
     this.initBootLog(filesDir, iosRoot);
     try {
       this.runtime.startIosAppBridgeServer?.(iosRoot, vmCfg.iconsDir);
     } catch (_) {}
     this.ensureCameraProviderInstalled(ctx, iosRoot);
-    const watchDisplay = this.isWatchMode ? this.resolveWatchDisplayConfig() : undefined;
+    let fixedDisplay: FixedDisplayConfig | undefined = this.isWatchMode ? this.resolveWatchDisplayConfig() : undefined;
+    if (this.tvModel === 'AppleTV14,1') {
+      fixedDisplay = { width: 3840, height: 2160, ppi: 160, hz: tvOutput.refresh };
+    } else if (this.tvModel === 'HomeAccessory17,1') {
+      fixedDisplay = { width: 1088, height: 1088, ppi: 220, hz: 60 };
+    }
     const duoDisplay = this.isDuoMode ? resolveDuoDisplayForPosture(this.duoPosture) : undefined;
-    const simWidthPx = watchDisplay ? watchDisplay.width : (duoDisplay ? duoDisplay.width : this.surfaceWidthPx);
-    const simHeightPx = watchDisplay ? watchDisplay.height : (duoDisplay ? duoDisplay.height : this.surfaceHeightPx);
-    const simPpi = watchDisplay ? watchDisplay.ppi : (duoDisplay ? duoDisplay.ppi : this.displayPpi);
-    const simHz = watchDisplay ? watchDisplay.hz : (duoDisplay ? duoDisplay.hz : 120);
+    const simWidthPx = fixedDisplay ? fixedDisplay.width : (duoDisplay ? duoDisplay.width : this.surfaceWidthPx);
+    const simHeightPx = fixedDisplay ? fixedDisplay.height : (duoDisplay ? duoDisplay.height : this.surfaceHeightPx);
+    const simPpi = fixedDisplay ? fixedDisplay.ppi : (duoDisplay ? duoDisplay.ppi : this.displayPpi);
+    const simHz = fixedDisplay ? fixedDisplay.hz : (duoDisplay ? duoDisplay.hz : 120);
     if (this.isDuoMode) {
       this.duoCommittedPosture = this.duoPosture;
       try {
@@ -1226,7 +1280,7 @@ struct SimulatorRunner {
             this.duoFrameLandscape !== guestLandscape) {
             this.duoFrameLandscape = guestLandscape;
           }
-          if (guestLandscape !== this.lastLandscape) {
+          if (!this.tvModel && guestLandscape !== this.lastLandscape) {
             this.lastLandscape = guestLandscape;
             const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
             if (ctx) {
@@ -1409,7 +1463,7 @@ struct SimulatorRunner {
     if (rect.surfaceWidth > 0 && rect.surfaceHeight > 0) {
       this.surfaceWidthPx = Math.round(rect.surfaceWidth);
       this.surfaceHeightPx = Math.round(rect.surfaceHeight);
-      if (this.runtime && this.surfaceId.length > 0) {
+      if (!this.tvExternal && this.runtime && this.surfaceId.length > 0) {
         this.runtime.attachRenderSurface(
           this.surfaceId,
           this.surfaceWidthPx,
@@ -1636,7 +1690,10 @@ struct SimulatorRunner {
           }
         }
         const hasSbReadyField = typeof snap.springBoardReady === 'boolean';
-        const sbReady = (hasSbReadyField ? (Boolean(snap.springBoardReady) && frames > 0) : (frames > 0))
+        const launcher = this.tvModel === 'AppleTV14,1' ? 'PineBoard' : 'BreadBoard';
+        const sbReady = this.tvModel
+          ? frames > 0 && liveNow.some((p: SimulatorLiveProcess) => p.executable.endsWith('/' + launcher))
+          : (hasSbReadyField ? (Boolean(snap.springBoardReady) && frames > 0) : (frames > 0))
           || (this.isWatchMode && hasClockFace && frames > 0);
         if (sbReady) {
           if (!this.firstFramePresented) {
@@ -1684,12 +1741,12 @@ struct SimulatorRunner {
         for (const p of live) {
           if (p.executable.indexOf('launchd') >= 0) hasLaunchd = true;
           if (p.executable.indexOf('backboardd') >= 0) hasBackboard = true;
-          if (p.executable.indexOf('SpringBoard') >= 0 || p.executable.indexOf('Carousel') >= 0) {
+          if ((this.tvModel.length > 0 && p.executable.endsWith('/' + launcher)) || p.executable.indexOf('SpringBoard') >= 0 || p.executable.indexOf('Carousel') >= 0) {
             hasSpringBoard = true;
           }
         }
         if (hasSpringBoard) {
-          this.lastBootStage = this.isWatchMode ? 'Carousel' : 'SpringBoard';
+          this.lastBootStage = this.tvModel ? launcher : (this.isWatchMode ? 'Carousel' : 'SpringBoard');
           if (!this.firstFramePresented) {
             this.bootPhaseText = '正在启动系统界面…';
           }
@@ -1772,6 +1829,9 @@ struct SimulatorRunner {
           this.surfaceHeightPx = Math.round(rect.surfaceHeight);
         }
         this.ensureSimulatorBooted();
+        if (this.tvModel === 'AppleTV14,1' && this.runtime && this.surfaceId.length > 0) {
+          tvOutput.allowPresentation();
+        }
       })
       .onAreaChange((_oldArea: Area, newArea: Area) => {
         const w = Number(newArea.width);
@@ -1905,7 +1965,22 @@ struct SimulatorRunner {
             }
           },
         }) {
-          this.simulatorSurface()
+          if (this.tvModel.length > 0) {
+            TvPanel({
+              homeView: this.tvModel === 'HomeAccessory17,1',
+              external: this.tvExternal,
+              outputAvailable: this.tvAvailable,
+              outputError: this.tvError,
+              press: (code: number) => this.tvPress(code),
+              touch: (phase: number, x: number, y: number) => {
+                this.runtime?.dispatchIosSimulatorTouch?.(0, phase, x, y);
+              }
+            }) {
+              this.simulatorSurface()
+            }
+          } else {
+            this.simulatorSurface()
+          }
 
           ForEach(this.webViews, (wv: SimWebViewOverlay) => {
             SimWebViewItem({
@@ -1924,7 +1999,7 @@ struct SimulatorRunner {
         }
       }
 
-      if (!this.isWatchMode && this.firstFramePresented && this.assistiveTouchEnabled) {
+      if (!this.tvModel && !this.isWatchMode && this.firstFramePresented && this.assistiveTouchEnabled) {
         AssistiveTouchOverlay({
           isWatchMode: this.isWatchMode,
           hostViewportW: this.hostViewportW,

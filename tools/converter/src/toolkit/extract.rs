@@ -120,8 +120,8 @@ pub fn sysroot(archive: &Path, out: &Path, ipsw: &Path, pem: &Path) -> Result<()
         return Err("expected one primary iOS ARM64e cache".into());
     }
     let c = cache::load(&candidates[0])?;
-    if c.platform != 2 || c.os_version >> 16 < 27 {
-        return Err("expected iOS 27+ cache".into());
+    if !harmonios_format::macho::is_guest_platform(c.platform) || c.os_version >> 16 < 27 {
+        return Err("expected iOS/tvOS/watchOS 27+ cache".into());
     }
     let destination = out.join("cache");
     for f in &c.files {

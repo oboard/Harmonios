@@ -3,6 +3,21 @@ use serde::Serialize;
 pub mod fixups;
 pub mod pacstrip;
 
+/// Physical-device LC_BUILD_VERSION platforms shared by the firmware tools.
+pub fn is_guest_platform(platform: u32) -> bool {
+    matches!(platform, 2..=4) // iOS, tvOS (including HomeView), watchOS
+}
+
+#[test]
+fn tv_guest_platform_is_a_device_not_a_simulator() {
+    for platform in [2, 3, 4] {
+        assert!(is_guest_platform(platform));
+    }
+    for platform in [0, 1, 5, 7, 8, 9] {
+        assert!(!is_guest_platform(platform));
+    }
+}
+
 const ARM64: u32 = 0x0100_000c;
 const MAX_IMAGE: u64 = 512 * 1024 * 1024;
 
@@ -320,10 +335,14 @@ pub fn parse(bytes: &[u8]) -> Result<Image, String> {
             }
             0xe => image.interpreter = Some(command_string(cmd, 12)?),
             0x8000_001c => image.rpaths.push(command_string(cmd, 12)?),
-            0x25 => {
+            0x25 | 0x2f | 0x30 => {
                 range(cmd, 0, 16)?;
                 if image.platform.is_none() {
-                    image.platform = Some(2);
+                    image.platform = Some(match kind {
+                        0x2f => 3, // LC_VERSION_MIN_TVOS
+                        0x30 => 4, // LC_VERSION_MIN_WATCHOS
+                        _ => 2,
+                    });
                 }
                 if image.minimum_os.is_none() {
                     image.minimum_os = Some(version(u32le(cmd, 8)?));

@@ -66,7 +66,7 @@ fn app_frontends_show_help_and_reject_bad_options() {
     for command in ["install", "run", "debug"] {
         let output = std::process::Command::new(cli).args([command, "--help"]).output().unwrap();
         assert!(output.status.success());
-        assert!(String::from_utf8_lossy(&output.stdout).contains("bundle-id"));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("<BUNDLE_ID>"));
     }
     for args in [vec!["run", "../bad"], vec!["debug", "org.example.app", "--timeout", "NaN"], vec!["install", "missing.ipa", "--typo"], vec!["debug", "org.example.app", "wrong-action"]] {
         let output = std::process::Command::new(cli).args(args).output().unwrap();

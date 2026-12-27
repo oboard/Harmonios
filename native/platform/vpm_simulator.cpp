@@ -133,6 +133,11 @@ bool hm_metal_objc_swapchain_is_landscape();
 }
 
 namespace {
+bool IsTvLauncher(const std::string &name)
+{
+    return name.find("PineBoard") != std::string::npos ||
+           name.find("BreadBoard") != std::string::npos;
+}
 
 struct SpawnJob {
     uint32_t pid = 0;
@@ -1958,7 +1963,7 @@ void RunVirtualProcessThread(SpawnJob job)
                 e.find("/Bundle/Application/") != std::string::npos;
             if (!inApps) return false;
             if (e.find("SpringBoard") != std::string::npos ||
-                e.find("Carousel") != std::string::npos ||
+                (e.find("Carousel") != std::string::npos || IsTvLauncher(e)) ||
                 e.find("AssistiveTouch") != std::string::npos ||
                 e.find("InputUI") != std::string::npos ||
                 e.find("Spotlight") != std::string::npos ||
@@ -2151,6 +2156,7 @@ void RunVirtualProcessThread(SpawnJob job)
                 !isXpcProxy &&
                 (job.guestExecutable.find(".app/") != std::string::npos) &&
                 (job.guestExecutable.find(".appex/") == std::string::npos) &&
+                !IsTvLauncher(job.guestExecutable) &&
                 (job.guestExecutable.find("SpringBoard") == std::string::npos) &&
                 (job.guestExecutable.find("PosterBoard") == std::string::npos) &&
                 (job.guestExecutable.find("WidgetRenderer") == std::string::npos) &&
@@ -2206,7 +2212,7 @@ void RunVirtualProcessThread(SpawnJob job)
                         if (rec.executable.find("com.apple.WebKit.") != std::string::npos) continue;
                         if (rec.executable.find("AssistiveTouch") != std::string::npos) continue;
                         if (rec.executable.find("ClockFace.app/ClockFace") != std::string::npos) continue;
-                        if (rec.executable.find("Carousel.app/Carousel") != std::string::npos) continue;
+                        if (rec.executable.find("Carousel.app/Carousel") != std::string::npos || IsTvLauncher(rec.executable)) continue;
                         if (rec.executable.find(".appex/") != std::string::npos) {
                             candidates.emplace_back(0, rec.startedNs, p, rec.executable);
                         } else if (rssMb > 4000 &&
@@ -2391,7 +2397,7 @@ void RunVirtualProcessThread(SpawnJob job)
         }
         const bool isSpringBoard =
             job.guestExecutable.find("SpringBoard") != std::string::npos ||
-            job.guestExecutable.find("Carousel") != std::string::npos;
+            job.guestExecutable.find("Carousel") != std::string::npos || IsTvLauncher(job.guestExecutable);
         const bool isBackboard = job.guestExecutable.find("backboardd") != std::string::npos;
         const bool isCriticalBoot =
             job.guestExecutable.find("/launchd") != std::string::npos ||
@@ -2462,7 +2468,7 @@ void RunVirtualProcessThread(SpawnJob job)
                 job.guestExecutable.find("PosterBoard") != std::string::npos ||
                 (isXpcProxy && (
                     arg1.find("SpringBoard") != std::string::npos ||
-                    arg1.find("Carousel") != std::string::npos ||
+                    (arg1.find("Carousel") != std::string::npos || IsTvLauncher(arg1)) ||
                     arg1.find("backboardd") != std::string::npos ||
                     arg1.find("assistivetouchd") != std::string::npos ||
                     arg1.find("runningboardd") != std::string::npos ||
@@ -2760,6 +2766,7 @@ void RunVirtualProcessThread(SpawnJob job)
                             e.find(".appex/") == std::string::npos &&
                             (e.find("/Applications/") != std::string::npos ||
                              e.find("/Bundle/Application/") != std::string::npos) &&
+                            !IsTvLauncher(e) &&
                             e.find("SpringBoard") == std::string::npos &&
                             e.find("AssistiveTouch") == std::string::npos &&
                             e.find("InputUI") == std::string::npos &&
@@ -3467,7 +3474,7 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                                 if (age < kGraceNs) continue;
                                 if (rec.executable.find("AssistiveTouch") != std::string::npos) continue;
                                 if (rec.executable.find("ClockFace.app/ClockFace") != std::string::npos) continue;
-                                if (rec.executable.find("Carousel.app/Carousel") != std::string::npos) continue;
+                                if (rec.executable.find("Carousel.app/Carousel") != std::string::npos || IsTvLauncher(rec.executable)) continue;
                                 if (rec.executable.find(".appex/") != std::string::npos &&
                                     rec.executable.find("com.apple.WebKit.") == std::string::npos) {
                                     cands.emplace_back(0, rec.startedNs, pid, "pressure-appex", rec.executable);
@@ -3511,13 +3518,13 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                     const bool interesting =
                         (round > 20)
                             ? (rec.executable.find("SpringBoard") != std::string::npos ||
-                               rec.executable.find("Carousel") != std::string::npos ||
+                               (rec.executable.find("Carousel") != std::string::npos || IsTvLauncher(rec.executable)) ||
                                rec.executable.find("backboardd") != std::string::npos ||
                                pid == s.foregroundAppPid)
                             : (rec.executable.find("/launchd") != std::string::npos ||
                                rec.executable.find("backboardd") != std::string::npos ||
                                rec.executable.find("SpringBoard") != std::string::npos ||
-                               rec.executable.find("Carousel") != std::string::npos ||
+                               (rec.executable.find("Carousel") != std::string::npos || IsTvLauncher(rec.executable)) ||
                                rec.executable.find("PosterBoard") != std::string::npos ||
                                rec.executable.find("/dasd") != std::string::npos ||
                                rec.executable.find("/configd") != std::string::npos ||
