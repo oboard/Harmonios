@@ -16,6 +16,13 @@ use crate::xpc::{
     XPC_TYPE_STRING, XPC_TYPE_UINT64, XPC_VERSION,
 };
 
+#[derive(Debug, Clone)]
+struct CacheEntry {
+    dict: Arc<plist::Dictionary>,
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
 /// Native in-process replacement for iOS `cfprefsd`
 /// (`com.apple.cfprefsd.daemon`, `com.apple.cfprefsd.agent`,
 /// `com.apple.cfprefsd.daemon.system`).
@@ -29,7 +36,7 @@ pub struct NativeCfprefsdEngine {
     /// Optional explicit root override (primarily for unit tests); when `None`,
     /// resolves dynamically from `crate::darwin::vpm_proc::ios_root()`.
     root_override: Option<PathBuf>,
-    cache: Mutex<HashMap<PathBuf, Arc<plist::Dictionary>>>,
+    cache: Mutex<HashMap<PathBuf, CacheEntry>>,
 }
 
 impl NativeCfprefsdEngine {
@@ -68,24 +75,81 @@ impl NativeCfprefsdEngine {
         if trimmed.contains('/') || trimmed.contains("..") || trimmed.contains('\0') {
             return None;
         }
-        Some(trimmed.to_string())
+        let stem = trimmed.strip_suffix(".plist").unwrap_or(trimmed);
+        if stem.is_empty() {
+            return None;
+        }
+        Some(stem.to_string())
     }
 
-    fn resolve_plist_path(
+    fn normalize_host(host: Option<&str>) -> Option<&str> {
+        let h = host.map(|s| s.trim().trim_end_matches('\0'))?;
+        if h.is_empty() || h == "kCFPreferencesAnyHost" {
+            return None;
+        }
+        Some(h)
+    }
+
+    fn is_safe_path_component(value: &str) -> bool {
+        !value.is_empty() && !value.contains('/') && !value.contains("..") && !value.contains('\0')
+    }
+
+    fn find_byhost_plist(
+        prefs_dir: &Path,
+        clean_domain: &str,
+        host: Option<&str>,
+    ) -> Option<PathBuf> {
+        let byhost_dir = prefs_dir.join("ByHost");
+        if !byhost_dir.is_dir() {
+            return None;
+        }
+        if let Some(h) = host {
+            if h != "kCFPreferencesCurrentHost" && Self::is_safe_path_component(h) {
+                let exact = byhost_dir.join(format!("{clean_domain}.{h}.plist"));
+                if exact.is_file() {
+                    return Some(exact);
+                }
+            }
+        }
+        let prefix = format!("{clean_domain}.");
+        let mut matches: Vec<PathBuf> = std::fs::read_dir(&byhost_dir)
+            .ok()?
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let s = name.to_str()?;
+                let rest = s.strip_prefix(&prefix)?.strip_suffix(".plist")?;
+                if !rest.is_empty() && !rest.contains('.') && !rest.contains('/') {
+                    let path = entry.path();
+                    path.is_file().then_some(path)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        matches.sort();
+        matches.into_iter().next()
+    }
+
+    fn preference_dirs(
         &self,
-        domain: &str,
         user: Option<&str>,
         container: Option<&str>,
-    ) -> Option<PathBuf> {
+    ) -> Option<Vec<PathBuf>> {
         let root = self.ios_root()?;
-        let clean_domain = Self::sanitize_domain(domain)?;
-        let filename = format!("{clean_domain}.plist");
 
         // Explicit container path (sandboxed app or group container).
         if let Some(c) = container.map(|s| s.trim().trim_end_matches('\0')) {
             if !c.is_empty() && !c.contains("..") {
                 let rel = c.trim_start_matches('/');
-                return Some(root.join(rel).join("Library/Preferences").join(&filename));
+                let direct = root.join(rel).join("Library/Preferences");
+                let mut dirs = Vec::with_capacity(2);
+                if rel.starts_with("var/") && !direct.is_dir() {
+                    let private = root.join("private").join(rel).join("Library/Preferences");
+                    dirs.push(private);
+                }
+                dirs.push(direct);
+                return Some(dirs);
             }
         }
 
@@ -93,60 +157,174 @@ impl NativeCfprefsdEngine {
             user.map(|s| s.trim_end_matches('\0')),
             Some("kCFPreferencesAnyUser" | "root")
         );
+        let sys_dir = root.join("Library/Preferences");
+        let mobile_dir = root.join("private/var/mobile/Library/Preferences");
         if is_system_user {
-            let sys_path = root.join("Library/Preferences").join(&filename);
-            if sys_path.is_file() {
-                return Some(sys_path);
-            }
-            // Fall back to mobile preferences when system plist doesn't exist
-            // (matches iOS simulator single-user layout for .GlobalPreferences).
-            let mobile_path = root
-                .join("private/var/mobile/Library/Preferences")
-                .join(&filename);
-            if mobile_path.is_file() {
-                return Some(mobile_path);
-            }
-            return Some(sys_path);
+            Some(vec![sys_dir, mobile_dir])
+        } else {
+            Some(vec![mobile_dir, sys_dir])
         }
-
-        let mobile_path = root
-            .join("private/var/mobile/Library/Preferences")
-            .join(&filename);
-        if mobile_path.is_file() {
-            return Some(mobile_path);
-        }
-        let sys_path = root.join("Library/Preferences").join(&filename);
-        if sys_path.is_file() {
-            return Some(sys_path);
-        }
-        Some(mobile_path)
     }
 
-    fn read_dict_from_disk(path: &Path) -> plist::Dictionary {
-        if path.is_file() {
-            plist::Value::from_file(path)
-                .ok()
-                .and_then(|v| v.into_dictionary())
-                .unwrap_or_default()
-        } else {
-            plist::Dictionary::new()
+    fn resolve_plist_path(
+        &self,
+        domain: &str,
+        user: Option<&str>,
+        host: Option<&str>,
+        container: Option<&str>,
+        for_write: bool,
+    ) -> Option<PathBuf> {
+        let clean_domain = Self::sanitize_domain(domain)?;
+        let filename = format!("{clean_domain}.plist");
+        let prefs_dirs = self.preference_dirs(user, container)?;
+        let active_host = Self::normalize_host(host);
+
+        if let Some(h) = active_host {
+            for dir in &prefs_dirs {
+                if let Some(byhost) = Self::find_byhost_plist(dir, &clean_domain, Some(h)) {
+                    return Some(byhost);
+                }
+            }
+            if for_write && h != "kCFPreferencesCurrentHost" && Self::is_safe_path_component(h) {
+                return Some(
+                    prefs_dirs[0]
+                        .join("ByHost")
+                        .join(format!("{clean_domain}.{h}.plist")),
+                );
+            }
         }
+
+        for dir in &prefs_dirs {
+            let candidate = dir.join(&filename);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        Some(prefs_dirs[0].join(&filename))
+    }
+
+    fn resolve_managed_path(&self, domain: &str, user: Option<&str>) -> Option<PathBuf> {
+        let root = self.ios_root()?;
+        let clean_domain = Self::sanitize_domain(domain)?;
+        let filename = format!("{clean_domain}.plist");
+        let is_system_user = matches!(
+            user.map(|s| s.trim_end_matches('\0')),
+            Some("kCFPreferencesAnyUser" | "root")
+        );
+        let candidates = if is_system_user {
+            [
+                root.join("private/var/Managed Preferences").join(&filename),
+                root.join("Library/Managed Preferences").join(&filename),
+                root.join("private/var/Managed Preferences/mobile")
+                    .join(&filename),
+                root.join("Library/Managed Preferences/mobile")
+                    .join(&filename),
+            ]
+        } else {
+            [
+                root.join("private/var/Managed Preferences/mobile")
+                    .join(&filename),
+                root.join("Library/Managed Preferences/mobile")
+                    .join(&filename),
+                root.join("private/var/Managed Preferences").join(&filename),
+                root.join("Library/Managed Preferences").join(&filename),
+            ]
+        };
+        candidates.into_iter().find(|p| p.is_file())
+    }
+
+    fn read_dict_from_disk(path: &Path) -> Option<plist::Dictionary> {
+        plist::Value::from_file(path)
+            .ok()
+            .and_then(|v| v.into_dictionary())
     }
 
     fn get_or_load_dict(&self, path: &Path) -> Arc<plist::Dictionary> {
+        let meta = match std::fs::metadata(path) {
+            Ok(m) if m.is_file() => m,
+            _ => {
+                // Never negative-cache missing files so plists created later by
+                // `vpm_seed` or other processes are picked up immediately. Also
+                // evict any stale entry if the file was removed from disk.
+                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.remove(path);
+                return Arc::new(plist::Dictionary::new());
+            }
+        };
+        let modified = meta.modified().ok();
+        let len = meta.len();
+
         {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = cache.get(path) {
-                return Arc::clone(existing);
+                if existing.modified == modified && existing.len == len {
+                    return Arc::clone(&existing.dict);
+                }
             }
         }
+
         // Perform synchronous disk read outside the global cache lock.
-        let loaded = Arc::new(Self::read_dict_from_disk(path));
+        let Some(dict) = Self::read_dict_from_disk(path) else {
+            // Do not poison the cache on transient parse/read errors.
+            return Arc::new(plist::Dictionary::new());
+        };
+        let loaded = Arc::new(dict);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(cache.entry(path.to_path_buf()).or_insert(loaded))
+        cache.insert(
+            path.to_path_buf(),
+            CacheEntry {
+                dict: Arc::clone(&loaded),
+                modified,
+                len,
+            },
+        );
+        loaded
     }
 
-    fn persist_dict(path: &Path, dict: &plist::Dictionary) {
+    fn load_read_dict(
+        &self,
+        domain: &str,
+        user: Option<&str>,
+        host: Option<&str>,
+        container: Option<&str>,
+        is_managed: bool,
+        base_override: Option<Arc<plist::Dictionary>>,
+    ) -> Arc<plist::Dictionary> {
+        if is_managed {
+            return self
+                .resolve_managed_path(domain, user)
+                .map(|p| self.get_or_load_dict(&p))
+                .unwrap_or_else(|| Arc::new(plist::Dictionary::new()));
+        }
+
+        let base = base_override.unwrap_or_else(|| {
+            self.resolve_plist_path(domain, user, host, container, false)
+                .map(|p| self.get_or_load_dict(&p))
+                .unwrap_or_else(|| Arc::new(plist::Dictionary::new()))
+        });
+
+        let active_host = Self::normalize_host(host);
+        let allow_managed_overlay = container.is_none()
+            && matches!(active_host, None | Some("kCFPreferencesCurrentHost"));
+        if allow_managed_overlay {
+            if let Some(managed_path) = self.resolve_managed_path(domain, user) {
+                let managed = self.get_or_load_dict(&managed_path);
+                if !managed.is_empty() {
+                    if base.is_empty() {
+                        return managed;
+                    }
+                    let mut merged = (*base).clone();
+                    for (k, v) in managed.iter() {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                    return Arc::new(merged);
+                }
+            }
+        }
+        base
+    }
+
+    fn persist_dict(path: &Path, dict: &plist::Dictionary) -> Option<(Option<SystemTime>, u64)> {
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -154,10 +332,17 @@ impl NativeCfprefsdEngine {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!("plist.{seq}.tmp"));
         if plist::to_file_binary(&tmp, dict).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+            if std::fs::rename(&tmp, path).is_ok() {
+                if let Ok(meta) = std::fs::metadata(path) {
+                    return Some((meta.modified().ok(), meta.len()));
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
         } else {
             let _ = std::fs::remove_file(&tmp);
         }
+        None
     }
 
     fn xpc_to_plist(value: Value<'_>, depth: u32) -> Option<plist::Value> {
@@ -403,8 +588,12 @@ impl NativeCfprefsdEngine {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             let entry = cache
                 .entry(path.to_path_buf())
-                .or_insert_with(|| Arc::clone(&base));
-            let dict = Arc::make_mut(entry);
+                .or_insert_with(|| CacheEntry {
+                    dict: Arc::clone(&base),
+                    modified: None,
+                    len: 0,
+                });
+            let dict = Arc::make_mut(&mut entry.dict);
             for (k, v) in mutations {
                 match v {
                     Some(pv) => {
@@ -415,10 +604,18 @@ impl NativeCfprefsdEngine {
                     }
                 }
             }
-            Arc::clone(entry)
+            Arc::clone(&entry.dict)
         };
         // Persist serialized plist to disk outside the global lock.
-        Self::persist_dict(path, &snapshot);
+        if let Some((modified, len)) = Self::persist_dict(path, &snapshot) {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get_mut(path) {
+                if Arc::ptr_eq(&entry.dict, &snapshot) {
+                    entry.modified = modified;
+                    entry.len = len;
+                }
+            }
+        }
         Some(snapshot)
     }
 
@@ -442,17 +639,24 @@ impl NativeCfprefsdEngine {
             .and_then(XpcDecoder::string);
         let user = XpcDecoder::dictionary_get(req, b"CFPreferencesUser")
             .and_then(XpcDecoder::string);
+        let host = XpcDecoder::dictionary_get(req, b"CFPreferencesHostName")
+            .and_then(XpcDecoder::string);
         let container = XpcDecoder::dictionary_get(req, b"CFPreferencesContainer")
             .and_then(XpcDecoder::string);
+        let is_managed = XpcDecoder::dictionary_get(req, b"CFPreferencesIsManaged")
+            .and_then(XpcDecoder::bool_val)
+            .unwrap_or(false);
 
         match op {
             1 | 7 => {
-                if let Some(path) =
-                    domain.and_then(|d| self.resolve_plist_path(d, user, container))
-                {
-                    let dict = self
-                        .apply_mutations(req, &path)
-                        .unwrap_or_else(|| self.get_or_load_dict(&path));
+                if let Some(d) = domain {
+                    let mutated = if !is_managed {
+                        self.resolve_plist_path(d, user, host, container, true)
+                            .and_then(|p| self.apply_mutations(req, &p))
+                    } else {
+                        None
+                    };
+                    let dict = self.load_read_dict(d, user, host, container, is_managed, mutated);
                     Self::encode_read_reply_dict(out, &dict);
                 } else {
                     let empty = plist::Dictionary::new();
@@ -460,7 +664,8 @@ impl NativeCfprefsdEngine {
                 }
             }
             2 => {
-                if let Some(path) = domain.and_then(|d| self.resolve_plist_path(d, user, container))
+                if let Some(path) =
+                    domain.and_then(|d| self.resolve_plist_path(d, user, host, container, true))
                 {
                     let _ = self.apply_mutations(req, &path);
                 }
@@ -764,5 +969,264 @@ mod tests {
             .handle_message(Some(&payload), 0x103)
             .expect("bounded batch reply");
         assert!(XpcDecoder::parse_root(&reply[24..]).is_some());
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "harmonios_cfprefsd_{tag}_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn read_domain_values(
+        engine: &NativeCfprefsdEngine,
+        domain: &[u8],
+        user: Option<&[u8]>,
+        host: Option<&[u8]>,
+        container: Option<&[u8]>,
+        is_managed: bool,
+    ) -> Vec<u8> {
+        let mut rbuf = [0u8; 512];
+        let mut rb = XpcReplyBuilder::new_simple(&mut rbuf, 0x103).unwrap();
+        rb.put_int64(b"CFPreferencesOperation", 1).unwrap();
+        rb.put_string(b"CFPreferencesDomain", domain).unwrap();
+        if let Some(u) = user {
+            rb.put_string(b"CFPreferencesUser", u).unwrap();
+        }
+        if let Some(h) = host {
+            rb.put_string(b"CFPreferencesHostName", h).unwrap();
+        }
+        if let Some(c) = container {
+            rb.put_string(b"CFPreferencesContainer", c).unwrap();
+        }
+        if is_managed {
+            rb.put_bool(b"CFPreferencesIsManaged", true).unwrap();
+        }
+        let rlen = rb.finish().unwrap();
+        engine
+            .handle_message(Some(&rbuf[24..rlen]), 0x103)
+            .expect("read reply")
+    }
+
+    #[test]
+    fn missing_purplebuddy_is_not_negative_cached_and_reloads_on_update() {
+        let dir = temp_root("purplebuddy_reload");
+        let engine = NativeCfprefsdEngine::with_root(dir.clone());
+
+        // 1. Read before `vpm_seed` writes `com.apple.purplebuddy.plist` -> empty dict.
+        let reply1 = read_domain_values(
+            &engine,
+            b"com.apple.purplebuddy",
+            Some(b"kCFPreferencesCurrentUser"),
+            Some(b"kCFPreferencesAnyHost"),
+            None,
+            false,
+        );
+        let root1 = XpcDecoder::parse_root(&reply1[24..]).unwrap();
+        let vals1 =
+            XpcDecoder::dictionary_get(root1, b"CFPreferencesCurrentApplicationValues").unwrap();
+        assert_eq!(vals1.count, 0);
+
+        // 2. Write `SetupDone = true` externally (simulating `vpm_seed`).
+        let prefs_dir = dir.join("private/var/mobile/Library/Preferences");
+        std::fs::create_dir_all(&prefs_dir).unwrap();
+        let buddy_path = prefs_dir.join("com.apple.purplebuddy.plist");
+        let mut buddy = plist::Dictionary::new();
+        buddy.insert("SetupDone".into(), plist::Value::Boolean(true));
+        plist::Value::Dictionary(buddy)
+            .to_file_binary(&buddy_path)
+            .unwrap();
+
+        // 3. Same engine must pick up `SetupDone = true` immediately (even with AnyUser).
+        let reply2 = read_domain_values(
+            &engine,
+            b"com.apple.purplebuddy",
+            Some(b"kCFPreferencesAnyUser"),
+            Some(b"kCFPreferencesCurrentHost"),
+            None,
+            false,
+        );
+        let root2 = XpcDecoder::parse_root(&reply2[24..]).unwrap();
+        let vals2 =
+            XpcDecoder::dictionary_get(root2, b"CFPreferencesCurrentApplicationValues").unwrap();
+        assert_eq!(
+            XpcDecoder::bool_val(XpcDecoder::dictionary_get(vals2, b"SetupDone").unwrap()),
+            Some(true)
+        );
+
+        // 4. External update adding a new key must also invalidate cache.
+        let mut buddy2 = plist::Dictionary::new();
+        buddy2.insert("SetupDone".into(), plist::Value::Boolean(true));
+        buddy2.insert("Language".into(), plist::Value::String("zh-Hans-CN".into()));
+        plist::Value::Dictionary(buddy2)
+            .to_file_binary(&buddy_path)
+            .unwrap();
+        let reply3 = read_domain_values(
+            &engine,
+            b"com.apple.purplebuddy.plist",
+            None,
+            None,
+            None,
+            false,
+        );
+        let root3 = XpcDecoder::parse_root(&reply3[24..]).unwrap();
+        let vals3 =
+            XpcDecoder::dictionary_get(root3, b"CFPreferencesCurrentApplicationValues").unwrap();
+        assert_eq!(
+            XpcDecoder::string(XpcDecoder::dictionary_get(vals3, b"Language").unwrap()),
+            Some("zh-Hans-CN")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn byhost_lookup_matches_exact_and_current_host_without_subdomain_collision() {
+        let dir = temp_root("byhost");
+        let engine = NativeCfprefsdEngine::with_root(dir.clone());
+        let byhost_dir = dir.join("private/var/mobile/Library/Preferences/ByHost");
+        std::fs::create_dir_all(&byhost_dir).unwrap();
+
+        // Create a decoy subdomain ByHost file that must NOT match `com.apple.foo`.
+        let mut decoy = plist::Dictionary::new();
+        decoy.insert("Wrong".into(), plist::Value::Boolean(true));
+        plist::Value::Dictionary(decoy)
+            .to_file_binary(byhost_dir.join("com.apple.foo.bar.ABCD1234.plist"))
+            .unwrap();
+
+        // Create the real `com.apple.foo` ByHost plist.
+        let mut real = plist::Dictionary::new();
+        real.insert("HostValue".into(), plist::Value::Integer(42.into()));
+        plist::Value::Dictionary(real)
+            .to_file_binary(byhost_dir.join("com.apple.foo.HOSTUUID1.plist"))
+            .unwrap();
+
+        // kCFPreferencesCurrentHost should resolve `com.apple.foo.HOSTUUID1.plist`.
+        let reply = read_domain_values(
+            &engine,
+            b"com.apple.foo",
+            None,
+            Some(b"kCFPreferencesCurrentHost"),
+            None,
+            false,
+        );
+        let root = XpcDecoder::parse_root(&reply[24..]).unwrap();
+        let vals =
+            XpcDecoder::dictionary_get(root, b"CFPreferencesCurrentApplicationValues").unwrap();
+        assert_eq!(
+            XpcDecoder::int64(XpcDecoder::dictionary_get(vals, b"HostValue").unwrap()),
+            Some(42)
+        );
+        assert!(XpcDecoder::dictionary_get(vals, b"Wrong").is_none());
+
+        // Write with explicit host UUID writes under ByHost/<domain>.<host>.plist.
+        let mut wbuf = [0u8; 512];
+        let mut wb = XpcReplyBuilder::new_simple(&mut wbuf, 0x103).unwrap();
+        wb.put_int64(b"CFPreferencesOperation", 2).unwrap();
+        wb.put_string(b"CFPreferencesDomain", b"com.apple.voicedial")
+            .unwrap();
+        wb.put_string(b"CFPreferencesHostName", b"HOSTUUID2")
+            .unwrap();
+        wb.put_string(b"CFPreferencesKey", b"Enabled").unwrap();
+        wb.put_bool(b"CFPreferencesValue", true).unwrap();
+        let wlen = wb.finish().unwrap();
+        let _ = engine.handle_message(Some(&wbuf[24..wlen]), 0x103);
+        assert!(byhost_dir
+            .join("com.apple.voicedial.HOSTUUID2.plist")
+            .is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn managed_preferences_overlay_and_container_var_fallback() {
+        let dir = temp_root("managed_container");
+        let engine = NativeCfprefsdEngine::with_root(dir.clone());
+
+        let mobile_prefs = dir.join("private/var/mobile/Library/Preferences");
+        let managed_prefs = dir.join("private/var/Managed Preferences/mobile");
+        let container_prefs = dir.join("private/var/mobile/Containers/Data/Application/APP1/Library/Preferences");
+        std::fs::create_dir_all(&mobile_prefs).unwrap();
+        std::fs::create_dir_all(&managed_prefs).unwrap();
+        std::fs::create_dir_all(&container_prefs).unwrap();
+
+        let mut user_sb = plist::Dictionary::new();
+        user_sb.insert("UserKey".into(), plist::Value::String("ok".into()));
+        plist::Value::Dictionary(user_sb)
+            .to_file_binary(mobile_prefs.join("com.apple.springboard.plist"))
+            .unwrap();
+
+        let mut managed_sb = plist::Dictionary::new();
+        managed_sb.insert("SBDontLockEver".into(), plist::Value::Boolean(true));
+        plist::Value::Dictionary(managed_sb)
+            .to_file_binary(managed_prefs.join("com.apple.springboard.plist"))
+            .unwrap();
+
+        // Normal read gets both user and managed keys.
+        let reply = read_domain_values(
+            &engine,
+            b"com.apple.springboard",
+            None,
+            None,
+            None,
+            false,
+        );
+        let root = XpcDecoder::parse_root(&reply[24..]).unwrap();
+        let vals =
+            XpcDecoder::dictionary_get(root, b"CFPreferencesCurrentApplicationValues").unwrap();
+        assert_eq!(
+            XpcDecoder::string(XpcDecoder::dictionary_get(vals, b"UserKey").unwrap()),
+            Some("ok")
+        );
+        assert_eq!(
+            XpcDecoder::bool_val(XpcDecoder::dictionary_get(vals, b"SBDontLockEver").unwrap()),
+            Some(true)
+        );
+
+        // Managed-only read returns only managed keys.
+        let mreply = read_domain_values(
+            &engine,
+            b"com.apple.springboard",
+            None,
+            None,
+            None,
+            true,
+        );
+        let mroot = XpcDecoder::parse_root(&mreply[24..]).unwrap();
+        let mvals =
+            XpcDecoder::dictionary_get(mroot, b"CFPreferencesCurrentApplicationValues").unwrap();
+        assert!(XpcDecoder::dictionary_get(mvals, b"UserKey").is_none());
+        assert_eq!(
+            XpcDecoder::bool_val(XpcDecoder::dictionary_get(mvals, b"SBDontLockEver").unwrap()),
+            Some(true)
+        );
+
+        // Container lookup with `/var/...` falls back to `/private/var/...`.
+        let mut app_dict = plist::Dictionary::new();
+        app_dict.insert("Token".into(), plist::Value::String("abc".into()));
+        plist::Value::Dictionary(app_dict)
+            .to_file_binary(container_prefs.join("com.example.app.plist"))
+            .unwrap();
+        let creply = read_domain_values(
+            &engine,
+            b"com.example.app",
+            None,
+            None,
+            Some(b"/var/mobile/Containers/Data/Application/APP1"),
+            false,
+        );
+        let croot = XpcDecoder::parse_root(&creply[24..]).unwrap();
+        let cvals =
+            XpcDecoder::dictionary_get(croot, b"CFPreferencesCurrentApplicationValues").unwrap();
+        assert_eq!(
+            XpcDecoder::string(XpcDecoder::dictionary_get(cvals, b"Token").unwrap()),
+            Some("abc")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

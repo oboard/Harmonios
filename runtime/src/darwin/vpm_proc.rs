@@ -1211,11 +1211,37 @@ pub fn list_live_pids() -> Vec<u32> {
 }
 
 pub fn snapshot_pid(pid: u32) -> Option<VpmProcEntry> {
-    let t = kernel()
-        .proc_table
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    t.procs.get(&pid).filter(|e| !e.reaped).cloned()
+    {
+        let t = kernel()
+            .proc_table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = t.procs.get(&pid).filter(|e| !e.reaped).cloned() {
+            return Some(entry);
+        }
+    }
+    #[cfg(unix)]
+    if let Some(sock) = crate::mach_hub::hub_sock_path() {
+        let client = crate::host::HubRelayClient::new(sock);
+        let name = match client.call(&crate::host::HubRequest::ListProcesses).ok()? {
+            crate::host::HubResponse::Processes { entries } => entries
+                .into_iter()
+                .find(|(p, _)| *p == pid)
+                .map(|(_, name)| name)?,
+            _ => return None,
+        };
+        let base = name.strip_suffix("-exec").unwrap_or(name.as_str());
+        let executable = match base {
+            "SpringBoard" => "/System/Library/CoreServices/SpringBoard.app/SpringBoard".to_string(),
+            "launchd" => "/sbin/launchd".to_string(),
+            "notifyd" | "cfprefsd" | "distnoted" => format!("/usr/sbin/{base}"),
+            other if other.starts_with('/') => other.to_string(),
+            other => format!("/usr/libexec/{other}"),
+        };
+        let ppid = if pid == 1 { 0 } else { 1 };
+        return Some(VpmProcEntry::new(pid, ppid, VpmCred::root(), &executable));
+    }
+    None
 }
 
 pub fn cred_of_pid(pid: u32) -> Option<(u32, u32, u32, u32, u32, u32)> {
@@ -1260,6 +1286,18 @@ pub fn poll_proc_watch(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let Some(entry) = t.procs.get(&target_pid) else {
+        drop(t);
+        #[cfg(unix)]
+        if let Some(sock) = crate::mach_hub::hub_sock_path() {
+            let client = crate::host::HubRelayClient::new(sock);
+            if matches!(
+                client.call(&crate::host::HubRequest::ListProcesses),
+                Ok(crate::host::HubResponse::Processes { entries })
+                    if entries.iter().any(|(p, _)| *p == target_pid)
+            ) {
+                return None;
+            }
+        }
         *delivered_exit = true;
         return Some((NOTE_EXIT, 0));
     };
@@ -3820,7 +3858,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
             for key in keys {
                 let kept_cc = KEPT_CONTROL_CENTER_APPEX_SUBSTRINGS
                     .iter()
-                    .any(|pat| key.contains(pat));
+                    .any(|pat| key.contains(pat) && (widgets_enabled || *pat != "WeatherWidget.appex"));
                 if !kept_cc
                     && PRUNED_BOOT_APPEX_SUBSTRINGS
                         .iter()
@@ -3868,10 +3906,14 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     {
         let new_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
         let stamp_final = format!(
-            "targets={};cache_len={};pkd_ready={};assistive=1\n",
+            "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};native={}\n",
             targets_arr.len(),
             new_cache_len,
-            u8::from(pkd_daemon_ready)
+            u8::from(pkd_daemon_ready),
+            u8::from(wallpaper_enabled),
+            u8::from(widgets_enabled),
+            u8::from(camera_enabled),
+            native_profile
         );
         let _ = std::fs::write(&stamp_path, stamp_final);
     }
