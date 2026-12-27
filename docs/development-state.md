@@ -1,3 +1,15 @@
+### 2026-12-27 真实 `iPhone19,4` 虚拟机冷启恢复 **右侧竖向 Dock + `13:20` 状态栏**、`OHNativeWindow` 几何恢复与 WatchOS 洋红块定位（`MRT-AL10` / `v1001543`–`v1001544`）
+
+- **已验证成果（`MRT-AL10` `10.0.0.140:37269`，`v1001544`）**：
+  1. **`iPhone Duo`（`iPhone19,4` / `24C69`）恢复原生右侧竖向 Dock 与右侧状态栏**：
+     - 真机确认 `iPhone19,4` 的 `SpringBoard` 始终以 `@3x` 运行（即使 `chosen/display-scale=2` 与 `.mg_cache_mode_v1=1912x1344@2x:308:iPhone19,4:sub2853_v7`）。`renderScale=0.67` 会将外屏逻辑尺寸缩为 `312×454 pt` 导致布局错位；切至 **`1.0x` 原生 `1398×2034 @3x`（`466×678 pt`）** 后，`17.2s` 达成 `BOOT_READY`，右侧竖向 Dock（电话/Safari/信息/音乐）与右侧 `13:20` 时钟/充电环/Wi-Fi/信号完整呈现，且 `vpm_simulator.cpp` 已为 Watch 与 Duo 面板锁定 `renderScale=1.0`。
+  2. **`OHNativeWindow` 几何重置恢复（`4b2f0408`）**：修复 `DuoShell` `XComponent` 重排将 `OHNativeWindow` 重置回 `543×764`（`stride=2304`）导致 `iPhone19,4` 内屏 `native-window-invalid-buffer` 黑屏；所有帧均 `ok=1 status=frame-presented`。
+  3. **`renderScale` / `display-scale` 初始化顺序修复（`586215ff`）**：前移 `features.json` 读取至 `vpm_seed` 之前，并统一由 `render_display_metrics().display_scale` 写入 `chosen/display-scale` 与 `product/artwork-scale-factor`。
+  4. **WatchOS（`watchOS 27.2` `24S118` / `Watch7,1`）排查结果**：
+     - 确认已启用 GPU Vulkan 加速（`backboardd`、`Carousel`、`NanoSettings` 均注册 `Rust-backed Vulkan MTLDevice ok=1`）。
+     - 已屏蔽 watchOS 的 `IgnoreSolariumHardwareCheck` 并接入麦克风权限/通道（`9c70602d`）。
+     - `NanoSettings` 顶部异常色块实测为均匀 **`(255, 64, 255)`**（`#FF40FF`）；已实机验证跳过 `metal2vulkan` `fresh_patterned` 后仍存在，已回退无效修改，待继续排查 watchOS 顶部 `NavigationStack` 材质/着色器路径与 `mobiletimerd`/表冠交互。
+
 ### 2026-12-27 `iPhone Duo` 正向 `2853×2007` 内屏冷启验证、展开态持久化与 `MobileSafari` App Group 保护（`MRT-AL10` / `v1001538`–`v1001540`）
 
 - **已验证成果（`MRT-AL10` `10.0.0.140:37269`，`v1001540`，`harmonios=e4d362985d832231`、`hmruntime=05fdeeddfc9b8aec`）**：

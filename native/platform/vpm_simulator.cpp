@@ -3180,7 +3180,9 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                     std::string raw((std::istreambuf_iterator<char>(featCfg)), std::istreambuf_iterator<char>());
                     earlyRenderScale = ParseJsonFloatField(raw, "renderScale", 0.0f);
                 }
-                if (earlyPanelW <= 512 && earlyPanelH <= 512) {
+                if ((earlyPanelW <= 512 && earlyPanelH <= 512) ||
+                    (earlyPanelW == 1398 && earlyPanelH == 2034) ||
+                    (earlyPanelW == 2853 && earlyPanelH == 2007)) {
                     earlyRenderScale = 1.0f;
                 }
                 hm_sim_set_display_render_scale(earlyRenderScale);
@@ -3310,7 +3312,9 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                 renderScale = ParseJsonFloatField(raw, "renderScale", 0.0f);
             }
         }
-        if (panelW <= 512 && panelH <= 512) {
+        if ((panelW <= 512 && panelH <= 512) ||
+            (panelW == 1398 && panelH == 2034) ||
+            (panelW == 2853 && panelH == 2007)) {
             renderScale = 1.0f;
         }
         hm_sim_set_display_render_scale(renderScale);
