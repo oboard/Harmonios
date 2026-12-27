@@ -2599,12 +2599,34 @@ fn sim_set_location(lat: f64, lon: f64) {
 }
 
 #[cfg(unix)]
+// ArkUI consumes the latest requested angle and drives its normal hinge animation.
+// Keep geometry, touch mapping and the 3D shell on the same path as manual folds.
+static PENDING_HINGE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+#[no_mangle]
+pub extern "C" fn hm_sim_take_hinge_angle() -> i32 {
+    PENDING_HINGE.swap(-1, std::sync::atomic::Ordering::AcqRel)
+}
+
 fn cmd_input(args: &[String], st: &mut ShellState) -> (bool, String) {
     let sub = args.get(1).map(|s| s.as_str()).unwrap_or("");
     let dm = super::iokit_sim::render_display_metrics();
     let (w, h) = (dm.native_width, dm.native_height);
 
     match sub {
+        "hinge" => {
+            let Some(deg) = args.get(2).and_then(|s| s.parse::<i32>().ok())
+                .filter(|angle| (0..=180).contains(angle)) else {
+                st.last_status = 1;
+                return (true, "usage: input hinge <0..180>\n".into());
+            };
+            if !super::sysctl::is_iphone_duo() {
+                st.last_status = 1;
+                return (true, "input hinge requires a Duo display\n".into());
+            }
+            PENDING_HINGE.store(deg, std::sync::atomic::Ordering::Release);
+            (true, format!("hinge queued {deg} degrees\n"))
+        }
         "tap" if args.len() >= 4 => {
             let x = args[2].parse::<f32>().unwrap_or(-1.0);
             let y = args[3].parse::<f32>().unwrap_or(-1.0);
@@ -2820,7 +2842,7 @@ fn cmd_input(args: &[String], st: &mut ShellState) -> (bool, String) {
             st.last_status = 1;
             (
                 true,
-                "usage: input <tap x y | doubletap x y | longpress x y [ms] | swipe x1 y1 x2 y2 [ms] | drag x1 y1 x2 y2 [ms] | keyevent <key>>\n"
+                "usage: input <hinge 0..180 | tap x y | doubletap x y | longpress x y [ms] | swipe x1 y1 x2 y2 [ms] | drag x1 y1 x2 y2 [ms] | keyevent <key>>\n"
                     .to_string(),
             )
         }

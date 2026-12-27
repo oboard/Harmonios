@@ -24,6 +24,7 @@ void hm_gles_detach_surface(uint64_t handle);
 char *hm_scan_ios_root_apps(const char *ios_root, const char *icon_cache_dir);
 int32_t hm_start_ios_app_bridge_server(const char *ios_root, const char *icon_cache_dir);
 void hm_ios_apps_free_str(char *ptr);
+int32_t hm_sim_take_hinge_angle();
 __attribute__((weak)) void hm_iokit_set_duo_hinge(float angle_deg, uint32_t posture);
 __attribute__((weak)) void hm_iokit_set_duo_crease(float x, float y, float w, float h);
 __attribute__((weak)) void hm_iokit_set_display_geometry(
@@ -1664,6 +1665,12 @@ napi_value GetIosSimulatorBrightness(napi_env env, napi_callback_info)
     napi_set_named_property(env, out, "brightness", brVal);
     napi_set_named_property(env, out, "seq", seqVal);
     napi_set_named_property(env, out, "landscape", landVal);
+    const int32_t angle = hm_sim_take_hinge_angle();
+    if (angle >= 0) {
+        napi_value request;
+        napi_create_int32(env, angle, &request);
+        napi_set_named_property(env, out, "hingeRequest", request);
+    }
     return out;
 }
 

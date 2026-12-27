@@ -67,6 +67,7 @@ interface SimulatorBrightnessPayload {
   brightness: number;
   seq: number;
   landscape?: boolean;
+  hingeRequest?: number;
 }
 
 interface SimWebViewSnapshot {
@@ -1274,6 +1275,9 @@ struct SimulatorRunner {
           const br = rt.getIosSimulatorBrightness();
           if (br && br.seq > 0) {
             simulatorHardwareBridge.applyGuestBrightness(br.brightness, br.seq);
+          }
+          if (this.isDuoMode && br?.hingeRequest !== undefined) {
+            this.animateDuoHingeTo(br.hingeRequest, postureFromAngle(br.hingeRequest));
           }
           const guestLandscape = Boolean(br && br.landscape);
           if (br?.landscape !== undefined && this.firstFramePresented &&

@@ -10,6 +10,7 @@ pub mod accelerometer;
 pub mod device_motion;
 pub mod digitizer;
 pub mod gyroscope;
+pub mod hinge;
 pub mod keyboard;
 pub mod orientation;
 pub mod scroll;

@@ -279,19 +279,20 @@ pub fn set_display_geometry(width_px: u32, height_px: u32, ppi: u32, hz: u32) {
     if (24..=240).contains(&hz) {
         PANEL_REFRESH_HZ.store(hz, Ordering::Release);
     }
-    let mut ios_root_for_reconfig: Option<PathBuf> = None;
-    if let Ok(mut reg) = registry_lock().try_write() {
-        if reg.loaded {
-            sync_display_timing(&mut reg);
-            ios_root_for_reconfig = reg.ios_root.clone();
-        }
-    }
     let new_w = PANEL_WIDTH.load(Ordering::Acquire);
     let new_h = PANEL_HEIGHT.load(Ordering::Acquire);
     let duo_panel_switched = crate::darwin::sysctl::is_iphone_duo()
         && prev_w >= 64
         && prev_h >= 64
         && (prev_w <= prev_h) != (new_w <= new_h);
+    let (loaded, ios_root_for_reconfig) = {
+        // A reader overlapping the one-shot panel switch must not lose its timings.
+        let mut reg = registry_lock().write().unwrap_or_else(|e| e.into_inner());
+        if reg.loaded {
+            sync_display_timing(&mut reg);
+        }
+        (reg.loaded, reg.ios_root.clone())
+    };
     if duo_panel_switched {
         // Invalidate stale MobileGestalt cache so the next launch picks up the
         // new Duo panel geometry without killing live backboardd/SpringBoard
@@ -305,8 +306,14 @@ pub fn set_display_geometry(width_px: u32, height_px: u32, ppi: u32, hz: u32) {
             let _ = std::fs::remove_file(root.join("private/var/.mg_cache_mode_v1"));
         }
         let _ = DUO_RECONFIG_EPOCH.fetch_add(1, Ordering::AcqRel);
+        if loaded {
+            // A stationary host produces no sensor edge. Wake the existing subscriber
+            // after releasing the registry lock (inject_hid_orientation reads it).
+            inject_hid_orientation(if new_w > new_h { 3 } else { 1 }, 0);
+        }
     }
 }
+static INNER_PANEL_ON: AtomicBool = AtomicBool::new(true);
 static PANEL_ON: AtomicBool = AtomicBool::new(true);
 static RINGER_ON: AtomicBool = AtomicBool::new(true);
 static CURRENT_ORIENTATION: AtomicU32 = AtomicU32::new(1); // UIDeviceOrientationPortrait
@@ -1197,6 +1204,7 @@ pub struct SimRegistry {
     pub nodes: Vec<RegNode>,
     pub dt_root: Option<usize>,
     pub battery_node: Option<usize>,
+    duo_panels: Option<[DuoPanel; 2]>,
 }
 
 static REGISTRY: OnceLock<RwLock<SimRegistry>> = OnceLock::new();
@@ -2114,6 +2122,13 @@ fn post_process_registry(reg: &mut SimRegistry) {
             reg.nodes[dt_root].children.push(prod_idx);
         }
     }
+    reg.duo_panels = if crate::darwin::sysctl::is_iphone_duo()
+        && std::env::var("HM_DUO_DUAL_DISPLAY").as_deref() != Ok("0")
+    {
+        attach_duo_panels(reg)
+    } else {
+        None
+    };
     prune_unbacked_display_subsystems(reg);
     sync_display_timing(reg);
     size_disk(reg);
@@ -2214,6 +2229,66 @@ fn add_camera_services(reg: &mut SimRegistry) {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DuoPanel {
+    node: usize,
+    index: usize,
+    width: u32,
+    height: u32,
+    rotation: u32,
+}
+
+fn dt_u32(node: &RegNode, key: &str) -> Option<u32> {
+    match node.props.get(key)? {
+        OsValue::Data(bytes) => Some(u32::from_le_bytes(bytes.as_slice().try_into().ok()?)),
+        other => other.integer()?.try_into().ok(),
+    }
+}
+
+// Upgrade existing single-shim registry.bin files in memory. The firmware
+// owns display-index, native rotation and inner canvas. Keep both services
+// stable across posture changes so existing IOConnect ports stay valid.
+fn attach_duo_panels(reg: &mut SimRegistry) -> Option<[DuoPanel; 2]> {
+    let subsystem = |name: &str| reg.nodes.iter().position(|n| {
+        n.name == name && n.props.get("device_type").is_some_and(|v| {
+            matches!(v, OsValue::Data(b) if b.strip_suffix(&[0]).unwrap_or(b) == b"display-subsystem")
+        })
+    });
+    let outer = subsystem("disp0")?;
+    let inner = subsystem("dispsec")?;
+    let panel = |idx, parent: usize, defaults: (u32, u32)| {
+        let display = reg.nodes.iter().find(|n| {
+            dt_u32(n, "display-index") == Some(idx) && n.props.get("surface-type").is_some()
+        })?;
+        let rotation = dt_u32(display, "display-rotation")?;
+        let width = dt_u32(&reg.nodes[parent], "canvas-width").unwrap_or(defaults.0);
+        let height = dt_u32(&reg.nodes[parent], "canvas-height").unwrap_or(defaults.1);
+        if !(64..=8192).contains(&width) || !(64..=8192).contains(&height) {
+            return None;
+        }
+        Some(DuoPanel { node: parent, index: idx as usize, width, height, rotation })
+    };
+    let mut panels = [panel(0, outer, (1398, 2034))?, panel(1, inner, (2007, 2853))?];
+    let shim = |parent: usize| reg.nodes[parent].children.iter().copied()
+        .find(|&i| reg.nodes[i].cls == "IOMobileFramebufferShim");
+    panels[0].node = shim(outer)?;
+    panels[1].node = match shim(inner) {
+        Some(existing) => existing,
+        None => {
+            let mut fb = reg.nodes[panels[0].node].clone();
+            fb.name = reg.nodes[inner].name.clone();
+            fb.parent = Some(inner);
+            fb.id = reg.nodes.iter().map(|n| n.id).max()?.checked_add(1)?;
+            fb.children.clear();
+            let id = reg.nodes.len();
+            reg.nodes.push(fb);
+            reg.nodes[inner].children.push(id);
+            id
+        }
+    };
+    Some(panels)
+}
+
 /// Remove secondary/external `device_type = "display-subsystem"` or
 /// `"ext-display-subsystem"` DeviceTree nodes (such as `dispsec` and `dispext0`
 /// on `iPhone19,4` / iPhone Duo) that have no backing `IOMobileFramebufferShim`
@@ -2289,7 +2364,12 @@ fn sync_display_timing(reg: &mut SimRegistry) {
     if w == 0 || h == 0 {
         return;
     }
-    for n in &mut reg.nodes {
+    if crate::darwin::sysctl::is_iphone_duo() {
+        let orient = if w > h { 3u32 } else { 1u32 };
+        CURRENT_ORIENTATION.store(orient, Ordering::Release);
+        // Publishing enters MachHub and can re-enter IOKit. Only do it after unlocking.
+    }
+    for (node, n) in reg.nodes.iter_mut().enumerate() {
         if n.name == "chosen" {
             if let Some(d) = n.props.as_dict_mut() {
                 dict_set(
@@ -2331,13 +2411,22 @@ fn sync_display_timing(reg: &mut SimRegistry) {
         let Some(props) = n.props.as_dict_mut() else {
             continue;
         };
+        let panel = reg.duo_panels.and_then(|ps| ps.into_iter().find(|p| p.node == node));
+        let (w, h, transform) = if let Some(p) = panel {
+            dict_set(props, "DisplayID", OsValue::num32(p.index as u32));
+            dict_set(props, "IOMFBDisplayPrimary", OsValue::num32(p.index as u32));
+            dict_set(props, "BuiltIn", OsValue::Bool(true));
+            (p.width, p.height, p.rotation / 90)
+        } else {
+            (w, h, if w > h { 0 } else { 3 })
+        };
         dict_set(props, "NormalModeWidth", OsValue::num32(w));
         dict_set(props, "NormalModeHeight", OsValue::num32(h));
         dict_set(props, "DotPitch", OsValue::num32(ppi));
         dict_set(
             props,
             "IOFBTransform",
-            OsValue::num32(if w > h { 0 } else { 3 }),
+            OsValue::num32(transform),
         );
         if hz > 0 {
             dict_set(props, "IOMFBDisplayRefresh", iomfb_display_refresh_dict(hz));
@@ -2641,6 +2730,15 @@ fn add_virtual_services(reg: &mut SimRegistry) {
             }
         }
     } else {
+        let hinge = hid::hinge::USAGE;
+        if reg.duo_panels.is_some() && !has_hid_usage(reg, hinge.page, hinge.usage) {
+            top += 1;
+            let idx = reg.nodes.len();
+            reg.nodes.push(make_hid_event_service_node(
+                top, platform, "hinge", "HingeAngle", hinge.page, hinge.usage, false,
+            ));
+            reg.nodes[platform].children.push(idx);
+        }
         if !has_hid_usage(reg, USAGE_PAGE_SENSOR, USAGE_DEVICE_ORIENTATION) {
             top += 1;
             let idx = reg.nodes.len();
@@ -3957,7 +4055,7 @@ pub(crate) fn user_client_trap(
 
 use super::hid::{
     self, HidDeviceMotionEvent, HidDigitizerElement, HidDigitizerEventData, HidEventHeader,
-    HidKeyboardElement, HidKeyboardEventData, HidOrientationElement, HidOrientationEventData,
+    HidKeyboardElement, HidKeyboardEventData,
     HidWirePacket,
 };
 
@@ -4397,6 +4495,47 @@ pub fn inject_hid_button(usage_page: u32, usage: u32, down: bool, time_ns: u64) 
     }
 }
 
+// Neither the ArkUI slider nor a guest IOConnect callback should wait for
+// Mach IPC. Coalesce bursts by reading the latest angle on the worker.
+fn schedule_hinge_sample() {
+    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("hm-hinge".into())
+            .spawn(move || {
+                let mut previous: Option<(u64, f64)> = None;
+                while rx.recv().is_ok() {
+                    let angle = f64::from(DUO_HINGE_ANGLE_MILLIDEG.load(Ordering::Acquire)) / 1000.;
+                    let pending = {
+                        let mut hid = hid_lock().lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(svc) = hid.services.iter_mut().find(|s| {
+                            hid::hinge::USAGE.matches(s.usage_page, s.usage)
+                        }) else { continue };
+                        let ts = mach_time_of(&mut svc.input_time_ns, 0);
+                        let now = svc.input_time_ns;
+                        let speed = previous.map_or(0., |(t, a)| {
+                            let dt = now.saturating_sub(t);
+                            if (1_000_000..=250_000_000).contains(&dt) && angle > 0. && angle < 180. {
+                                (angle - a) * 1e9 / dt as f64
+                            } else { 0. }
+                        });
+                        previous = Some((now, angle));
+                        let pkt = hid::hinge::sample(ts, svc.node_id, angle, speed);
+                        hid_enqueue_bytes(svc, pkt.as_wire_bytes(), true)
+                    };
+                    if let Some((pid, port, msg)) = pending {
+                        let _ = crate::mach_hub::MachHub::global()
+                            .send_kernel_notification(pid, port, msg);
+                    }
+                }
+            }).ok().map(|_| tx)
+    });
+    if let Some(tx) = tx {
+        let _ = tx.try_send(());
+    }
+}
+
 /// Inject a scroll wheel / Apple Watch Digital Crown event (`kIOHIDEventTypeScroll = 6`).
 pub fn inject_hid_scroll(dx: f32, dy: f32, time_ns: u64) {
     if !(dx.is_finite() && dy.is_finite() && dx.abs() < 4096.0 && dy.abs() < 4096.0) {
@@ -4434,12 +4573,28 @@ pub fn inject_hid_scroll(dx: f32, dy: f32, time_ns: u64) {
 /// Inject a device orientation event (`1`=portrait, `2`=portrait upside down,
 /// `3`=landscape right, `4`=landscape left, `5`=face up, `6`=face down) into
 /// the registered `orientation` HID event service (`USAGE_PAGE_SENSOR / 0x8A`).
+fn panel_orientation(raw: u32, duo_inner: bool, previous: u32) -> u32 {
+    match (duo_inner, raw.clamp(1, 6)) {
+        // The open panel is mounted at 270 degrees. A flat host has no
+        // in-plane direction, so retain the most recent landscape edge.
+        (true, 5 | 6) if matches!(previous, 3 | 4) => previous,
+        (true, 1 | 5 | 6) => 3,
+        (true, 2) => 4,
+        (_, orientation) => orientation,
+    }
+}
+
 pub fn inject_hid_orientation(orientation: u32, time_ns: u64) -> (i32, u32, u32, u32) {
-    let orient = orientation.clamp(1, 6);
+    ensure_registry_loaded();
+    let orient = panel_orientation(
+        orientation,
+        crate::darwin::sysctl::is_iphone_duo()
+            && PANEL_WIDTH.load(Ordering::Acquire) > PANEL_HEIGHT.load(Ordering::Acquire),
+        CURRENT_ORIENTATION.load(Ordering::Acquire),
+    );
     CURRENT_ORIENTATION.store(orient, Ordering::Release);
     // Native `locationd` replacement: publish the device orientation to UIKit clients.
     let _ = crate::services::locationd::publish_device_orientation(orient);
-    ensure_registry_loaded();
     let (pending_notify, q_head, q_tail, q_pid) = {
         let mut hid = hid_lock().lock().unwrap_or_else(|e| e.into_inner());
         let Some(o_idx) = hid
@@ -5130,7 +5285,7 @@ fn enqueue_async_swap(swap: PendingAsyncSwap) {
         // bandwidth on frames popped & discarded here during folder open).
         if !guard.is_empty() {
             let (g, _) = cv
-                .wait_timeout_while(guard, std::time::Duration::from_millis(24), |q| {
+                .wait_timeout_while(guard, std::time::Duration::from_millis(8), |q| {
                     !q.is_empty()
                 })
                 .unwrap_or_else(|e| e.into_inner());
@@ -5246,6 +5401,8 @@ fn present_iosurface_swap(swap_id: u32, surface_id: u32) {
     }
     let cb: PresentSurfaceCallback = unsafe { std::mem::transmute(raw_cb) };
     let _ = crate::iosurface::table().with_surface_pixels(surface_id, |props, pixels| {
+        #[cfg(all(feature = "metal-renderer", not(windows)))]
+        crate::ohos_swapchain::record_source_orientation(props.width > props.height);
         cb(
             swap_id,
             surface_id,
@@ -5464,6 +5621,9 @@ fn serve_iokit_request(
                 let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
                 match_all(&reg, &m)
             };
+            if m.get("IOProviderClass").and_then(|v| v.as_str()).is_some_and(|s| s.contains("Framebuffer")) {
+                super::xpc::console_line(process, format_args!("SimFB match pid={} id={} {m:?} {found:?}", process.pid, rq.id));
+            }
             if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
                 eprintln!(
                     "[iokit_sim] matching pid={} id={} query={m:?} -> count={}",
@@ -5915,6 +6075,14 @@ fn serve_iokit_request(
                             unsafe { hm_hw_log_str(cs.as_ptr()); }
                         }
                     }
+                }
+            }
+            if nm.starts_with("IOMFBDisplay") || nm == "primary" || nm == "DisplayID" {
+                static QUERIES: AtomicU32 = AtomicU32::new(0);
+                if QUERIES.fetch_add(1, Ordering::Relaxed) < 70 {
+                    super::xpc::console_line(process, format_args!(
+                        "SimFB property pid={} node={idx} key={nm} found={}",
+                        process.pid, found_val.is_some()));
                 }
             }
             let Some(val) = found_val else {
@@ -6396,6 +6564,9 @@ fn serve_iokit_request(
                 return Some(out);
             }
             svc.guest_mappings.insert(process.pid, guest_addr);
+            if hid::hinge::USAGE.matches(svc.usage_page, svc.usage) && svc.notify_port != 0 {
+                schedule_hinge_sample();
+            }
             out.push_u64(guest_addr);
             out.push_u64(HID_QUEUE_BYTES);
             Some(out)
@@ -6436,6 +6607,11 @@ fn serve_iokit_request(
                         let svc = ensure_hid_service_locked(&mut hid, &reg, node);
                         svc.owner_pid = process.pid;
                         svc.notify_port = port;
+                        if hid::hinge::USAGE.matches(svc.usage_page, svc.usage) && port != 0
+                            && !svc.host_queue.is_null()
+                        {
+                            schedule_hinge_sample();
+                        }
                     }
                     super::xpc::console_line(
                         process,
@@ -6622,7 +6798,7 @@ fn serve_iokit_request(
                 (rd.u64()?, rd.u64()?)
             };
 
-            let (cls, conforms_smc, conforms_hid_ev, primary_page, primary_usage, node_id) = {
+            let (cls, conforms_smc, conforms_hid_ev, primary_page, primary_usage, node_id, fb_panel) = {
                 let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
                 let Some(n) = reg.nodes.get(node) else {
                     out.ret = K_IO_RETURN_BAD_ARGUMENT;
@@ -6645,6 +6821,7 @@ fn serve_iokit_request(
                     page,
                     usage,
                     n.id,
+                    reg.duo_panels.and_then(|ps| ps.into_iter().find(|p| p.node == node)),
                 )
             };
 
@@ -6892,8 +7069,15 @@ fn serve_iokit_request(
                     );
                 }
                 let metrics = render_display_metrics();
-                let pw = metrics.render_width;
-                let ph = metrics.render_height;
+                let (pw, ph) = fb_panel.map(|p| (p.width, p.height))
+                    .unwrap_or((metrics.render_width, metrics.render_height));
+                let display = fb_panel.map(|p| p.index).unwrap_or(0);
+                let panel_on = if display == 1 { &INNER_PANEL_ON } else { &PANEL_ON };
+                if fb_panel.is_some() && matches!(selector, 8 | 12 | 25) {
+                    super::xpc::console_line(process, format_args!(
+                        "SimFB panel pid={} display={display} {pw}x{ph} selector={selector} input={:?}",
+                        process.pid, scalars.first()));
+                }
                 let ppi = metrics.effective_ppi;
                 if selector == 8 && scalar_out >= 2 {
                     oscal[0] = pw as u64;
@@ -6906,7 +7090,7 @@ fn serve_iokit_request(
                     obytes[0..4].copy_from_slice(&w_mm.to_le_bytes());
                     obytes[4..8].copy_from_slice(&h_mm.to_le_bytes());
                 } else if selector == 12 && !scalars.is_empty() {
-                    PANEL_ON.store(scalars[0] != 0, Ordering::Release);
+                    panel_on.store(scalars[0] != 0, Ordering::Release);
                 } else if selector == 18 && scalar_out >= 1 {
                     oscal[0] = 1;
                 } else if selector == 19 && scalar_out >= 1 {
@@ -6931,7 +7115,7 @@ fn serve_iokit_request(
                 } else if selector == 20 && scalar_out >= 1 {
                     oscal[0] = super::ns_to_mach_ticks(VSYNC_PERIOD_NS.load(Ordering::Acquire));
                 } else if selector == 25 && scalar_out >= 1 {
-                    oscal[0] = u64::from(PANEL_ON.load(Ordering::Acquire));
+                    oscal[0] = u64::from(panel_on.load(Ordering::Acquire));
                 } else if selector == 4 && scalar_out >= 1 {
                     let sid = SWAP_COUNTER
                         .fetch_add(1, Ordering::Relaxed)
@@ -6944,7 +7128,7 @@ fn serve_iokit_request(
                     }
                     oscal[0] = sid as u64;
                 } else if selector == 5 {
-                    static SWAP_END_LOGS: AtomicU32 = AtomicU32::new(0);
+                    static SWAP_END_LOGS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
                     if inband.len() >= 0xac {
                         let mut base_off = 0x98 + tv_swap_delta(super::sysctl::tv_guest(), inband.len());
                         let mut swap_id =
@@ -6975,11 +7159,31 @@ fn serve_iokit_request(
                             }
                         }
                         let (waits, signals) = parse_swap_end_events(process.pid, &inband);
-                        if SWAP_END_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                        if SWAP_END_LOGS[display].fetch_add(1, Ordering::Relaxed) < 8 {
+                            let mode_dbg = decide_scanout_mode(
+                                &layers,
+                                SYSTEM_OVERLAY_COUNT.load(Ordering::Acquire),
+                                pw,
+                                ph,
+                            );
+                            let mode_str = match mode_dbg {
+                                Some(ScanoutMode::DirectScanout { surface_id }) => {
+                                    format!("Direct({surface_id})")
+                                }
+                                Some(ScanoutMode::GpuComposite {
+                                    base_surface_id,
+                                    overlay_count,
+                                    ..
+                                }) => format!("GpuComp({base_surface_id}+{overlay_count})"),
+                                Some(ScanoutMode::LegacyCpuFallback { surface_id }) => {
+                                    format!("CpuFallback({surface_id})")
+                                }
+                                None => "None".to_string(),
+                            };
                             super::xpc::console_line(
                                 process,
                                 format_args!(
-                                    "SimFB SwapEnd: pid={} swap={swap_id} off={base_off:#x} in_b={} layers={:?} waits={} signals={}",
+                                    "SimFB SwapEnd: pid={} display={display} swap={swap_id} off={base_off:#x} in_b={} layers={:?} mode={mode_str} waits={} signals={}",
                                     process.pid,
                                     inband.len(),
                                     layers,
@@ -7007,7 +7211,7 @@ fn serve_iokit_request(
                                 let _ = signal_shared_event(ev_id, sig_val);
                             }
                         }
-                    } else if SWAP_END_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                    } else if SWAP_END_LOGS[display].fetch_add(1, Ordering::Relaxed) < 8 {
                         super::xpc::console_line(
                             process,
                             format_args!(
@@ -7327,37 +7531,25 @@ fn serve_iokit_request(
                 oscal[0] = 1;
             } else if conforms_hid_ev {
                 if selector == 2 {
-                    if primary_page == USAGE_PAGE_SENSOR
+                    let hinge = hid::hinge::USAGE.matches(primary_page, primary_usage)
+                        && scalars.first().copied() == Some(u64::from(hid::hinge::EVENT_TYPE));
+                    let orientation = primary_page == USAGE_PAGE_SENSOR
                         && primary_usage == USAGE_DEVICE_ORIENTATION
-                        && scalars.first().copied() == Some(10)
-                    {
-                        let orient = CURRENT_ORIENTATION.load(Ordering::Acquire).clamp(1, 6);
-                        let oelem = HidOrientationElement {
-                            h: HidEventHeader {
-                                timestamp: super::ns_to_mach_ticks(monotonic_now_ns()),
-                                sender: node_id,
-                                options: 1,
-                                attribute_length: 0,
-                                event_count: 1,
-                            },
-                            e: HidOrientationEventData {
-                                size: std::mem::size_of::<HidOrientationEventData>() as u32,
-                                event_type: 10, // kIOHIDEventTypeOrientation
-                                options: 0,
-                                depth: 0,
-                                reserved: [0; 3],
-                                usage: 100 + orient,
-                                unused: [0; 3],
-                                orientation_type: 1,
-                            },
+                        && scalars.first().copied() == Some(10);
+                    if hinge || orientation {
+                        let ts = super::ns_to_mach_ticks(monotonic_now_ns());
+                        let (hinge_pkt, orient_pkt);
+                        let raw = if hinge {
+                            let angle = f64::from(DUO_HINGE_ANGLE_MILLIDEG.load(Ordering::Acquire)) / 1000.;
+                            hinge_pkt = hid::hinge::sample(ts, node_id, angle, 0.);
+                            hinge_pkt.as_wire_bytes()
+                        } else {
+                            orient_pkt = hid::orientation::build_element(
+                                ts, node_id, CURRENT_ORIENTATION.load(Ordering::Acquire),
+                            );
+                            orient_pkt.as_wire_bytes()
                         };
-                        let elem_size = std::mem::size_of::<HidOrientationElement>();
-                        let raw = unsafe {
-                            std::slice::from_raw_parts(
-                                (&oelem as *const HidOrientationElement).cast::<u8>(),
-                                elem_size,
-                            )
-                        };
+                        let elem_size = raw.len();
                         if ool_out_addr != 0 && ool_out_cap > 0 {
                             if ool_out_cap < elem_size as u64 {
                                 out.ret = K_IO_RETURN_BAD_ARGUMENT;
@@ -7847,6 +8039,8 @@ pub extern "C" fn hm_iokit_hid_scroll(dx: f32, dy: f32, time_ns: u64) {
 #[no_mangle]
 pub extern "C" fn hm_iokit_set_duo_hinge(angle_deg: f32, posture: u32) {
     set_duo_hinge_state(angle_deg, posture);
+    #[cfg(not(test))]
+    schedule_hinge_sample();
 }
 
 #[no_mangle]
@@ -7856,6 +8050,32 @@ pub extern "C" fn hm_iokit_set_duo_crease(x: f32, y: f32, w: f32, h: f32) {
 
 #[no_mangle]
 pub extern "C" fn hm_iokit_set_display_geometry(width_px: u32, height_px: u32, ppi: u32, hz: u32) {
+    // This call comes from ArkUI. A live posture switch can block behind an
+    // IOKit reader or Mach IPC. Serialize the work off the application's UI
+    // thread, keeping the latest request if several arrive while it is busy.
+    #[cfg(not(test))]
+    {
+        type Geometry = (u32, u32, u32, u32);
+        static TX: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Geometry>>> =
+            std::sync::OnceLock::new();
+        let tx = TX.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("hm-panel".into())
+                .spawn(move || {
+                    while let Ok(first) = rx.recv() {
+                        let (w, h, p, rate) = rx.try_iter().last().unwrap_or(first);
+                        set_display_geometry(w, h, p, rate);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        });
+        if let Some(tx) = tx {
+            let _ = tx.send((width_px, height_px, ppi, hz));
+            return;
+        }
+    }
     set_display_geometry(width_px, height_px, ppi, hz);
 }
 
@@ -8203,6 +8423,63 @@ pub extern "C" fn hm_iokit_shared_event_signal_gen() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duo_secondary_canvas_is_backed_before_pruning() {
+        let mut reg = SimRegistry::default();
+        if let Some(path) = std::env::var_os("HM_TEST_DUO_REGISTRY") {
+            let root = parse_os_binary(&std::fs::read(path).unwrap()).unwrap();
+            add_node_recursive(&mut reg, &root, None);
+        } else {
+            build_fallback_minimal_registry(&mut reg);
+            assert!(attach_duo_panels(&mut reg).is_none());
+            let outer = reg.nodes.iter().position(|n| n.name == "disp0").unwrap();
+            let fb = reg.nodes.iter().position(|n| n.cls == "IOMobileFramebufferShim").unwrap();
+            let mut inner = reg.nodes[outer].clone();
+            inner.name = "dispsec".into();
+            let props = inner.props.as_dict_mut().unwrap();
+            dict_set(props, "canvas-width", OsValue::data(2007u32.to_le_bytes().to_vec()));
+            dict_set(props, "canvas-height", OsValue::num32(2853));
+            reg.nodes.push(inner);
+            reg.nodes[outer].children.push(fb);
+            for i in 0..2 {
+                let mut display = reg.nodes[outer].clone();
+                display.name = format!("display{i}");
+                display.props = OsValue::dict(vec![
+                    ("display-index", OsValue::num32(i)),
+                    ("surface-type", OsValue::num32(i + 1)),
+                    ("display-rotation", OsValue::num32(i * 270)),
+                ]);
+                reg.nodes.push(display);
+            }
+        }
+        let panels = attach_duo_panels(&mut reg).unwrap();
+        reg.duo_panels = Some(panels);
+        prune_unbacked_display_subsystems(&mut reg);
+        sync_display_timing(&mut reg);
+        assert_ne!(reg.nodes[panels[0].node].id, reg.nodes[panels[1].node].id);
+        for (p, (w, h, transform)) in panels.into_iter().zip([(1398, 2034, 0), (2007, 2853, 3)]) {
+            let fb = &reg.nodes[p.node];
+            assert_eq!(dt_u32(fb, "NormalModeWidth"), Some(w));
+            assert_eq!(dt_u32(fb, "NormalModeHeight"), Some(h));
+            assert_eq!(dt_u32(fb, "IOFBTransform"), Some(transform));
+        }
+        let count = reg.nodes.len();
+        assert_eq!(attach_duo_panels(&mut reg).unwrap()[1].node, panels[1].node);
+        assert_eq!(reg.nodes.len(), count);
+    }
+
+    #[test]
+    fn duo_inner_orientation_survives_flat_host_samples() {
+        for raw in 1..=6 {
+            assert_eq!(panel_orientation(raw, false, 3), raw);
+        }
+        for (raw, expected) in [(1, 3), (2, 4), (3, 3), (4, 4), (5, 3), (6, 3)] {
+            assert_eq!(panel_orientation(raw, true, 1), expected);
+        }
+        assert_eq!(panel_orientation(5, true, 4), 4);
+        assert_eq!(panel_orientation(6, true, 4), 4);
+    }
 
     #[test]
     fn fallback_registry_publishes_core_simulator_services_and_keys() {
