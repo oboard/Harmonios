@@ -588,6 +588,7 @@ name = "harmonios-emulator-native"
 version = "0.1.0"
 dependencies = [
  "harmonios-runtime",
+ "libc",
  "nsh-core",
  "serde",
  "serde_json",

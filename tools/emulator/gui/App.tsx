@@ -15,10 +15,12 @@ import { Input } from "nsh/base";
 import { Window, currentWindow, titleBar } from "nsh/desktop";
 import { EmulatorNative } from "harmonios-emulator-native";
 
-type DeviceProfile = "iphone" | "watch";
+type DeviceProfile = "iphone" | "duo" | "watch";
 
 interface SessionState {
   profile: DeviceProfile;
+  duoUnfolded: boolean;
+  booting: boolean;
   deviceName: string;
   width: number;
   height: number;
@@ -65,8 +67,25 @@ function parseState(raw: string, fallback: SessionState): SessionState {
 function HudPill(props: {
   label: string;
   active?: boolean;
+  danger?: boolean;
   onPress: () => void;
 }) {
+  const bgColor = props.danger
+    ? "rgba(239,68,68,0.22)"
+    : props.active
+      ? "rgba(56,189,248,0.22)"
+      : "rgba(255,255,255,0.06)";
+  const borderColor = props.danger
+    ? "rgba(248,113,113,0.45)"
+    : props.active
+      ? "rgba(56,189,248,0.45)"
+      : "rgba(255,255,255,0.08)";
+  const textColor = props.danger
+    ? "#fecaca"
+    : props.active
+      ? "#bae6fd"
+      : "#d4d4d8";
+
   return (
     <View
       role="button"
@@ -79,9 +98,9 @@ function HudPill(props: {
         borderCurve: "continuous",
         alignItems: "center",
         justifyContent: "center",
-        backgroundColor: props.active ? "rgba(56,189,248,0.22)" : "rgba(255,255,255,0.06)",
+        backgroundColor: bgColor,
         borderWidth: 1,
-        borderColor: props.active ? "rgba(56,189,248,0.45)" : "rgba(255,255,255,0.08)",
+        borderColor,
       }}
       hoverStyle={{ backgroundColor: "rgba(255,255,255,0.14)" }}
     >
@@ -89,7 +108,7 @@ function HudPill(props: {
         style={{
           fontSize: 11,
           fontWeight: "600",
-          color: props.active ? "#bae6fd" : "#d4d4d8",
+          color: textColor,
         }}
       >
         {props.label}
@@ -100,6 +119,8 @@ function HudPill(props: {
 
 const EMPTY_STATE: SessionState = {
   profile: "iphone",
+  duoUnfolded: false,
+  booting: false,
   deviceName: "iPhone (iOS 27.3)",
   width: 1272,
   height: 2860,
@@ -142,7 +163,7 @@ export function App() {
     state.set(parseState(EmulatorNative.getState(), state()));
   };
 
-  const timer = setInterval(refresh, 400);
+  const timer = setInterval(refresh, 120);
   cleanup(() => clearInterval(timer));
 
   const screenDims = () => {
@@ -232,6 +253,20 @@ export function App() {
     state.set(parseState(EmulatorNative.setProfile(next), state()));
   };
 
+  const toggleDuoPosture = () => {
+    settledSeq.set(0);
+    state.set(parseState(EmulatorNative.setDuoUnfolded(!state().duoUnfolded), state()));
+  };
+
+  const toggleBootIos = () => {
+    if (state().booting) {
+      state.set(parseState(EmulatorNative.stopIos(), state()));
+    } else {
+      settledSeq.set(0);
+      state.set(parseState(EmulatorNative.bootIos(), state()));
+    }
+  };
+
   const runImage = () => {
     const path = imageInput().trim();
     if (!path) return;
@@ -269,7 +304,14 @@ export function App() {
                 width: 6,
                 height: 6,
                 borderRadius: 999,
-                backgroundColor: state().seq > 0 ? "#34d399" : "#f59e0b",
+                backgroundColor:
+                  state().status === "live" || state().status === "presenting"
+                    ? "#34d399"
+                    : state().booting
+                      ? "#38bdf8"
+                      : state().seq > 0
+                        ? "#34d399"
+                        : "#f59e0b",
               }}
             />
             <Text class="line-clamp-1" style={{ fontSize: 11, fontWeight: "600", color: "#f4f4f5" }}>
@@ -278,8 +320,32 @@ export function App() {
           </View>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
             <HudPill
-              label={state().profile === "iphone" ? "Watch" : "iPhone"}
-              onPress={() => switchProfile(state().profile === "iphone" ? "watch" : "iphone")}
+              label="iPhone"
+              active={state().profile === "iphone"}
+              onPress={() => switchProfile("iphone")}
+            />
+            <HudPill
+              label="Duo"
+              active={state().profile === "duo"}
+              onPress={() => switchProfile("duo")}
+            />
+            <HudPill
+              label="Watch"
+              active={state().profile === "watch"}
+              onPress={() => switchProfile("watch")}
+            />
+            <If when={state().profile === "duo"}>
+              <HudPill
+                label={state().duoUnfolded ? "Fold" : "Unfold"}
+                active={state().duoUnfolded}
+                onPress={toggleDuoPosture}
+              />
+            </If>
+            <HudPill
+              label={state().booting ? "Stop" : "Boot iOS"}
+              active={!state().booting}
+              danger={state().booting}
+              onPress={toggleBootIos}
             />
             <HudPill label="Logs" active={consoleOpen()} onPress={() => consoleOpen.set(!consoleOpen())} />
             <HudPill label="Pin" active={pinnedOnTop()} onPress={togglePin} />
@@ -299,7 +365,14 @@ export function App() {
           <View
             style={{
               padding: 7,
-              borderRadius: state().profile === "watch" ? 40 : 32,
+              borderRadius:
+                state().profile === "watch"
+                  ? 40
+                  : state().profile === "duo"
+                    ? state().duoUnfolded
+                      ? 24
+                      : 28
+                    : 32,
               borderCurve: "continuous",
               backgroundColor: "#14161b",
               borderWidth: 1,
@@ -317,7 +390,14 @@ export function App() {
               style={{
                 width: screenDims().width,
                 height: screenDims().height,
-                borderRadius: state().profile === "watch" ? 33 : 27,
+                borderRadius:
+                  state().profile === "watch"
+                    ? 33
+                    : state().profile === "duo"
+                      ? state().duoUnfolded
+                        ? 18
+                        : 22
+                      : 27,
                 borderCurve: "continuous",
                 overflow: "hidden",
                 backgroundColor: "#000000",
@@ -402,7 +482,7 @@ export function App() {
               </If>
 
               {/* Interactive Home Indicator */}
-              <If when={state().profile === "iphone"}>
+              <If when={state().profile === "iphone" || state().profile === "duo"}>
                 <View
                   role="button"
                   onPress={() => state.set(parseState(EmulatorNative.sendKey("home"), state()))}
@@ -495,8 +575,8 @@ mount(() => (
     id="main"
     title="Harmonios Emulator"
     titleBar={{ style: "hidden", height: HEADER_HEIGHT }}
-    defaultSize={{ width: 420, height: 860 }}
-    minSize={{ width: 340, height: 560 }}
+    defaultSize={{ width: 540, height: 860 }}
+    minSize={{ width: 460, height: 560 }}
   >
     {App}
   </Window>

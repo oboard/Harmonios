@@ -216,6 +216,10 @@ impl Backend {
                             if VPM_DAEMONS.iter().any(|(l, _)| *l == label.as_str()) {
                                 if let Some(sock) = harmonios_runtime::mach_hub::hub_sock_path() {
                                     let client = harmonios_runtime::host::HubRelayClient::new(sock);
+                                    let bootstrap_target = spec.bootstrap_port.and_then(|gid| {
+                                        harmonios_runtime::mach_hub::MachHub::global()
+                                            .remote_target_for_global_id(gid)
+                                    });
                                     let job = harmonios_runtime::host::hub_relay::SpawnJob {
                                         pid: spec.pid,
                                         ppid: spec.ppid,
@@ -223,6 +227,7 @@ impl Backend {
                                         executable: spec.executable.clone(),
                                         argv: spec.argv.clone(),
                                         envp: spec.envp.clone(),
+                                        bootstrap_target,
                                     };
                                     match client.queue_spawn(job) {
                                         Ok(()) => {
@@ -241,6 +246,11 @@ impl Backend {
                                         }
                                     }
                                 }
+                            } else {
+                                // Park unclaimed xpcproxy jobs (return Ok without exiting)
+                                // so launchd does not spin respawning them hundreds of times
+                                // and starving SpringBoard / backboardd.
+                                return Ok(spec.pid);
                             }
                         }
                     }
@@ -265,6 +275,10 @@ impl Backend {
                         };
                         if let Some(sock) = harmonios_runtime::mach_hub::hub_sock_path() {
                             let client = harmonios_runtime::host::HubRelayClient::new(sock);
+                            let bootstrap_target = spec.bootstrap_port.and_then(|gid| {
+                                harmonios_runtime::mach_hub::MachHub::global()
+                                    .remote_target_for_global_id(gid)
+                            });
                             let job = harmonios_runtime::host::hub_relay::SpawnJob {
                                 pid: spec.pid,
                                 ppid: spec.ppid,
@@ -272,6 +286,7 @@ impl Backend {
                                 executable: spec.executable.clone(),
                                 argv: spec.argv.clone(),
                                 envp: spec.envp.clone(),
+                                bootstrap_target,
                             };
                             match client.queue_spawn(job) {
                                 Ok(()) => {

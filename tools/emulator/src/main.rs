@@ -416,7 +416,13 @@ fn run_inproc(options: &Options) -> Result<bool, String> {
     let sys_root = options
         .rootfs
         .iter()
-        .find(|r| r.join("System/Library/CoreServices/SystemVersion.plist").exists())
+        .find(|r| r.join("System/Library/Caches/harmonios/registry.bin").exists())
+        .or_else(|| {
+            options
+                .rootfs
+                .iter()
+                .find(|r| r.join("System/Library/CoreServices/SystemVersion.plist").exists())
+        })
         .or_else(|| options.rootfs.last());
     if let Some(root) = sys_root {
         harmonios_runtime::darwin::sysctl::load_identity_from_ios_root(root);
@@ -646,7 +652,13 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
     let sys_root = options
         .rootfs
         .iter()
-        .find(|r| r.join("System/Library/CoreServices/SystemVersion.plist").exists())
+        .find(|r| r.join("System/Library/Caches/harmonios/registry.bin").exists())
+        .or_else(|| {
+            options
+                .rootfs
+                .iter()
+                .find(|r| r.join("System/Library/CoreServices/SystemVersion.plist").exists())
+        })
         .or_else(|| options.rootfs.last());
     if let Some(root) = sys_root {
         harmonios_runtime::darwin::sysctl::load_identity_from_ios_root(root);
@@ -829,6 +841,12 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
     ];
     let mut active = Vec::new();
     for &(name, guest_path, pid, want_label) in specs {
+        if let Some(label) = want_label {
+            let base_label = label.strip_suffix(".exec").unwrap_or(label);
+            if harmonios_runtime::services::profile::is_launchd_label_replaced(base_label) {
+                continue;
+            }
+        }
         if let Some(host_binary) = find_in_overlays(guest_path) {
             active.push((name, guest_path, pid, want_label, host_binary));
         }
@@ -872,11 +890,16 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
             let mut run_guest_path = (*guest_path).to_string();
             let mut run_argv: Vec<String> = Vec::new();
             let mut run_envp: Vec<String> = Vec::new();
+            let mut run_bootstrap_target: Option<(u32, String)> = None;
             if *pid != 1 && hub_sock.exists() {
                 let client = harmonios_runtime::host::HubRelayClient::new(hub_sock.clone());
                 if let Some(label) = *want_label {
                     let is_exec = label.ends_with(".exec");
-                    let wait_secs = if is_exec || *name == "installd" { 30 } else { 8 };
+                    let wait_secs = if is_exec || *name == "installd" || *name == "SpringBoard" {
+                        30
+                    } else {
+                        12
+                    };
                     let sp_wait = std::time::Instant::now();
                     while sp_wait.elapsed() < std::time::Duration::from_secs(wait_secs) {
                         if let Ok(Some(job)) = client.poll_spawn(label) {
@@ -884,6 +907,7 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                             run_guest_path = job.executable.clone();
                             run_argv = job.argv;
                             run_envp = job.envp;
+                            run_bootstrap_target = job.bootstrap_target;
                             if let Some(bin) = find_in_overlays(&run_guest_path) {
                                 run_host_binary = bin;
                             }
@@ -908,9 +932,12 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                     // `SpringBoard` issues its first `CARenderServer` `0x9d28`.
                     if *name == "SpringBoard" {
                         let ws_wait = std::time::Instant::now();
-                        while ws_wait.elapsed() < std::time::Duration::from_secs(20) {
-                            if let Ok(Some(_)) =
-                                client.lookup_service("com.apple.backboard.watchdog")
+                        while ws_wait.elapsed() < std::time::Duration::from_secs(45) {
+                            if let Ok(Some(_)) = client
+                                .lookup_service("svc_owner:com.apple.backboard.display.services")
+                                .or_else(|_| {
+                                    client.lookup_service("svc_owner:com.apple.backboard.watchdog")
+                                })
                             {
                                 std::thread::sleep(std::time::Duration::from_millis(200));
                                 break;
@@ -920,7 +947,7 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                     }
                 }
             }
-            if std::env::var("HM_NATIVE_TIER1").as_deref() != Ok("0") {
+            if std::env::var("HM_NATIVE_TIER1").as_deref() == Ok("1") {
                 harmonios_runtime::mach_hub::set_native_tier1_interception(true);
             }
             harmonios_runtime::iosurface::set_shared_fd_dir(&surfaces_dir.to_string_lossy());
@@ -941,6 +968,13 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                         unsafe { libc::_exit(2) };
                     }
                 };
+                if let Some((target_pid, ref svc)) = run_bootstrap_target {
+                    unsafe {
+                        let proc_ref = &*backend.process();
+                        let _ = harmonios_runtime::mach_hub::MachHub::global()
+                            .bind_remote_bootstrap_port(proc_ref, target_pid, svc);
+                    }
+                }
                 eprintln!("[fork {name}] launching pid={run_pid} exec={run_guest_path}");
                 match guest::run_dyld_with_args(
                     &run_host_binary,

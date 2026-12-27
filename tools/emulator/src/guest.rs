@@ -846,7 +846,7 @@ fn spawn_workqueue_workers(
         .clamp(1, 8);
     for slot in 0..count {
         let stop = stop.clone();
-        let anon_mutex = anon_mutex.clone();
+        let _anon_mutex = anon_mutex.clone();
         let pop_mutex = pop_mutex.clone();
         let active_workloops = active_workloops.clone();
         let handle = std::thread::Builder::new()
@@ -1091,11 +1091,7 @@ fn spawn_workqueue_workers(
                     } else {
                         None
                     };
-                    let _anon_guard = if anonymous_event {
-                        Some(anon_mutex.lock().unwrap_or_else(|e| e.into_inner()))
-                    } else {
-                        None
-                    };
+                    let _anon_guard: Option<()> = None;
                     let regs = [
                         self_ptr,
                         attached_port as u64,
