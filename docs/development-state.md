@@ -1,3 +1,19 @@
+### 2026-12-27 `v1001565` `iPhone Duo` 真双屏 (`disp0`+`dispsec`) 与内屏全屏激活（零左半屏黑边）
+
+- **根因定位（`v1001562`–`v1001564` 真机验证）**：
+  1. `sync_display_timing`（[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)）将 `IOMFBDisplayPrimary` 极性写反（`p.index as u32`），且缺少小写的 `"primary"` 属性，导致 `backboardd`/`SpringBoard` 启动时始终只认识 `display=0`（外屏）。
+  2. 补齐 `"primary": Bool(p.index == 0)` 后（`v1001563`），`iOS 27.3` 真双屏立刻激活（`display=1 2007x2853` + `display=0 1398x2034`），但 `SpringBoard` 报 `ShellSceneKit/Platform+FBSDisplayMonitor.swift:207: Fatal error: Found non-main display with nil uniqueId`（`primary-1`）。
+  3. 扩大 UUID 属性查询日志（`v1001564`）抓到精确缺失键名 **`IOMFBUUID`**（`backboardd` 对 `node=263/581` 均查询返回 `found=false`）。
+  4. `enableDuoMode()`（[SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)）在 `aboutToAppear()` 中未显式传入 `filesDir`，存在拿不到 `getUIContext().getHostContext()` 导致忽略 `duo_posture.json` 的风险。
+- **改动**：
+  1. [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)：修正 `IOMFBDisplayPrimary` 极性、补齐 `"primary"` / `"IOMFBUUID"` / `"DisplayUUID"` / `"displayUUID"` / `"unique-id"`；在 `set_display_geometry` 中同步切换 `PANEL_ON` / `INNER_PANEL_ON`；`io_display_service_port` 优先返回当前激活面板节点；`PendingAsyncSwap` 增加 `display` 与 `rotation_deg`，仅将激活面板帧送显并对非激活面板照常 `signal_shared_event`。
+  2. [ohos_swapchain.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ohos_swapchain.rs)：`RgbaBlitRenderer` 扩展支持 `0°/90°/180°/270°` 旋转及旋转后宽高比计算，新增 `set_source_rotation_deg` / `source_rotation_deg`。
+  3. [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)：`enableDuoMode` / `detectGuestModeFromRoot` 显式传递 `filesDir`，补齐 `loadSavedDuoPosture` / `enableDuoMode` / `pushDuoStateToNative` 日志并修正 `hilog` 格式占位符。
+- **真机验证（`MRT-AL10` / `iPhone19,4` / `v1001565` / PID `16636`）**：
+  - `posture=2` 冷启动 **`BOOT_READY 26.283s`**（`frames=38`），**不再崩溃于 `Found non-main display with nil uniqueId`**；
+  - `display=1`（`2007×2853`）与 `display=0`（`1398×2034`）双屏同时存活；展开态整块大内屏全宽显示（顶部 `22:04` 状态栏 + 底部 4 图标 Dock，无左半屏黑边），闭合可无崩溃返回（`pushDuoStateToNative: posture=0`）。
+  - **待续项**：`display=1` 当前由 `SpringBoard` 按竖屏 `2007×2853` 渲染（顶部时间、底部 Dock），在 `DuoShell` 强转宿主横屏时会被拉宽（需收尾去掉强制 `effective_landscape` 覆盖并重编验证，以及完善 `disp0`/`dispsec` 热切换与 AssistiveTouch 全键盘快捷键）。
+
 ### 2026-12-27 `v1001558` Rust `cfprefsd` 正式打通并默认开启（`CFPreferencesPropertyList` binary plist 协议对齐）
 
 - **根因定位（`v1001557` 实机抓包）**：在 `mach_hub.rs` 采样真实 iOS 27.3 `cfprefsd -> SpringBoard` XPC 回复确认，系统返回键名并非 `CFPreferencesCurrentApplicationValues`（`0xf000` 字典），而是 **`CFPreferencesPropertyList` = `0x8000`（`XPC_TYPE_DATA`，binary plist 字节流）**（另附可选 `CFPreferencesShmem{Name,Index,State}`）。

@@ -448,12 +448,12 @@ struct SimulatorRunner {
           this.isWatchMode = true;
         }
         if (vmModel === DUO_MODEL) {
-          this.enableDuoMode();
+          this.enableDuoMode(filesDir);
         }
       }
       const vmCfg = this.resolveActiveVmConfig(filesDir);
       this.loadAssistiveTouchSetting(vmCfg.iosRoot);
-      this.detectGuestModeFromRoot(vmCfg.iosRoot);
+      this.detectGuestModeFromRoot(vmCfg.iosRoot, filesDir);
     } catch (_) {}
   }
 
@@ -470,9 +470,12 @@ struct SimulatorRunner {
       const parsed = JSON.parse(fs.readTextSync(p)) as Record<string, Object>;
       const raw = Number(parsed['posture']);
       if (raw === DUO_POSTURE_FOLDED || raw === DUO_POSTURE_EXPANDED) {
+        hilog.info(DOMAIN, TAG, 'Loaded saved Duo posture=%{public}d from %{public}s', raw, p);
         return raw;
       }
-    } catch (_) {}
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'loadSavedDuoPosture failed: %{public}s', String(err));
+    }
     return undefined;
   }
 
@@ -491,7 +494,7 @@ struct SimulatorRunner {
     } catch (_) {}
   }
 
-  private enableDuoMode(): void {
+  private enableDuoMode(explicitFilesDir?: string): void {
     if (this.isDuoMode) {
       return;
     }
@@ -503,13 +506,23 @@ struct SimulatorRunner {
     // home screen. Keep one portrait guest panel even on an expanded boot.
     let savedPosture: number | undefined = undefined;
     if (!this.fitBootPanel && !isFoldableDevice()) {
-      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
-      const filesDir = ctx?.getApplicationContext()?.filesDir ?? '/data/storage/el2/base/files';
+      let filesDir = explicitFilesDir ?? '';
+      if (filesDir.length === 0) {
+        try {
+          const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+          filesDir = ctx?.getApplicationContext()?.filesDir ?? '/data/storage/el2/base/files';
+        } catch (_) {
+          filesDir = '/data/storage/el2/base/files';
+        }
+      }
       savedPosture = this.loadSavedDuoPosture(filesDir);
     }
     const posture = this.fitBootPanel
       ? DUO_POSTURE_FOLDED
       : (savedPosture !== undefined ? savedPosture : queryCurrentPosture());
+    hilog.info(DOMAIN, TAG,
+      'enableDuoMode: fitBootPanel=%{public}s foldable=%{public}s savedPosture=%{public}s posture=%{public}d',
+      String(this.fitBootPanel), String(isFoldableDevice()), String(savedPosture), posture);
     const panel = resolveDuoDisplayForPosture(posture);
     this.duoFrameLandscape = panel.width > panel.height;
     this.duoPosture = posture;
@@ -599,6 +612,9 @@ struct SimulatorRunner {
     }
     if (postureChanged) {
       const disp = resolveDuoDisplayForPosture(this.duoPosture);
+      hilog.info(DOMAIN, TAG,
+        'pushDuoStateToNative: posture=%{public}d angle=%{public}d disp=%{public}dx%{public}d',
+        this.duoPosture, Math.round(this.duoHingeAngle), disp.width, disp.height);
       try {
         rt.setIosSimulatorDisplayGeometry?.(disp.width, disp.height, disp.ppi, disp.hz);
       } catch (_) {}
@@ -885,7 +901,7 @@ struct SimulatorRunner {
     return this.resolveActiveVmConfig(filesDir).iosRoot;
   }
 
-  private detectGuestModeFromRoot(iosRoot: string): void {
+  private detectGuestModeFromRoot(iosRoot: string, filesDir?: string): void {
     try {
       const identity = fs.readTextSync(`${iosRoot}/System/Library/Caches/harmonios/identity`);
       const model = identity.split('\n').find((line: string) => line.startsWith('machine='))?.slice(8).trim();
@@ -900,7 +916,7 @@ struct SimulatorRunner {
         const parsed = JSON.parse(fs.readTextSync(featPath)) as Record<string, Object>;
         const model = String(parsed['deviceModel'] ?? '');
         if (model === DUO_MODEL) {
-          this.enableDuoMode();
+          this.enableDuoMode(filesDir);
           return;
         }
         if (model.startsWith('Watch')) {
@@ -1083,7 +1099,7 @@ struct SimulatorRunner {
     const iosRoot = vmCfg.iosRoot;
     this.iosRootDir = iosRoot;
     this.isFirstBoot = !this.hasCompletedBootMarker(iosRoot);
-    this.detectGuestModeFromRoot(iosRoot);
+    this.detectGuestModeFromRoot(iosRoot, filesDir);
     this.initBootLog(filesDir, iosRoot);
     try {
       this.runtime.startIosAppBridgeServer?.(iosRoot, vmCfg.iconsDir);

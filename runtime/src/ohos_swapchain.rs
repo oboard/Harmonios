@@ -549,7 +549,7 @@ struct BlitVertexOut {
 };
 
 struct BlitUniforms {
-    float flip180;
+    float rotMode;
     float pad0;
     float pad1;
     float pad2;
@@ -561,8 +561,15 @@ vertex BlitVertexOut rgbaBlitVert(
 ) {
     BlitVertexOut out;
     out.position = float4(in.pos.x, in.pos.y, 0.0, 1.0);
-    if (u.flip180 > 0.5) {
+    if (u.rotMode > 2.5) {
+        // 270 deg CW (90 deg CCW)
+        out.uv = float2(1.0 - in.uv.y, in.uv.x);
+    } else if (u.rotMode > 1.5) {
+        // 180 deg
         out.uv = float2(1.0 - in.uv.x, 1.0 - in.uv.y);
+    } else if (u.rotMode > 0.5) {
+        // 90 deg CW
+        out.uv = float2(in.uv.y, 1.0 - in.uv.x);
     } else {
         out.uv = in.uv;
     }
@@ -588,7 +595,7 @@ struct BlitVertex {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct BlitUniforms {
-    flip180: f32,
+    rot_mode: f32,
     pad: [f32; 3],
 }
 
@@ -686,7 +693,7 @@ impl RgbaBlitRenderer {
         dst_w: u32,
         dst_h: u32,
         slot: usize,
-        flip_180: bool,
+        rot_deg: u32,
         #[cfg_attr(target_os = "android", allow(unused_variables))]
         signal_sem: Option<vk::Semaphore>,
     ) -> Result<(Texture, CommandBuffer), String> {
@@ -715,8 +722,14 @@ impl RgbaBlitRenderer {
         }
         let dst = self.output_textures[slot].as_ref().expect("rt allocated").clone();
 
+        let rot_mode = match rot_deg % 360 {
+            90 => 1.0,
+            180 => 2.0,
+            270 => 3.0,
+            _ => 0.0,
+        };
         let uniforms = BlitUniforms {
-            flip180: if flip_180 { 1.0 } else { 0.0 },
+            rot_mode,
             pad: [0.0; 3],
         };
         let ubytes: &[u8] = unsafe {
@@ -726,8 +739,13 @@ impl RgbaBlitRenderer {
             )
         };
 
-        let src_w = src.width().max(1) as f64;
-        let src_h = src.height().max(1) as f64;
+        let raw_w = src.width().max(1) as f64;
+        let raw_h = src.height().max(1) as f64;
+        let (src_w, src_h) = if rot_deg % 180 == 90 {
+            (raw_h, raw_w)
+        } else {
+            (raw_w, raw_h)
+        };
         let dst_wf = f64::from(dst_w);
         let dst_hf = f64::from(dst_h);
         let src_aspect = src_w / src_h;
@@ -1367,8 +1385,27 @@ impl OhosSwapchain {
         }
 
         let is_landscape = src_width > src_height;
-        let flip_180 = is_landscape && !crate::darwin::sysctl::is_iphone_duo();
-        record_source_orientation(is_landscape);
+        let explicit_rot = source_rotation_deg();
+        let rot_deg = if crate::darwin::sysctl::is_iphone_duo() {
+            if (explicit_rot == 90 || explicit_rot == 270)
+                && src_width < src_height
+                && self.extent.width > self.extent.height
+            {
+                explicit_rot
+            } else {
+                0
+            }
+        } else if is_landscape {
+            180
+        } else {
+            0
+        };
+        let effective_landscape = if rot_deg % 180 == 90 {
+            src_height > src_width
+        } else {
+            is_landscape
+        };
+        record_source_orientation(effective_landscape);
         let (effective_tex, eff_w, eff_h, src_matches_swapchain, prebuilt_sync_cmd) = if self.needs_blit
             && !self.rgba_blit_init_failed
         {
@@ -1393,7 +1430,7 @@ impl OhosSwapchain {
                     self.extent.width,
                     self.extent.height,
                     slot,
-                    flip_180,
+                    rot_deg,
                     sig,
                 ) {
                     Ok((rgba_tex, blit_cmd)) => {
@@ -2111,10 +2148,20 @@ pub unsafe extern "C" fn hm_metal_objc_swapchain_present(
 
 static LAST_SRC_LANDSCAPE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static SOURCE_ROTATION_DEG: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
 
 // ArkTS sizes its single XComponent from the scanout, including CPU fallback.
 pub(crate) fn record_source_orientation(landscape: bool) {
     LAST_SRC_LANDSCAPE.store(landscape, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn set_source_rotation_deg(deg: u32) {
+    SOURCE_ROTATION_DEG.store(deg % 360, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn source_rotation_deg() -> u32 {
+    SOURCE_ROTATION_DEG.load(std::sync::atomic::Ordering::Acquire)
 }
 
 #[no_mangle]

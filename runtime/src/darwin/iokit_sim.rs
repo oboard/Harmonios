@@ -281,7 +281,13 @@ pub fn set_display_geometry(width_px: u32, height_px: u32, ppi: u32, hz: u32) {
     }
     let new_w = PANEL_WIDTH.load(Ordering::Acquire);
     let new_h = PANEL_HEIGHT.load(Ordering::Acquire);
-    let duo_panel_switched = crate::darwin::sysctl::is_iphone_duo()
+    let is_duo = crate::darwin::sysctl::is_iphone_duo();
+    if is_duo {
+        let unfolded = new_w > new_h;
+        PANEL_ON.store(!unfolded, Ordering::Release);
+        INNER_PANEL_ON.store(unfolded, Ordering::Release);
+    }
+    let duo_panel_switched = is_duo
         && prev_w >= 64
         && prev_h >= 64
         && (prev_w <= prev_h) != (new_w <= new_h);
@@ -2413,8 +2419,18 @@ fn sync_display_timing(reg: &mut SimRegistry) {
         };
         let panel = reg.duo_panels.and_then(|ps| ps.into_iter().find(|p| p.node == node));
         let (w, h, transform) = if let Some(p) = panel {
+            let uuid = if p.index == 0 {
+                "00000000-0000-0000-0000-000000000001"
+            } else {
+                "00000000-0000-0000-0000-000000000002"
+            };
             dict_set(props, "DisplayID", OsValue::num32(p.index as u32));
-            dict_set(props, "IOMFBDisplayPrimary", OsValue::num32(p.index as u32));
+            dict_set(props, "IOMFBDisplayPrimary", OsValue::num32(u32::from(p.index == 0)));
+            dict_set(props, "primary", OsValue::Bool(p.index == 0));
+            dict_set(props, "DisplayUUID", OsValue::String(uuid.to_string()));
+            dict_set(props, "displayUUID", OsValue::String(uuid.to_string()));
+            dict_set(props, "IOMFBUUID", OsValue::String(uuid.to_string()));
+            dict_set(props, "unique-id", OsValue::String(uuid.to_string()));
             dict_set(props, "BuiltIn", OsValue::Bool(true));
             (p.width, p.height, p.rotation / 90)
         } else {
@@ -4008,10 +4024,14 @@ fn lookup_handle(process: &Process, port: u32) -> Option<IoHandle> {
     if port == process.io_display_service_port.load(Ordering::Acquire) {
         ensure_registry_loaded();
         let reg = registry_lock().read().unwrap_or_else(|e| e.into_inner());
+        let active_idx = usize::from(
+            crate::darwin::sysctl::is_iphone_duo()
+                && PANEL_WIDTH.load(Ordering::Acquire) > PANEL_HEIGHT.load(Ordering::Acquire),
+        );
         let idx = reg
-            .nodes
-            .iter()
-            .position(|n| n.cls == "IOMobileFramebufferShim")
+            .duo_panels
+            .and_then(|ps| ps.into_iter().find(|p| p.index == active_idx).map(|p| p.node))
+            .or_else(|| reg.nodes.iter().position(|n| n.cls == "IOMobileFramebufferShim"))
             .unwrap_or(0);
         return Some(IoHandle::Object { node: idx });
     }
@@ -5220,11 +5240,24 @@ fn boost_thread_qos_interactive() {
 
 struct PendingAsyncSwap {
     swap_id: u32,
+    display: u8,
+    rotation_deg: u16,
     layers: [u32; 4],
     waits: Vec<(u64, u64)>,
     signals: Vec<(u64, u64)>,
     panel_w: u32,
     panel_h: u32,
+}
+
+#[inline]
+fn is_active_duo_display(display: u8) -> bool {
+    if !crate::darwin::sysctl::is_iphone_duo() {
+        return true;
+    }
+    let active_display = u8::from(
+        PANEL_WIDTH.load(Ordering::Acquire) > PANEL_HEIGHT.load(Ordering::Acquire),
+    );
+    display == active_display
 }
 
 static ASYNC_SWAP_QUEUE: OnceLock<(Mutex<std::collections::VecDeque<PendingAsyncSwap>>, Condvar)> = OnceLock::new();
@@ -5260,13 +5293,16 @@ fn enqueue_async_swap(swap: PendingAsyncSwap) {
                             let _ = wait_shared_event(*ev_id, *wait_val, 1000);
                         }
                     }
-                    present_iosurface_layers(
-                        None,
-                        item.swap_id,
-                        &item.layers,
-                        item.panel_w,
-                        item.panel_h,
-                    );
+                    if is_active_duo_display(item.display) {
+                        crate::ohos_swapchain::set_source_rotation_deg(u32::from(item.rotation_deg));
+                        present_iosurface_layers(
+                            None,
+                            item.swap_id,
+                            &item.layers,
+                            item.panel_w,
+                            item.panel_h,
+                        );
+                    }
                     for (ev_id, sig_val) in &item.signals {
                         let _ = signal_shared_event(*ev_id, *sig_val);
                     }
@@ -7072,6 +7108,7 @@ fn serve_iokit_request(
                 let (pw, ph) = fb_panel.map(|p| (p.width, p.height))
                     .unwrap_or((metrics.render_width, metrics.render_height));
                 let display = fb_panel.map(|p| p.index).unwrap_or(0);
+                let rotation_deg = fb_panel.map(|p| p.rotation as u16).unwrap_or(0);
                 let panel_on = if display == 1 { &INNER_PANEL_ON } else { &PANEL_ON };
                 if fb_panel.is_some() && matches!(selector, 8 | 12 | 25) {
                     super::xpc::console_line(process, format_args!(
@@ -7196,6 +7233,8 @@ fn serve_iokit_request(
                         if PRESENT_GPU_CALLBACK.load(Ordering::Acquire) != 0 {
                             enqueue_async_swap(PendingAsyncSwap {
                                 swap_id,
+                                display: display as u8,
+                                rotation_deg,
                                 layers,
                                 waits,
                                 signals,
@@ -7206,7 +7245,10 @@ fn serve_iokit_request(
                             for (ev_id, wait_val) in waits {
                                 let _ = wait_shared_event(ev_id, wait_val, 1000);
                             }
-                            present_iosurface_layers(Some(process), swap_id, &layers, pw, ph);
+                            if is_active_duo_display(display as u8) {
+                                crate::ohos_swapchain::set_source_rotation_deg(u32::from(rotation_deg));
+                                present_iosurface_layers(Some(process), swap_id, &layers, pw, ph);
+                            }
                             for (ev_id, sig_val) in signals {
                                 let _ = signal_shared_event(ev_id, sig_val);
                             }
