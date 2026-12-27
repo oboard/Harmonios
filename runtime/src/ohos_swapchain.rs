@@ -1360,8 +1360,9 @@ impl OhosSwapchain {
             }
         }
 
-        let flip_180 = src_width > src_height;
-        LAST_SRC_LANDSCAPE.store(flip_180, std::sync::atomic::Ordering::Release);
+        let is_landscape = src_width > src_height;
+        let flip_180 = is_landscape && !crate::darwin::sysctl::is_iphone_duo();
+        LAST_SRC_LANDSCAPE.store(is_landscape, std::sync::atomic::Ordering::Release);
         let (effective_tex, eff_w, eff_h, src_matches_swapchain) = if self.needs_blit
             && !self.rgba_blit_init_failed
         {
@@ -1667,9 +1668,12 @@ impl PresentCore {
             );
 
             let same_extent = src_width == self.extent.width && src_height == self.extent.height;
-            let flip_180 = !src_matches_swapchain && src_width > src_height;
+            let is_landscape = src_width > src_height;
+            let flip_180 = !src_matches_swapchain
+                && is_landscape
+                && !crate::darwin::sysctl::is_iphone_duo();
             if !src_matches_swapchain {
-                LAST_SRC_LANDSCAPE.store(flip_180, std::sync::atomic::Ordering::Release);
+                LAST_SRC_LANDSCAPE.store(is_landscape, std::sync::atomic::Ordering::Release);
             }
             if (src_matches_swapchain || !self.needs_blit) && same_extent && !flip_180 {
                 let region = vk::ImageCopy {

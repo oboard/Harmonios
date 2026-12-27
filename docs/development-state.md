@@ -1,3 +1,14 @@
+### 2026-12-27 `iPhone Duo` 正向 `2853×2007` 内屏冷启验证、展开态持久化与 `MobileSafari` App Group 保护（`MRT-AL10` / `v1001538`–`v1001540`）
+
+- **已验证成果（`MRT-AL10` `10.0.0.140:37269`，`v1001540`，`harmonios=e4d362985d832231`、`hmruntime=05fdeeddfc9b8aec`）**：
+  1. **`iPhone Duo` `2853×2007` 内屏倒置修复**（[ohos_swapchain.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ohos_swapchain.rs)）：拆分 `is_landscape` 与 `flip_180`（`flip_180 = is_landscape && !is_iphone_duo()`），修复 `2853×2007` 横屏内屏被翻转 180° 的问题；真机冷启截屏确认画面正向清晰、3D 钛金属外框贴合无畸变。
+  2. **`iPhone Duo` 展开态持久化**（[SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)）：新增 `duo_posture.json` 读写（`loadSavedDuoPosture` / `saveDuoPosture`），非折叠屏重启模拟器时自动保持上次展开/折叠姿态。
+  3. **`MobileSafari` `App Group` / `createDirectoryAtURL: nil` 防护**（[scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp)）：在 `isUserApp` 的 `sigsetjmp` 保护钩子点调用 `InstallGuestAppGroupContainerFallback(ccCalls)`；真机 `v1001538` 启动 `19.38s` 达成 `BOOT_READY`，确认各用户应用均已挂载（`Installed NSFileManager App Group fallback`）。
+  4. **`SpringBoard`/`Carousel` `launchd` 保活**（[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)、[iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)）：prune stamp 升至 `v80` 并写入 `KeepAlive=true`、`ThrottleInterval=1`；`duo-reconfig` 仅清理旧 `SpringBoard` PID。
+- **真机实测确认的固件边界**：
+  1. 当前 `MRT-AL10` 安装的是 `iPhone14,8`（`24C69`）基础固件，在 `iPhone Duo`（`iPhone19,4` / `2853×2007` 与 `1398×2034`）下缺少 `V68AP` 专属 `SpringBoardHome` 布局资源与 `STUIStatusBarVisualProvider`，因此：Dock 仍位于底部横向拉伸，状态栏左上角显示 `中国电信` 而未显示时间；切回标准 iPhone 机型（如 `iPhone 17 Pro Max`）可正常显示左上角时间与右上角信号/Wi-Fi/电量。
+  2. 热切换展开触发 `backboardd` 重启后，`runningboardd` 终止旧 `SpringBoard`，`launchd` 仍不自动重拉 `com.apple.SpringBoard`（即便 `KeepAlive=true`）；目前可通过 `duo_posture.json` 持久化后冷启直接进入 `2853×2007` 内屏。
+
 ### 2026-12-27 多 HSP 自动拆包、VMware 风格统一安装器、SimulatorRunner 模块化、ContainerManager 沙盒令牌修复与 iPhone Duo 3D/展开优化（`MRT-AL10` / `v1001535`–`v1001536`）
 
 - **已验证成果（`MRT-AL10` `10.0.0.140:37269`，iOS 27.3 `24C69`）**：
