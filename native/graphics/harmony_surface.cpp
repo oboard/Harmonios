@@ -98,6 +98,7 @@ HmRenderSurfaceResult SubmitCpuLocked(hm::graphics::GuestSurfaceState &surface,
     OHNativeWindow *win = WindowOf(surface);
     if (!win) return {false, "surface-not-attached"};
     if (width != surface.width || height != surface.height) {
+        CleanHostWindowCache(win);
         if (OH_NativeWindow_NativeWindowHandleOpt(win, SET_BUFFER_GEOMETRY,
                 static_cast<int32_t>(width), static_cast<int32_t>(height)) == 0) {
             surface.clearMappedBuffers();
@@ -108,15 +109,42 @@ HmRenderSurfaceResult SubmitCpuLocked(hm::graphics::GuestSurfaceState &surface,
         }
     }
     OHNativeWindowBuffer *buffer = nullptr;
-    int fence = -1;
-    if (OH_NativeWindow_NativeWindowRequestBuffer(win, &buffer, &fence) != 0 || !buffer) {
-        return {false, "native-window-request-failed"};
-    }
-    if (fence >= 0) close(fence);
-    BufferHandle *handle = OH_NativeWindow_GetBufferHandleFromNative(buffer);
-    if (!handle || handle->stride <= 0 || handle->size <= 0 ||
-        static_cast<uint32_t>(handle->stride) < width * 4) {
+    BufferHandle *handle = nullptr;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        int fence = -1;
+        if (OH_NativeWindow_NativeWindowRequestBuffer(win, &buffer, &fence) != 0 || !buffer) {
+            return {false, "native-window-request-failed"};
+        }
+        if (fence >= 0) close(fence);
+        handle = OH_NativeWindow_GetBufferHandleFromNative(buffer);
+        const bool invalid = !handle || handle->stride <= 0 || handle->size <= 0 ||
+            static_cast<uint32_t>(handle->stride) < width * 4;
+        if (!invalid) break;
+        if (attempt == 0) {
+            // Host XComponent layout (e.g. DuoShell relayout after BOOT_READY) can reset
+            // the OHNativeWindow buffer geometry behind surface.width/height's back.
+            (void)OH_NativeWindow_NativeWindowAbortBuffer(win, buffer);
+            buffer = nullptr;
+            CleanHostWindowCache(win);
+            surface.clearMappedBuffers();
+            if (OH_NativeWindow_NativeWindowHandleOpt(win, SET_BUFFER_GEOMETRY,
+                    static_cast<int32_t>(width), static_cast<int32_t>(height)) == 0) {
+                surface.width = width;
+                surface.height = height;
+                continue;
+            }
+        }
+        static std::atomic<uint32_t> s_invalidLogCount {0};
+        if (s_invalidLogCount.fetch_add(1, std::memory_order_relaxed) < 8) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosRender",
+                "native-window-invalid-buffer req=%{public}ux%{public}u minStride=%{public}u handle=%{public}d stride=%{public}d size=%{public}d hw=%{public}dx%{public}d",
+                width, height, width * 4, handle ? 1 : 0,
+                handle ? handle->stride : -1, handle ? handle->size : -1,
+                handle ? handle->width : -1, handle ? handle->height : -1);
+        }
         (void)OH_NativeWindow_NativeWindowAbortBuffer(win, buffer);
+        CleanHostWindowCache(win);
+        surface.clearMappedBuffers();
         return {false, "native-window-invalid-buffer"};
     }
     bool mappedTemp = false;
