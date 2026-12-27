@@ -20,6 +20,7 @@
 #include "mem_probe.h"
 #include "objc_aot.h"
 #include "rootfs_pack.h"
+#include "system_library_name.h"
 #include "target_image.h"
 #include "vpm_hardware_bridge.h"
 #include <algorithm>
@@ -1728,14 +1729,7 @@ const HmTargetDescriptor *OpenBundleDescriptor(const std::string &soname, int fl
         return it->second;
     }
     const char *envSlot = std::getenv("HM_VM_SLOT");
-    const bool hasSlot = envSlot && envSlot[0];
-    const bool isSysBinary = soname.rfind("libhm_sys_", 0) == 0;
-    std::string effectiveSoname = soname;
-    if (hasSlot && isSysBinary && soname[0] != '/') {
-        // Secondary VM instance: map `libhm_sys_<name>.so` -> `libhm_<slot>_sys_<name>.so`
-        // so it lives alongside primary `libhm_sys_*.so` in flat `libs/arm64/` with zero collision.
-        effectiveSoname = std::string("libhm_") + envSlot + "_sys_" + soname.substr(10);
-    }
+    const std::string effectiveSoname = hm::SystemLibraryName(soname, envSlot);
     void *h = dlopen(effectiveSoname.c_str(), flags);
     if (!h && effectiveSoname[0] != '/') {
         const char *prefixes[] = {
@@ -3353,7 +3347,9 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
 #if defined(__linux__) || defined(__OHOS__)
             prctl(PR_SET_NAME, "hm:vk_prewarm", 0, 0, 0);
 #endif
-            (void)hm_metal_objc_device_create();
+            if (auto device = hm_metal_objc_device_create()) {
+                hm_metal_objc_device_release(device);
+            }
         }).detach();
         std::thread(RunVirtualProcessThread, std::move(launchdJob)).detach();
         std::thread([]() {
@@ -3374,6 +3370,11 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                 // Never hold Sim().mutex while reading /proc/self/smaps_rollup or /proc/self/maps!
                 if ((round <= 20 || (round % 4) == 0) && !HmDataPager::IsInInteractionQuietWindow()) {
                     HmDataPager::LogGlobalMemStats(round, liveCount);
+                    char stats[320] {};
+                    if (hm_metal_pipeline_report(stats, sizeof(stats))) {
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                            "SimPipeline %{public}s", stats);
+                    }
                 }
 
                 // Generic VPM Lifecycle Manager sweep:

@@ -1631,6 +1631,90 @@ pub extern "C" fn hm_metal_objc_last_error() -> *const c_char {
     }
 }
 
+#[path = "pipeline_history.rs"]
+mod pipeline_history;
+
+fn pipeline_profile_path() -> Option<PathBuf> {
+    if std::env::var_os("HM_PIPELINE_WARMUP").as_deref() == Some(std::ffi::OsStr::new("0")) {
+        return None;
+    }
+    let slot = std::env::var("HM_VM_SLOT").unwrap_or_default();
+    if slot.len() > 32 || !slot.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        return None;
+    }
+    Some(resolve_vulkan_cache_dir()?.join(format!("pipelines-{slot}.bin")))
+}
+
+// Never run filesystem work or wait for a full queue on the caller's render thread.
+fn start_pipeline_history(
+    device: Device,
+    path: PathBuf,
+    rx: std::sync::mpsc::Receiver<metal2vulkan_runtime::PipelineRecord>,
+) {
+    use metal2vulkan_runtime::PipelineRecord;
+    use std::io::Read;
+    let _ = std::thread::Builder::new().name("hm-pipeline-io".into()).spawn(move || {
+        let mut bytes = Vec::new();
+        if let Ok(file) = std::fs::File::open(&path) {
+            let _ = file.take(pipeline_history::MAX_BYTES as u64 + 1).read_to_end(&mut bytes);
+        }
+        let mut previous = pipeline_history::decode(&bytes).unwrap_or_default();
+        let mut records = Vec::new();
+        previous.retain(|entry| {
+            if let Some(record) = PipelineRecord::from_bytes(entry) {
+                records.push(record);
+                true
+            } else {
+                false
+            }
+        });
+        if !records.is_empty() {
+            // One background worker, lower priority than foreground pipeline requests.
+            device.warm(records, 16 * 1024 * 1024);
+        }
+        drop(device);
+        let mut history = pipeline_history::History::default();
+        while let Ok(first) = rx.recv() {
+            let mut dirty = history.push(first.to_bytes());
+            let until = std::time::Instant::now() + Duration::from_millis(400);
+            while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
+                let Ok(next) = rx.recv_timeout(left) else { break };
+                dirty |= history.push(next.to_bytes());
+            }
+            if dirty {
+                let updated = history.encode_with_tail(&previous);
+                if updated != bytes && atomic_write_file(&path, &updated).is_ok() {
+                    bytes = updated;
+                }
+            }
+        }
+    });
+}
+
+static RENDER_CREATE_US: AtomicU64 = AtomicU64::new(0);
+static RENDER_CREATE_MAX_US: AtomicU64 = AtomicU64::new(0);
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_pipeline_report(buf: *mut c_char, cap: usize) -> usize {
+    if buf.is_null() || cap == 0 { return 0; }
+    let Some(dev) = SHARED_DEVICE.try_lock().ok().and_then(|g| g.clone()) else { return 0 };
+    let w = dev.warm_statistics();
+    let c = dev.shader_cache_statistics();
+    let msg = format!(
+        "made={} unmade={} warmed={} translated={} unread={} failed={} skipped={} driverHits={} driverMisses={} renderHits={} renderMisses={} createUs={} maxUs={}",
+        w.records_made, w.records_unmade, w.records_warmed, w.records_translated,
+        w.records_unread, w.records_failed, w.records_not_run + w.records_not_warmable,
+        c.driver_pipeline_hits, c.driver_pipeline_misses, c.render_pipeline_hits, c.render_pipeline_misses,
+        RENDER_CREATE_US.load(Ordering::Relaxed), RENDER_CREATE_MAX_US.load(Ordering::Relaxed)
+    );
+    let n = msg.len().min(cap - 1);
+    unsafe {
+        std::ptr::copy_nonoverlapping(msg.as_ptr().cast::<c_char>(), buf, n);
+        *buf.add(n) = 0;
+    }
+    n
+}
+
 /// Serialize `SHARED_DEVICE` + `SHARED_PIPELINE_CACHE` creation under a single mutex
 /// so `SHARED_PIPELINE_CACHE` can never be bound to a dropped/destroyed `VkDevice`.
 fn get_or_create_shared_device() -> Result<Device, String> {
@@ -1638,9 +1722,19 @@ fn get_or_create_shared_device() -> Result<Device, String> {
     if let Some(existing) = slot.as_ref() {
         return Ok(existing.clone());
     }
-    let device = match Device::system_default_with(&device_options(true)) {
+    let profile = pipeline_profile_path();
+    let (tx, rx) = std::sync::mpsc::sync_channel(256);
+    let options = |surface| {
+        let mut options = device_options(surface);
+        if profile.is_some() {
+            let tx = tx.clone();
+            options.pipeline_records = Some(Arc::new(move |r| { let _ = tx.try_send(r); }));
+        }
+        options
+    };
+    let device = match Device::system_default_with(&options(true)) {
         Ok(device) => device,
-        Err(_) => Device::system_default_with(&device_options(false))
+        Err(_) => Device::system_default_with(&options(false))
             .map_err(|e| e.to_string())?,
     };
     {
@@ -1654,6 +1748,10 @@ fn get_or_create_shared_device() -> Result<Device, String> {
     }
     init_shared_pipeline_cache_for_device(&device);
     *slot = Some(device.clone());
+    drop(slot);
+    if let Some(path) = profile {
+        start_pipeline_history(device.clone(), path, rx);
+    }
     Ok(device)
 }
 
@@ -3606,9 +3704,13 @@ fn new_or_cached_render_pipeline(
             }
         }
     }
+    let start = std::time::Instant::now();
     let pipeline = unsafe { handle_ref::<Device>(device_handle, "device")? }
         .new_render_pipeline_state(descriptor, &PipelineOptions::default())
         .map_err(|e| e.to_string())?;
+    let us = start.elapsed().as_micros() as u64;
+    RENDER_CREATE_US.fetch_add(us, Ordering::Relaxed);
+    RENDER_CREATE_MAX_US.fetch_max(us, Ordering::Relaxed);
     if let Ok(mut cache) = render_pipeline_cache().lock() {
         if cache.len() > 2048 {
             cache.clear();

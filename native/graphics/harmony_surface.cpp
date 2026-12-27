@@ -216,6 +216,9 @@ uint64_t EnsureSwapchainLocked(hm::graphics::GuestSurfaceState &surface,
     DestroySwapchainLocked(surface);
     if (!hm_metal_objc_swapchain_supported(device)) {
         surface.swapchainFailed = true;
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosRender",
+            "Vulkan swapchain unsupported for device=0x%{public}llx (VK_KHR_swapchain unavailable)",
+            (unsigned long long)device);
         return 0;
     }
     CleanHostWindowCache(surface.window.get());

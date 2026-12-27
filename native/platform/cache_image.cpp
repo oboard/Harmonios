@@ -1,5 +1,6 @@
 #include "cache_image.h"
 #include "rootfs_pack.h"
+#include "system_library_name.h"
 #include "guest_files.h"
 #include "harmonios.h"
 #include "hm_log.h"
@@ -898,7 +899,7 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
         if (dladdr(target->segments, &targetInfo) && targetInfo.dli_fname && targetInfo.dli_fbase) {
             if (sharedOverlayPath.empty() || sharedOverlayPath != targetInfo.dli_fname) {
                 const bool isBackboarddTarget =
-                    std::strstr(targetInfo.dli_fname, "libhm_sys_backboardd.so") != nullptr;
+                    hm::IsBackboardTarget(targetInfo.dli_fname, std::getenv("HM_VM_SLOT"));
                 const char *forceSw = std::getenv("HM_BACKBOARDD_SW_RENDERER");
                 const bool allowBackboarddSwPatch = forceSw && forceSw[0] == '1';
                 if (isBackboarddTarget && !sharedOverlayPath.empty() && !allowBackboarddSwPatch) {

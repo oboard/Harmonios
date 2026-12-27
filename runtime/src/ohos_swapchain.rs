@@ -1362,7 +1362,7 @@ impl OhosSwapchain {
 
         let is_landscape = src_width > src_height;
         let flip_180 = is_landscape && !crate::darwin::sysctl::is_iphone_duo();
-        LAST_SRC_LANDSCAPE.store(is_landscape, std::sync::atomic::Ordering::Release);
+        record_source_orientation(is_landscape);
         let (effective_tex, eff_w, eff_h, src_matches_swapchain) = if self.needs_blit
             && !self.rgba_blit_init_failed
         {
@@ -1673,7 +1673,7 @@ impl PresentCore {
                 && is_landscape
                 && !crate::darwin::sysctl::is_iphone_duo();
             if !src_matches_swapchain {
-                LAST_SRC_LANDSCAPE.store(is_landscape, std::sync::atomic::Ordering::Release);
+                record_source_orientation(is_landscape);
             }
             if (src_matches_swapchain || !self.needs_blit) && same_extent && !flip_180 {
                 let region = vk::ImageCopy {
@@ -2085,19 +2085,24 @@ pub unsafe extern "C" fn hm_metal_objc_swapchain_present(
     })
 }
 
-/// Present a shared GPU `IOSurface` (and optional GPU overlay `IOSurface`s) directly
-/// onto `swapchain` on `queue` with zero CPU pixel copies.
-/// Returns 0 on OK, 1 on SUBOPTIMAL, 2 on OUT_OF_DATE, -1 on error / missing GPU backing.
-/// # Safety
-/// `swapchain` and `queue` must be valid live handles; `overlay_surface_ids` may be null or point to `overlay_count` readable IDs.
 static LAST_SRC_LANDSCAPE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+// ArkTS sizes its single XComponent from the scanout, including CPU fallback.
+pub(crate) fn record_source_orientation(landscape: bool) {
+    LAST_SRC_LANDSCAPE.store(landscape, std::sync::atomic::Ordering::Release);
+}
 
 #[no_mangle]
 pub extern "C" fn hm_metal_objc_swapchain_is_landscape() -> bool {
     LAST_SRC_LANDSCAPE.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Present a shared GPU `IOSurface` (and optional GPU overlay `IOSurface`s) directly
+/// onto `swapchain` on `queue` with zero CPU pixel copies.
+/// Returns 0 on OK, 1 on SUBOPTIMAL, 2 on OUT_OF_DATE, -1 on error / missing GPU backing.
+/// # Safety
+/// `swapchain` and `queue` must be valid live handles; `overlay_surface_ids` may be null or point to `overlay_count` readable IDs.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_swapchain_present_iosurface(
     swapchain: u64,

@@ -232,6 +232,7 @@ struct HmGpuDrawAction {
 // ---- Core Rust Metal-to-Vulkan FFI (`runtime/src/metal_objc.rs`) ----
 const char *hm_metal_objc_last_error();
 uint64_t hm_metal_objc_device_create();
+size_t hm_metal_pipeline_report(char *buf, size_t cap);
 uint64_t hm_metal_objc_get_shared_device();
 uint64_t hm_metal_objc_get_shared_queue();
 void hm_metal_objc_device_release(uint64_t device);
