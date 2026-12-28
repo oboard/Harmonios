@@ -1380,6 +1380,23 @@ export function App() {
             ? `${st.baseUrl}/frame.bmp?seq=${st.seq}`
             : "";
 
+          const btnColor = isDark() ? "#4d5060" : "#38383d";
+          const isLandscape = landscape();
+          const isDuoUnfolded =
+            metrics.kind === "duo" && duoFoldMode() !== "folded";
+          const isIphonePortrait =
+            (metrics.kind === "iphone" ||
+              (metrics.kind === "duo" && duoFoldMode() === "folded")) &&
+            !isLandscape;
+          const isIphoneLandscape =
+            (metrics.kind === "iphone" ||
+              (metrics.kind === "duo" && duoFoldMode() === "folded")) &&
+            isLandscape;
+          const isWatch = metrics.kind === "watch";
+
+          const watchBandWidth = Math.round(metrics.width * 0.56);
+          const watchBandHeight = Math.round(metrics.height * 0.24);
+
           return (
             <View
               style={{
@@ -1389,91 +1406,325 @@ export function App() {
                 padding: 14,
               }}
             >
-              <View style={{ flexDirection: "row", alignItems: "center" }}>
-                {(metrics.kind === "iphone" || metrics.kind === "duo") && (
-                  <View style={{ marginRight: -1, gap: 8 }}>
+              <View style={{ alignItems: "center" }}>
+                {/* Top edge: Apple Watch top band OR iPhone landscape buttons OR iPhone Duo top-right button */}
+                {isWatch && (
+                  <View
+                    style={{
+                      width: watchBandWidth,
+                      height: watchBandHeight,
+                      marginBottom: -10,
+                      borderTopLeftRadius: 16,
+                      borderTopRightRadius: 16,
+                      borderCurve: "continuous",
+                      backgroundColor: isDark() ? "#2a2d36" : "#d4d5dc",
+                      borderWidth: 1,
+                      borderBottomWidth: 0,
+                      borderColor: isDark() ? "#3d414e" : "#c0c2cc",
+                    }}
+                  />
+                )}
+
+                {isIphoneLandscape && (
+                  <View
+                    style={{
+                      width: metrics.width,
+                      flexDirection: "row",
+                      justifyContent: "flex-start",
+                      paddingLeft: Math.round(metrics.width * 0.17),
+                      gap: 8,
+                      marginBottom: -1,
+                    }}
+                  >
                     <View
                       style={{
-                        width: 3,
-                        height: 18,
+                        width: 18,
+                        height: 3,
                         borderRadius: 2,
-                        backgroundColor: isDark() ? "#4a4d5c" : "#3a3a3c",
-                        marginBottom: 8,
+                        backgroundColor: btnColor,
+                        marginRight: 6,
                       }}
                     />
                     <View
                       style={{
-                        width: 3,
-                        height: 34,
+                        width: 36,
+                        height: 3,
                         borderRadius: 2,
-                        backgroundColor: isDark() ? "#4a4d5c" : "#3a3a3c",
+                        backgroundColor: btnColor,
                       }}
                     />
                     <View
                       style={{
-                        width: 3,
-                        height: 34,
+                        width: 36,
+                        height: 3,
                         borderRadius: 2,
-                        backgroundColor: isDark() ? "#4a4d5c" : "#3a3a3c",
+                        backgroundColor: btnColor,
                       }}
                     />
                   </View>
                 )}
 
-                <View
-                  style={{
-                    width: metrics.width,
-                    height: metrics.height,
-                    borderRadius: metrics.radius,
-                    borderCurve: "continuous",
-                    backgroundColor: "#000000",
-                    borderWidth: 6,
-                    borderColor: isDark() ? "#383b48" : "#222226",
-                    boxShadow: isDark()
-                      ? "0 20px 50px rgba(0,0,0,0.55)"
-                      : "0 18px 44px rgba(0,0,0,0.18)",
-                    overflow: "hidden",
-                  }}
-                >
+                {isDuoUnfolded && (
                   <View
-                    onStartShouldSetResponder={() => true}
-                    onResponderGrant={handleResponderGrant}
-                    onResponderRelease={handleResponderRelease}
-                    onLayout={(e: any) => {
-                      const layout = e?.nativeEvent?.layout ?? e;
-                      if (layout?.width && layout?.height) {
-                        screenBox.set({
-                          width: layout.width,
-                          height: layout.height,
-                        });
-                      }
+                    style={{
+                      width: metrics.width,
+                      flexDirection: "row",
+                      justifyContent: "flex-end",
+                      paddingRight: Math.round(metrics.width * 0.14),
+                      gap: 10,
+                      marginBottom: -1,
                     }}
-                    style={{ flex: 1, backgroundColor: "#000000" }}
                   >
-                    {hasLiveFrame ? (
-                      <Image
-                        src={liveUrl}
-                        fadeDuration={0}
-                        style={{ width: "100%", height: "100%" }}
-                      />
-                    ) : (
-                      <BootScreen
-                        progress={bootProgress()}
-                        stageText={st.status}
-                        booting={st.booting}
-                      />
-                    )}
-                  </View>
-                </View>
-
-                {(metrics.kind === "iphone" || metrics.kind === "duo") && (
-                  <View style={{ marginLeft: -1 }}>
                     <View
                       style={{
-                        width: 3,
-                        height: 54,
+                        width: 44,
+                        height: 3,
                         borderRadius: 2,
-                        backgroundColor: isDark() ? "#4a4d5c" : "#3a3a3c",
+                        backgroundColor: btnColor,
+                      }}
+                    />
+                  </View>
+                )}
+
+                {/* Middle row: Left buttons + Device Shell + Right buttons */}
+                <View style={{ flexDirection: "row", alignItems: "flex-start" }}>
+                  {/* Left edge: iPhone portrait Action + Volume Up/Down in upper third */}
+                  {isIphonePortrait && (
+                    <View
+                      style={{
+                        marginRight: -1,
+                        marginTop: Math.round(metrics.height * 0.17),
+                        gap: 8,
+                        alignItems: "flex-end",
+                      }}
+                    >
+                      <View
+                        role="button"
+                        accessibilityLabel="Action Button"
+                        onPress={() => pushToast({ title: "Action Button" })}
+                        style={{
+                          width: 3,
+                          height: 18,
+                          borderRadius: 2,
+                          backgroundColor: btnColor,
+                          marginBottom: 8,
+                        }}
+                      />
+                      <View
+                        role="button"
+                        accessibilityLabel="Volume Up"
+                        onPress={() => EmulatorNative.sendKey("VOLUME_UP")}
+                        style={{
+                          width: 3,
+                          height: 36,
+                          borderRadius: 2,
+                          backgroundColor: btnColor,
+                        }}
+                      />
+                      <View
+                        role="button"
+                        accessibilityLabel="Volume Down"
+                        onPress={() => EmulatorNative.sendKey("VOLUME_DOWN")}
+                        style={{
+                          width: 3,
+                          height: 36,
+                          borderRadius: 2,
+                          backgroundColor: btnColor,
+                        }}
+                      />
+                    </View>
+                  )}
+
+                  {/* Outer Hardware Shell */}
+                  <View
+                    style={{
+                      width: metrics.width,
+                      height: metrics.height,
+                      borderRadius: metrics.radius,
+                      borderCurve: "continuous",
+                      backgroundColor: "#000000",
+                      borderWidth: isWatch ? 9 : 6,
+                      borderColor: isWatch
+                        ? isDark()
+                          ? "#4b4f5e"
+                          : "#32343b"
+                        : isDark()
+                        ? "#383b48"
+                        : "#222226",
+                      boxShadow: isDark()
+                        ? "0 20px 50px rgba(0,0,0,0.55)"
+                        : "0 18px 44px rgba(0,0,0,0.18)",
+                      overflow: "hidden",
+                    }}
+                  >
+                    <View
+                      onStartShouldSetResponder={() => true}
+                      onResponderGrant={handleResponderGrant}
+                      onResponderRelease={handleResponderRelease}
+                      onLayout={(e: any) => {
+                        const layout = e?.nativeEvent?.layout ?? e;
+                        if (layout?.width && layout?.height) {
+                          screenBox.set({
+                            width: layout.width,
+                            height: layout.height,
+                          });
+                        }
+                      }}
+                      style={{ flex: 1, backgroundColor: "#000000" }}
+                    >
+                      {hasLiveFrame ? (
+                        <Image
+                          src={liveUrl}
+                          fadeDuration={0}
+                          style={{ width: "100%", height: "100%" }}
+                        />
+                      ) : (
+                        <BootScreen
+                          progress={bootProgress()}
+                          stageText={st.status}
+                          booting={st.booting}
+                        />
+                      )}
+                    </View>
+                  </View>
+
+                  {/* Right edge: iPhone portrait Power button (upper-third, aligned opposite Volume) */}
+                  {isIphonePortrait && (
+                    <View
+                      style={{
+                        marginLeft: -1,
+                        marginTop: Math.round(metrics.height * 0.24),
+                      }}
+                    >
+                      <View
+                        role="button"
+                        accessibilityLabel="Side Button"
+                        onPress={() => EmulatorNative.sendKey("POWER")}
+                        style={{
+                          width: 3,
+                          height: 58,
+                          borderRadius: 2,
+                          backgroundColor: btnColor,
+                        }}
+                      />
+                    </View>
+                  )}
+
+                  {/* Right edge: iPhone Duo unfolded side rocker + power button */}
+                  {isDuoUnfolded && (
+                    <View
+                      style={{
+                        marginLeft: -1,
+                        marginTop: Math.round(metrics.height * 0.26),
+                        gap: 14,
+                      }}
+                    >
+                      <View
+                        role="button"
+                        accessibilityLabel="Side Button"
+                        onPress={() => EmulatorNative.sendKey("POWER")}
+                        style={{
+                          width: 3,
+                          height: 40,
+                          borderRadius: 2,
+                          backgroundColor: btnColor,
+                        }}
+                      />
+                      <View
+                        role="button"
+                        accessibilityLabel="Volume Rocker"
+                        onPress={() => EmulatorNative.sendKey("VOLUME_UP")}
+                        style={{
+                          width: 3,
+                          height: 62,
+                          borderRadius: 2,
+                          backgroundColor: btnColor,
+                        }}
+                      />
+                    </View>
+                  )}
+
+                  {/* Right edge: Apple Watch Digital Crown + Side Button */}
+                  {isWatch && (
+                    <View
+                      style={{
+                        marginLeft: -2,
+                        marginTop: Math.round(metrics.height * 0.21),
+                        gap: 16,
+                      }}
+                    >
+                      <View
+                        role="button"
+                        accessibilityLabel="Digital Crown"
+                        onPress={() => {
+                          EmulatorNative.sendKey("HOME");
+                          pushToast({ title: "Digital Crown" });
+                        }}
+                        style={{
+                          width: 8,
+                          height: 36,
+                          borderTopRightRadius: 4,
+                          borderBottomRightRadius: 4,
+                          borderCurve: "continuous",
+                          backgroundColor: isDark() ? "#636878" : "#454852",
+                          borderWidth: 1,
+                          borderLeftWidth: 0,
+                          borderColor: isDark() ? "#7a8094" : "#2b2d33",
+                        }}
+                      />
+                      <View
+                        role="button"
+                        accessibilityLabel="Side Button"
+                        onPress={() => {
+                          EmulatorNative.sendKey("APP_SWITCH");
+                          pushToast({ title: "Side Button" });
+                        }}
+                        style={{
+                          width: 4,
+                          height: 46,
+                          borderTopRightRadius: 3,
+                          borderBottomRightRadius: 3,
+                          backgroundColor: isDark() ? "#545866" : "#3a3c44",
+                        }}
+                      />
+                    </View>
+                  )}
+                </View>
+
+                {/* Bottom edge: Apple Watch bottom band OR iPhone landscape Power button */}
+                {isWatch && (
+                  <View
+                    style={{
+                      width: watchBandWidth,
+                      height: watchBandHeight,
+                      marginTop: -10,
+                      borderBottomLeftRadius: 16,
+                      borderBottomRightRadius: 16,
+                      borderCurve: "continuous",
+                      backgroundColor: isDark() ? "#2a2d36" : "#d4d5dc",
+                      borderWidth: 1,
+                      borderTopWidth: 0,
+                      borderColor: isDark() ? "#3d414e" : "#c0c2cc",
+                    }}
+                  />
+                )}
+
+                {isIphoneLandscape && (
+                  <View
+                    style={{
+                      width: metrics.width,
+                      flexDirection: "row",
+                      justifyContent: "flex-start",
+                      paddingLeft: Math.round(metrics.width * 0.24),
+                      marginTop: -1,
+                    }}
+                  >
+                    <View
+                      style={{
+                        width: 58,
+                        height: 3,
+                        borderRadius: 2,
+                        backgroundColor: btnColor,
                       }}
                     />
                   </View>
