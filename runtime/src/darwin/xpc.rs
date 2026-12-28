@@ -2353,7 +2353,7 @@ fn should_unblock_local_only_sync_reply_wait(
     // injects `MACH_NOTIFY_SEND_ONCE` before `dmr_reply_port` is populated,
     // causing `libdispatch` to abort with "Reply received on unexpected port".
     #[cfg(unix)]
-    if crate::mach_hub::hub_sock_path().is_some() && elapsed < Duration::from_secs(5) {
+    if crate::mach_hub::hub_sock_path().is_some() && elapsed < Duration::from_millis(1500) {
         return false;
     }
     if (a[1] & 0x4000) != 0 && elapsed < Duration::from_secs(3) {

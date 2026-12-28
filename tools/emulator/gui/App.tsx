@@ -16,7 +16,7 @@ import { Window } from "nsh/desktop";
 import { EmulatorNative } from "harmonios-emulator-native";
 
 type DeviceProfile = "iphone" | "duo" | "watch";
-type DrawerTab = "none" | "logs" | "info" | "controls";
+type DrawerTab = "none" | "logs" | "info" | "controls" | "create";
 
 interface SessionState {
   profile: DeviceProfile;
@@ -56,36 +56,39 @@ interface DragState {
 }
 
 interface DeviceEntry {
-  id: DeviceProfile;
-  title: string;
-  subtitle: string;
-  version: string;
-  osLabel: string;
+  id: string;
+  name: string;
+  model: string;
+  profile: DeviceProfile;
+  osVersion: string;
+  osName: string;
+  duoUnfolded: boolean;
+  available: boolean;
+  dataDir: string;
+  createdAt: number;
 }
 
-const DEVICES: DeviceEntry[] = [
-  {
-    id: "duo",
-    title: "iPhone Duo",
-    subtitle: "Simulator",
-    version: "27.3",
-    osLabel: "iOS 27.3",
-  },
-  {
-    id: "iphone",
-    title: "iPhone",
-    subtitle: "iPhone 16 Pro",
-    version: "27.3",
-    osLabel: "iOS 27.3",
-  },
-  {
-    id: "watch",
-    title: "Apple Watch",
-    subtitle: "Apple Watch Series 10",
-    version: "27.3",
-    osLabel: "watchOS 27.3",
-  },
-];
+interface DeviceStore {
+  selectedId: string;
+  devices: DeviceEntry[];
+}
+
+const EMPTY_STORE: DeviceStore = {
+  selectedId: "",
+  devices: [],
+};
+
+function parseStore(raw: string, fallback: DeviceStore): DeviceStore {
+  try {
+    const parsed = JSON.parse(raw) as DeviceStore;
+    if (parsed && Array.isArray(parsed.devices)) {
+      return parsed;
+    }
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
 
 const EMPTY_STATE: SessionState = {
   profile: "duo",
@@ -517,6 +520,9 @@ function PillIconButton(props: {
 }
 
 function App() {
+  const store = signal<DeviceStore>(
+    parseStore(EmulatorNative.listDevices(), EMPTY_STORE),
+  );
   const state = signal<SessionState>(
     parseState(EmulatorNative.getState(), EMPTY_STATE),
   );
@@ -529,6 +535,9 @@ function App() {
   const drag = signal<DragState | null>(null);
   const settledSeq = signal(0);
   const binaryPath = signal("");
+  const newDevName = signal("");
+  const newDevProfile = signal<DeviceProfile>("iphone");
+  const newDevVersion = signal("27.3");
   const lastFeedback = signal<{ text: string; px: number; py: number } | null>(
     null,
   );
@@ -538,28 +547,43 @@ function App() {
     state.set(parseState(EmulatorNative.getState(), state()));
   };
 
-  // Initialize to iPhone Duo unfolded outside reactive tracking pass
-  setTimeout(() => {
-    state.set(parseState(EmulatorNative.setProfile("duo"), state()));
-    state.set(parseState(EmulatorNative.setDuoUnfolded(true), state()));
-  }, 0);
+  const refreshStore = () => {
+    store.set(parseStore(EmulatorNative.listDevices(), store()));
+  };
+
   const timer = setInterval(refreshState, 250);
   cleanup(() => clearInterval(timer));
 
-  const activeDeviceEntry = () => {
-    const cur = state().profile;
-    return DEVICES.find((d) => d.id === cur) ?? DEVICES[0];
+  const activeDeviceEntry = (): DeviceEntry => {
+    const s = store();
+    return (
+      s.devices.find((d) => d.id === s.selectedId) ??
+      s.devices[0] ?? {
+        id: "default",
+        name: state().deviceName || "iPhone Duo",
+        model: "Simulator",
+        profile: state().profile,
+        osVersion: "27.3",
+        osName: state().profile === "watch" ? "watchOS" : "iOS",
+        duoUnfolded: state().duoUnfolded,
+        available: true,
+        dataDir: "",
+        createdAt: 0,
+      }
+    );
   };
 
-  const filteredDevices = () => {
+  const filteredDevices = (wantAvailable: boolean) => {
     const q = searchQuery().trim().toLowerCase();
-    if (!q) return DEVICES;
-    return DEVICES.filter(
-      (d) =>
-        d.title.toLowerCase().includes(q) ||
-        d.subtitle.toLowerCase().includes(q) ||
-        d.version.toLowerCase().includes(q),
-    );
+    return store().devices.filter((d) => {
+      if (d.available !== wantAvailable) return false;
+      if (!q) return true;
+      return (
+        d.name.toLowerCase().includes(q) ||
+        d.model.toLowerCase().includes(q) ||
+        d.osVersion.toLowerCase().includes(q)
+      );
+    });
   };
 
   const screenDims = () => {
@@ -675,8 +699,48 @@ function App() {
     }
   };
 
-  const selectDevice = (id: DeviceProfile) => {
-    state.set(parseState(EmulatorNative.setProfile(id), state()));
+  const selectDeviceById = (id: string) => {
+    store.set(parseStore(EmulatorNative.selectDevice(id), store()));
+    refreshState();
+  };
+
+  const selectDevice = (profile: DeviceProfile) => {
+    const match = store().devices.find((d) => d.profile === profile);
+    if (match) {
+      selectDeviceById(match.id);
+    } else {
+      state.set(parseState(EmulatorNative.setProfile(profile), state()));
+    }
+  };
+
+  const createNewDevice = () => {
+    const prof = newDevProfile();
+    const model =
+      prof === "duo"
+        ? "Simulator"
+        : prof === "watch"
+          ? "Apple Watch Series 10"
+          : "iPhone 16 Pro";
+    store.set(
+      parseStore(
+        EmulatorNative.createDevice(
+          newDevName().trim(),
+          prof,
+          model,
+          newDevVersion().trim() || "27.3",
+        ),
+        store(),
+      ),
+    );
+    newDevName.set("");
+    drawerTab.set("none");
+    refreshState();
+  };
+
+  const deleteSelectedDevice = () => {
+    const cur = activeDeviceEntry();
+    store.set(parseStore(EmulatorNative.deleteDevice(cur.id), store()));
+    refreshState();
   };
 
   const toggleBoot = () => {
@@ -743,12 +807,16 @@ function App() {
                 <PillIconButton
                   icon="plus"
                   size={13}
-                  onPress={() => toggleDrawer("controls")}
+                  active={drawerTab() === "create"}
+                  onPress={() => toggleDrawer("create")}
                 />
                 <PillIconButton
                   icon="filter"
                   size={13}
-                  onPress={() => searchQuery.set("")}
+                  onPress={() => {
+                    searchQuery.set("");
+                    refreshStore();
+                  }}
                 />
               </PillGroup>
               <PillGroup height={28}>
@@ -811,18 +879,18 @@ function App() {
 
               <View style={{ gap: 2 }}>
                 {() =>
-                  filteredDevices().map((dev) => {
-                    const selected = state().profile === dev.id;
+                  filteredDevices(true).map((dev) => {
+                    const selected = store().selectedId === dev.id;
                     const iconName: VectorIconName =
-                      dev.id === "duo"
+                      dev.profile === "duo"
                         ? "device-duo"
-                        : dev.id === "watch"
+                        : dev.profile === "watch"
                           ? "device-watch"
                           : "device-iphone";
                     return (
                       <View
                         role="button"
-                        onPress={() => selectDevice(dev.id)}
+                        onPress={() => selectDeviceById(dev.id)}
                         style={{
                           flexDirection: "row",
                           alignItems: "center",
@@ -868,7 +936,7 @@ function App() {
                               color: selected ? TEXT_PRIMARY : "#d2d4e0",
                             }}
                           >
-                            {dev.title}
+                            {dev.name}
                           </Text>
                           <Text
                             style={{
@@ -877,7 +945,7 @@ function App() {
                               marginTop: 1,
                             }}
                           >
-                            {dev.subtitle}
+                            {dev.model}
                           </Text>
                         </View>
                         <Text
@@ -886,7 +954,7 @@ function App() {
                             color: TEXT_MUTED,
                           }}
                         >
-                          {dev.version}
+                          {dev.osVersion}
                         </Text>
                       </View>
                     );
@@ -906,6 +974,63 @@ function App() {
               >
                 Unavailable
               </Text>
+
+              <View style={{ gap: 2 }}>
+                {() =>
+                  filteredDevices(false).map((dev) => {
+                    const selected = store().selectedId === dev.id;
+                    const iconName: VectorIconName =
+                      dev.profile === "duo"
+                        ? "device-duo"
+                        : dev.profile === "watch"
+                          ? "device-watch"
+                          : "device-iphone";
+                    return (
+                      <View
+                        role="button"
+                        onPress={() => selectDeviceById(dev.id)}
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          paddingHorizontal: 8,
+                          paddingVertical: 7,
+                          borderRadius: 9,
+                          borderCurve: "continuous",
+                          opacity: 0.6,
+                          backgroundColor: selected
+                            ? "rgba(255,255,255,0.08)"
+                            : "transparent",
+                          gap: 9,
+                        }}
+                      >
+                        <View
+                          style={{
+                            width: 28,
+                            height: 28,
+                            borderRadius: 14,
+                            backgroundColor: "rgba(255,255,255,0.05)",
+                            alignItems: "center",
+                            justifyContent: "center",
+                          }}
+                        >
+                          <VectorIcon name={iconName} size={16} color="#6b7085" />
+                        </View>
+                        <View style={{ flex: 1 }}>
+                          <Text style={{ fontSize: 12.5, color: "#9da0b5" }}>
+                            {dev.name}
+                          </Text>
+                          <Text style={{ fontSize: 11, color: TEXT_MUTED, marginTop: 1 }}>
+                            {dev.model}
+                          </Text>
+                        </View>
+                        <Text style={{ fontSize: 11, color: TEXT_MUTED }}>
+                          {dev.osVersion}
+                        </Text>
+                      </View>
+                    );
+                  })
+                }
+              </View>
             </Scroll>
           </View>
         ) : null
@@ -947,7 +1072,7 @@ function App() {
                     color: TEXT_PRIMARY,
                   }}
                 >
-                  {() => activeDeviceEntry().title}
+                  {() => activeDeviceEntry().name}
                 </Text>
                 {() =>
                   state().booting ? (
@@ -968,11 +1093,11 @@ function App() {
                   color: TEXT_MUTED,
                 }}
               >
-                {() =>
-                  state().booting
-                    ? `${activeDeviceEntry().osLabel} · Running`
-                    : activeDeviceEntry().osLabel
-                }
+                {() => {
+                  const dev = activeDeviceEntry();
+                  const label = `${dev.osName} ${dev.osVersion}`;
+                  return state().booting ? `${label} · Running` : label;
+                }}
               </Text>
             </View>
           </View>
@@ -1363,7 +1488,9 @@ function App() {
                       ? "Runtime Console"
                       : drawerTab() === "info"
                         ? "Device Information"
-                        : "Simulator Controls"}
+                        : drawerTab() === "create"
+                          ? "New Simulator"
+                          : "Simulator Controls"}
                   </Text>
                   <View
                     role="button"
@@ -1374,7 +1501,82 @@ function App() {
                   </View>
                 </View>
 
-                {drawerTab() === "controls" ? (
+                {drawerTab() === "create" ? (
+                  <View style={{ gap: 10 }}>
+                    <Text style={{ fontSize: 11, color: TEXT_MUTED }}>Device Name</Text>
+                    <Input
+                      value={newDevName()}
+                      onChange={(e) => newDevName.set(e.value)}
+                      onSubmit={createNewDevice}
+                      placeholder="e.g. My iPhone 16 Pro"
+                      style={{
+                        height: 28,
+                        borderRadius: 7,
+                        paddingHorizontal: 8,
+                        fontSize: 11.5,
+                        color: TEXT_PRIMARY,
+                        backgroundColor: "rgba(255,255,255,0.07)",
+                        borderWidth: 1,
+                        borderColor: BORDER_SUBTLE,
+                      }}
+                    />
+                    <Text style={{ fontSize: 11, color: TEXT_MUTED }}>Device Type</Text>
+                    <View style={{ flexDirection: "row", gap: 6 }}>
+                      {(["duo", "iphone", "watch"] as DeviceProfile[]).map((p) => (
+                        <View
+                          role="button"
+                          onPress={() => newDevProfile.set(p)}
+                          style={{
+                            flex: 1,
+                            height: 28,
+                            borderRadius: 7,
+                            alignItems: "center",
+                            justifyContent: "center",
+                            backgroundColor:
+                              newDevProfile() === p ? ACCENT_BLUE : PILL_BG,
+                          }}
+                        >
+                          <Text style={{ fontSize: 11, color: TEXT_PRIMARY }}>
+                            {p === "duo" ? "Duo" : p === "watch" ? "Watch" : "iPhone"}
+                          </Text>
+                        </View>
+                      ))}
+                    </View>
+                    <Text style={{ fontSize: 11, color: TEXT_MUTED }}>OS Version</Text>
+                    <Input
+                      value={newDevVersion()}
+                      onChange={(e) => newDevVersion.set(e.value)}
+                      onSubmit={createNewDevice}
+                      placeholder="27.3"
+                      style={{
+                        height: 28,
+                        borderRadius: 7,
+                        paddingHorizontal: 8,
+                        fontSize: 11.5,
+                        color: TEXT_PRIMARY,
+                        backgroundColor: "rgba(255,255,255,0.07)",
+                        borderWidth: 1,
+                        borderColor: BORDER_SUBTLE,
+                      }}
+                    />
+                    <View
+                      role="button"
+                      onPress={createNewDevice}
+                      style={{
+                        height: 32,
+                        borderRadius: 8,
+                        backgroundColor: ACCENT_BLUE,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        marginTop: 4,
+                      }}
+                    >
+                      <Text style={{ fontSize: 12, fontWeight: "600", color: "#fff" }}>
+                        Create Simulator
+                      </Text>
+                    </View>
+                  </View>
+                ) : drawerTab() === "controls" ? (
                   <View style={{ gap: 10 }}>
                     <View
                       role="button"
@@ -1431,14 +1633,18 @@ function App() {
                 ) : drawerTab() === "info" ? (
                   <View style={{ gap: 8 }}>
                     {[
-                      ["Device", state().deviceName],
-                      ["OS", activeDeviceEntry().osLabel],
+                      ["Device", activeDeviceEntry().name],
+                      ["Model", activeDeviceEntry().model],
+                      [
+                        "OS",
+                        `${activeDeviceEntry().osName} ${activeDeviceEntry().osVersion}`,
+                      ],
                       ["Resolution", `${state().width} × ${state().height}`],
                       ["Status", state().status],
                       ["Frames", String(state().seq)],
                       ["Traps", String(state().traps)],
                       ["TLS Traps", String(state().tlsTraps)],
-                      ["Last Event", state().lastEvent],
+                      ["Data Dir", activeDeviceEntry().dataDir || "—"],
                       ["Mirror URL", state().baseUrl || "—"],
                     ].map(([k, v]) => (
                       <View
@@ -1460,6 +1666,26 @@ function App() {
                         </Text>
                       </View>
                     ))}
+                    {() =>
+                      store().devices.length > 1 ? (
+                        <View
+                          role="button"
+                          onPress={deleteSelectedDevice}
+                          style={{
+                            height: 28,
+                            borderRadius: 7,
+                            backgroundColor: "rgba(239,68,68,0.18)",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            marginTop: 8,
+                          }}
+                        >
+                          <Text style={{ fontSize: 11, color: "#fca5a5" }}>
+                            Delete Simulator
+                          </Text>
+                        </View>
+                      ) : null
+                    }
                   </View>
                 ) : (
                   <View style={{ flex: 1, gap: 6 }}>

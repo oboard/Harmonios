@@ -74,6 +74,7 @@ fn main() -> ExitCode {
                 }
             }),
             "--ipc-dir" => value("--ipc-dir").map(|v| options.ipc_dir = Some(PathBuf::from(v))),
+            "--vpm-worker" => value("--vpm-worker").map(|v| options.vpm_worker = Some(v)),
             "--timeout-ms" => value("--timeout-ms").and_then(|v| {
                 v.parse()
                     .map(|n| options.timeout_ms = n)
@@ -119,6 +120,8 @@ fn main() -> ExitCode {
     }
     let res = if let Some(out_path) = &options.dump_preview {
         dump_preview(out_path, options.mode)
+    } else if let Some(worker) = options.vpm_worker.clone() {
+        run_vpm_worker(&worker, &options)
     } else if options.inproc {
         run_inproc(&options)
     } else if options.vpm {
@@ -149,6 +152,7 @@ fn main() -> ExitCode {
 struct Options {
     mode: ExecutionMode,
     vpm: bool,
+    vpm_worker: Option<String>,
     inproc: bool,
     ipc_dir: Option<PathBuf>,
     timeout_ms: u64,
@@ -170,6 +174,7 @@ impl Default for Options {
         Self {
             mode: ExecutionMode::SingleProcess,
             vpm: false,
+            vpm_worker: None,
             inproc: false,
             ipc_dir: None,
             timeout_ms: 60_000,
@@ -1063,6 +1068,41 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
     let started = std::time::Instant::now();
     let mut children: Vec<(&str, u32, libc::pid_t)> = Vec::new();
     for (name, guest_path, pid, want_label, host_binary) in &active {
+        // Spawn SpringBoard as a fresh execve() process so macOS launchd grants
+        // it its own XPC domain for MTLCompilerService (MoltenVK shader compile),
+        // avoiding fork()-without-exec ESRCH when backboardd already holds one.
+        if *name == "SpringBoard" {
+            if let Ok(exe) = std::env::current_exe() {
+                let mut cmd = std::process::Command::new(exe);
+                cmd.args(["--vpm-worker", "SpringBoard"]);
+                if let Some(ref c) = options.cache {
+                    cmd.arg("--cache").arg(c);
+                }
+                if let Some(ref ci) = options.cache_info {
+                    cmd.arg("--cache-info").arg(ci);
+                }
+                for dir in &options.rootfs {
+                    cmd.arg("--rootfs").arg(dir);
+                }
+                cmd.arg("--ipc-dir").arg(&ipc_dir);
+                cmd.arg("--max-traps").arg(options.max_traps.to_string());
+                cmd.arg("--run-ms").arg(options.run_ms.to_string());
+                if options.quiet {
+                    cmd.arg("--quiet");
+                }
+                match cmd.spawn() {
+                    Ok(child) => {
+                        let child_pid = child.id() as libc::pid_t;
+                        std::mem::forget(child);
+                        children.push((name, *pid, child_pid));
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("[vpm] exec SpringBoard worker failed ({e}), falling back to fork");
+                    }
+                }
+            }
+        }
         let child_pid = unsafe { libc::fork() };
         if child_pid < 0 {
             return Err(format!("fork {name} failed"));
@@ -1459,4 +1499,150 @@ fn print_human(outcome: &Outcome, image: &Image, backend: &Backend) {
     if !outcome.detail.is_empty() {
         println!("detail     {}", outcome.detail);
     }
+}
+
+/// Standalone `execve()`'d VPM worker process (used for `SpringBoard` so macOS
+/// gives it a fresh XPC domain for `MTLCompilerService` / MoltenVK).
+fn run_vpm_worker(worker_name: &str, options: &Options) -> Result<bool, String> {
+    let cache_path = options
+        .cache
+        .as_ref()
+        .ok_or("--vpm-worker requires --cache")?;
+    let info_path = options
+        .cache_info
+        .as_ref()
+        .ok_or("--vpm-worker requires --cache-info")?;
+    for dir in &options.rootfs {
+        harmonios_runtime::host::posix::set_rootfs(dir);
+        if dir
+            .join("System/Library/CoreServices/SystemVersion.plist")
+            .exists()
+        {
+            harmonios_runtime::darwin::sysctl::load_identity_from_ios_root(dir);
+        }
+    }
+    let info = CacheInfo::load(info_path)?;
+    let cache = LoadedSharedCache::load(cache_path, &info)?;
+    let ipc_dir = options
+        .ipc_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/tmp/hm_emulator_ipc"));
+    let surfaces_dir = ipc_dir.join("surfaces");
+    let _ = std::fs::create_dir_all(&surfaces_dir);
+    let hub_sock = ipc_dir.join("hub.sock");
+
+    let wait_start = std::time::Instant::now();
+    while !hub_sock.exists() && wait_start.elapsed() < std::time::Duration::from_secs(15) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if !hub_sock.exists() {
+        return Err(format!("[worker {worker_name}] hub.sock never appeared"));
+    }
+    harmonios_runtime::mach_hub::set_hub_sock_path(Some(hub_sock.clone()));
+    let client = harmonios_runtime::host::HubRelayClient::new(hub_sock.clone());
+    let default_pid = 3u32;
+    let _ = client.register_process(default_pid, worker_name);
+
+    let bs_wait = std::time::Instant::now();
+    while bs_wait.elapsed() < std::time::Duration::from_secs(15) {
+        if let Ok(Some(_)) = client.lookup_service("com.apple.xpc.launchd.bootstrap") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    let label = format!("com.apple.{worker_name}");
+    let mut run_pid = default_pid;
+    let mut run_guest_path = "/System/Library/CoreServices/SpringBoard.app/SpringBoard".to_string();
+    let mut run_argv: Vec<String> = Vec::new();
+    let mut run_envp: Vec<String> = Vec::new();
+    let mut run_bootstrap_target: Option<(u32, String)> = None;
+
+    let sp_wait = std::time::Instant::now();
+    while sp_wait.elapsed() < std::time::Duration::from_secs(300) {
+        if let Ok(Some(job)) = client.poll_spawn(&label) {
+            run_pid = job.pid;
+            run_guest_path = job.executable;
+            run_argv = job.argv;
+            run_envp = job.envp;
+            run_bootstrap_target = job.bootstrap_target;
+            let _ = client.register_process(run_pid, &run_guest_path);
+            eprintln!(
+                "[exec {worker_name}] claimed launchd {label} pid={run_pid} exec={run_guest_path} argv={run_argv:?}"
+            );
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    if run_argv.is_empty() {
+        return Ok(true);
+    }
+
+    let ws_wait = std::time::Instant::now();
+    while ws_wait.elapsed() < std::time::Duration::from_secs(60) {
+        if let Ok(Some(_)) = client.lookup_service("svc_owner:com.apple.backboard.watchdog") {
+            eprintln!(
+                "[exec {worker_name}] backboard.watchdog ready after {}ms",
+                ws_wait.elapsed().as_millis()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    if std::env::var("HM_NATIVE_TIER1").as_deref() == Ok("1") {
+        harmonios_runtime::mach_hub::set_native_tier1_interception(true);
+    }
+    harmonios_runtime::iosurface::set_shared_fd_dir(&surfaces_dir.to_string_lossy());
+    let run_host_binary = options
+        .rootfs
+        .iter()
+        .map(|root| root.join(run_guest_path.trim_start_matches('/')))
+        .find(|p| p.exists())
+        .ok_or_else(|| format!("[exec {worker_name}] binary not found: {run_guest_path}"))?;
+
+    let backend = Backend::new(backend::Config {
+        log: None,
+        max_traps: options.max_traps,
+        echo_console: !options.quiet,
+        pid: run_pid,
+    })?;
+    if let Some((target_pid, ref svc)) = run_bootstrap_target {
+        unsafe {
+            let proc_ref = &*backend.process();
+            let _ = harmonios_runtime::mach_hub::MachHub::global()
+                .bind_remote_bootstrap_port(proc_ref, target_pid, svc);
+        }
+    }
+    if std::env::var("HM_OS_ACTIVITY_DT_MODE").as_deref() == Ok("1")
+        && !run_envp.iter().any(|e| e.starts_with("OS_ACTIVITY_DT_MODE="))
+    {
+        run_envp.push("OS_ACTIVITY_DT_MODE=1".to_string());
+    }
+    harmonios_runtime::darwin::vpm_proc::register_process(run_pid, 1, 501, 501, &run_guest_path);
+    eprintln!(
+        "[exec {worker_name}] launching pid={run_pid} os_pid={} exec={run_guest_path}",
+        std::process::id()
+    );
+    let run_ms = options.run_ms.max(500);
+    let outcome = guest::run_dyld_with_args(
+        &run_host_binary,
+        &run_guest_path,
+        &run_argv,
+        &run_envp,
+        &cache,
+        &backend,
+        options.max_traps,
+        run_ms,
+    )?;
+    eprintln!(
+        "[exec {worker_name}] pid={run_pid} exec={run_guest_path} status={} traps={} tls={} elapsed={}ms {}",
+        outcome.status_label(),
+        backend.trap_count(),
+        harmonios_emulator::signals::tls_trap_count(),
+        outcome.elapsed.as_millis(),
+        outcome.detail
+    );
+    Ok(true)
 }

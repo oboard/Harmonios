@@ -13,7 +13,149 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceRecord {
+    id: String,
+    name: String,
+    model: String,
+    profile: String,
+    os_version: String,
+    os_name: String,
+    duo_unfolded: bool,
+    available: bool,
+    data_dir: String,
+    created_at: u64,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceStoreData {
+    selected_id: String,
+    devices: Vec<DeviceRecord>,
+}
+
+fn emulator_data_root() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join(".harmonios")
+        .join("emulator")
+}
+
+fn devices_json_path() -> PathBuf {
+    emulator_data_root().join("devices.json")
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn default_device_store() -> DeviceStoreData {
+    let root = emulator_data_root().join("devices");
+    let now = now_unix_secs();
+    let has_273 = detect_ios273_boot_assets().is_some();
+    DeviceStoreData {
+        selected_id: "sim-iphone-duo-273".into(),
+        devices: vec![
+            DeviceRecord {
+                id: "sim-iphone-duo-273".into(),
+                name: "iPhone Duo".into(),
+                model: "Simulator".into(),
+                profile: "duo".into(),
+                os_version: "27.3".into(),
+                os_name: "iOS".into(),
+                duo_unfolded: true,
+                available: has_273,
+                data_dir: root.join("sim-iphone-duo-273").to_string_lossy().into_owned(),
+                created_at: now,
+            },
+            DeviceRecord {
+                id: "sim-iphone-16-pro-273".into(),
+                name: "iPhone".into(),
+                model: "iPhone 16 Pro".into(),
+                profile: "iphone".into(),
+                os_version: "27.3".into(),
+                os_name: "iOS".into(),
+                duo_unfolded: false,
+                available: has_273,
+                data_dir: root.join("sim-iphone-16-pro-273").to_string_lossy().into_owned(),
+                created_at: now,
+            },
+            DeviceRecord {
+                id: "sim-apple-watch-273".into(),
+                name: "Apple Watch".into(),
+                model: "Apple Watch Series 10".into(),
+                profile: "watch".into(),
+                os_version: "27.3".into(),
+                os_name: "watchOS".into(),
+                duo_unfolded: false,
+                available: has_273,
+                data_dir: root.join("sim-apple-watch-273").to_string_lossy().into_owned(),
+                created_at: now,
+            },
+        ],
+    }
+}
+
+fn save_device_store(store: &DeviceStoreData) {
+    let path = devices_json_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(store) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn load_device_store() -> DeviceStoreData {
+    let path = devices_json_path();
+    let has_273 = detect_ios273_boot_assets().is_some();
+    let mut store = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<DeviceStoreData>(&raw).ok())
+        .filter(|s| !s.devices.is_empty())
+        .unwrap_or_else(|| {
+            let seeded = default_device_store();
+            save_device_store(&seeded);
+            seeded
+        });
+    // Refresh live availability for iOS 27.3 devices from host boot assets.
+    for dev in &mut store.devices {
+        if dev.os_version.starts_with("27.3") {
+            dev.available = has_273;
+        }
+    }
+    if !store.devices.iter().any(|d| d.id == store.selected_id) {
+        if let Some(first) = store.devices.first() {
+            store.selected_id = first.id.clone();
+        }
+    }
+    store
+}
+
+fn device_store() -> &'static Mutex<DeviceStoreData> {
+    static STORE: OnceLock<Mutex<DeviceStoreData>> = OnceLock::new();
+    STORE.get_or_init(|| {
+        let data = load_device_store();
+        if let Some(sel) = data.devices.iter().find(|d| d.id == data.selected_id) {
+            let target = DeviceProfile::parse(&sel.profile).unwrap_or(DeviceProfile::Iphone);
+            session().set_profile(target);
+            if target == DeviceProfile::Duo {
+                session().set_duo_unfolded(sel.duo_unfolded);
+            }
+        }
+        Mutex::new(data)
+    })
+}
 
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -364,10 +506,147 @@ impl EmulatorNative {
     }
 
     /// Toggle `iPhone Duo` fold/unfold posture (`false` = outer `1398x2034`,
-    /// `true` = inner `2853x2007`).
+    /// `true` = inner `2853x2007`) and persist to `devices.json`.
     pub fn set_duo_unfolded(unfolded: bool) -> String {
         session().set_duo_unfolded(unfolded);
+        if let Ok(mut store) = device_store().lock() {
+            let sel_id = store.selected_id.clone();
+            if let Some(dev) = store.devices.iter_mut().find(|d| d.id == sel_id) {
+                dev.duo_unfolded = unfolded;
+                save_device_store(&store);
+            }
+        }
         serde_json::to_string(&session().snapshot()).unwrap_or_else(|_| "{}".into())
+    }
+
+    /// Return the persisted device list and selected device ID from
+    /// `~/.harmonios/emulator/devices.json`.
+    pub fn list_devices() -> String {
+        let store = device_store().lock().map(|s| s.clone()).unwrap_or_else(|_| default_device_store());
+        serde_json::to_string(&store).unwrap_or_else(|_| "{}".into())
+    }
+
+    /// Select a persisted device by ID, sync `EmulatorSession` geometry/posture,
+    /// and persist the selection to `devices.json`.
+    pub fn select_device(id: String) -> String {
+        if let Ok(mut store) = device_store().lock() {
+            if let Some(dev) = store.devices.iter().find(|d| d.id == id).cloned() {
+                store.selected_id = dev.id.clone();
+                save_device_store(&store);
+                let target = DeviceProfile::parse(&dev.profile).unwrap_or(DeviceProfile::Iphone);
+                session().set_profile(target);
+                if target == DeviceProfile::Duo {
+                    session().set_duo_unfolded(dev.duo_unfolded);
+                }
+            }
+            return serde_json::to_string(&*store).unwrap_or_else(|_| "{}".into());
+        }
+        "{}".into()
+    }
+
+    /// Create and persist a new simulator device in `~/.harmonios/emulator/devices.json`.
+    pub fn create_device(
+        name: String,
+        profile: String,
+        model: String,
+        os_version: String,
+    ) -> String {
+        let clean_name = name.trim();
+        let norm_profile = match profile.trim().to_ascii_lowercase().as_str() {
+            "duo" | "iphone-duo" | "iphone_duo" => "duo",
+            "watch" | "watchos" | "apple-watch" => "watch",
+            _ => "iphone",
+        };
+        let os_name = if norm_profile == "watch" { "watchOS" } else { "iOS" };
+        let clean_ver = if os_version.trim().is_empty() {
+            "27.3".to_string()
+        } else {
+            os_version.trim().to_string()
+        };
+        let clean_model = if model.trim().is_empty() {
+            match norm_profile {
+                "duo" => "Simulator".to_string(),
+                "watch" => "Apple Watch Series 10".to_string(),
+                _ => "iPhone 16 Pro".to_string(),
+            }
+        } else {
+            model.trim().to_string()
+        };
+        let final_name = if clean_name.is_empty() {
+            match norm_profile {
+                "duo" => "iPhone Duo".to_string(),
+                "watch" => "Apple Watch".to_string(),
+                _ => "iPhone".to_string(),
+            }
+        } else {
+            clean_name.to_string()
+        };
+        let now = now_unix_secs();
+        let id = format!("sim-{norm_profile}-{now}");
+        let data_dir = emulator_data_root().join("devices").join(&id);
+        let _ = std::fs::create_dir_all(&data_dir);
+        let available = clean_ver.starts_with("27.3") && detect_ios273_boot_assets().is_some();
+        let record = DeviceRecord {
+            id: id.clone(),
+            name: final_name,
+            model: clean_model,
+            profile: norm_profile.to_string(),
+            os_version: clean_ver,
+            os_name: os_name.to_string(),
+            duo_unfolded: norm_profile == "duo",
+            available,
+            data_dir: data_dir.to_string_lossy().into_owned(),
+            created_at: now,
+        };
+        if let Ok(mut store) = device_store().lock() {
+            store.devices.push(record.clone());
+            store.selected_id = id;
+            save_device_store(&store);
+            let target = DeviceProfile::parse(&record.profile).unwrap_or(DeviceProfile::Iphone);
+            session().set_profile(target);
+            if target == DeviceProfile::Duo {
+                session().set_duo_unfolded(record.duo_unfolded);
+            }
+            return serde_json::to_string(&*store).unwrap_or_else(|_| "{}".into());
+        }
+        "{}".into()
+    }
+
+    /// Delete a persisted device from `~/.harmonios/emulator/devices.json`.
+    pub fn delete_device(id: String) -> String {
+        if let Ok(mut store) = device_store().lock() {
+            if store.devices.len() > 1 {
+                store.devices.retain(|d| d.id != id);
+                if store.selected_id == id {
+                    if let Some(first) = store.devices.first().cloned() {
+                        store.selected_id = first.id.clone();
+                        let target = DeviceProfile::parse(&first.profile).unwrap_or(DeviceProfile::Iphone);
+                        session().set_profile(target);
+                        if target == DeviceProfile::Duo {
+                            session().set_duo_unfolded(first.duo_unfolded);
+                        }
+                    }
+                }
+                save_device_store(&store);
+            }
+            return serde_json::to_string(&*store).unwrap_or_else(|_| "{}".into());
+        }
+        "{}".into()
+    }
+
+    /// Rename a persisted device in `~/.harmonios/emulator/devices.json`.
+    pub fn rename_device(id: String, name: String) -> String {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            if let Ok(mut store) = device_store().lock() {
+                if let Some(dev) = store.devices.iter_mut().find(|d| d.id == id) {
+                    dev.name = trimmed.to_string();
+                    save_device_store(&store);
+                }
+                return serde_json::to_string(&*store).unwrap_or_else(|_| "{}".into());
+            }
+        }
+        Self::list_devices()
     }
 
     /// Launch `hm-emulator --mode vpm` in the background with
