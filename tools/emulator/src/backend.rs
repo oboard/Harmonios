@@ -11,6 +11,14 @@ use harmonios_runtime::host::posix;
 use harmonios_runtime::host::HubRelayClient;
 
 extern "C" {
+    fn hm_iokit_set_root_and_panel(
+        root_ptr: *const std::os::raw::c_char,
+        root_len: usize,
+        width: u32,
+        height: u32,
+        ppi: u32,
+        refresh_hz: u32,
+    );
     fn hm_iokit_set_present_callback(
         cb: Option<
             extern "C" fn(
@@ -125,6 +133,14 @@ impl Backend {
             );
             hm_process_set_display_refresh_rate(process, 60);
             posix::install_posix_callbacks(process);
+            hm_iokit_set_root_and_panel(
+                std::ptr::null(),
+                0,
+                DISPLAY_WIDTH,
+                DISPLAY_HEIGHT,
+                460,
+                60,
+            );
             hm_iokit_set_present_callback(Some(on_present_surface));
         }
         {
@@ -460,8 +476,34 @@ pub unsafe extern "C" fn copy_in(
 ) -> u32 {
     match unsafe { signals::check(address, size as u64, false) } {
         Ok(source) => {
-            unsafe { std::ptr::copy_nonoverlapping(source, output, size) };
-            0
+            // Fast path when the entire copy stays within a single 16 KiB page.
+            if size == 0 || ((address & 0x3fff) + (size as u64)) <= 0x4000 {
+                unsafe { std::ptr::copy_nonoverlapping(source, output, size) };
+                return 0;
+            }
+            // Cross-page copy: use Darwin `mach_vm_read_overwrite` so touching a
+            // `PROT_NONE` guard page or unmapped tail inside a registered region
+            // cleanly returns EFAULT (14) instead of raising SIGSEGV inside copy_in.
+            extern "C" {
+                fn mach_vm_read_overwrite(
+                    target_task: u32,
+                    address: u64,
+                    size: u64,
+                    data: u64,
+                    outsize: *mut u64,
+                ) -> i32;
+            }
+            #[allow(deprecated)]
+            let task = unsafe { libc::mach_task_self() };
+            let mut outsize = 0u64;
+            let kr = unsafe {
+                mach_vm_read_overwrite(task, address, size as u64, output as u64, &mut outsize)
+            };
+            if kr == 0 && outsize == size as u64 {
+                0
+            } else {
+                14 // EFAULT
+            }
         }
         Err(error) => error,
     }

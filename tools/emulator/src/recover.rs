@@ -14,11 +14,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// `sigjmp_buf` on Darwin arm64 is `int[49]` (196 bytes) with 4-byte alignment.
 /// It is over-sized here so a future header change cannot silently overflow it.
 #[repr(C, align(16))]
-pub struct JumpBuffer([u8; 256]);
+pub struct JumpBuffer(pub [u8; 256]);
 
 extern "C" {
     pub fn sigsetjmp(buffer: *mut JumpBuffer, save_mask: i32) -> i32;
-    fn siglongjmp(buffer: *mut JumpBuffer, value: i32) -> !;
+    pub fn siglongjmp(buffer: *mut JumpBuffer, value: i32) -> !;
 }
 
 thread_local! {

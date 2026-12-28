@@ -9,6 +9,30 @@ use harmonios_runtime::host::{
 };
 use std::ffi::c_void;
 
+thread_local! {
+    static SAFE_COPY_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SAFE_COPY_BUF: std::cell::UnsafeCell<crate::recover::JumpBuffer> =
+        const { std::cell::UnsafeCell::new(crate::recover::JumpBuffer([0; 256])) };
+}
+
+/// Execute `f` while armed to catch host `SIGSEGV`/`SIGBUS` (e.g. `copy_in`/`copy_out`
+/// touching a `PROT_NONE` guard page inside a registered region) and return `Err(14)` (`EFAULT`).
+pub unsafe fn with_safe_copy<F: FnOnce()>(f: F) -> Result<(), u32> {
+    SAFE_COPY_BUF.with(|cell| {
+        let buf = cell.get();
+        let jumped = crate::recover::sigsetjmp(buf, 0);
+        if jumped == 0 {
+            SAFE_COPY_ARMED.with(|a| a.set(true));
+            f();
+            SAFE_COPY_ARMED.with(|a| a.set(false));
+            Ok(())
+        } else {
+            SAFE_COPY_ARMED.with(|a| a.set(false));
+            Err(14) // EFAULT
+        }
+    })
+}
+
 /// Darwin ARM64 `ucontext_t` as measured on macOS 27 / arm64.
 /// `uc_mcontext` is a pointer at offset 48; the machine context starts with
 /// `__es` (16 bytes) followed by `__ss` (`__darwin_arm_thread_state64`).
@@ -237,7 +261,26 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
             }
             stop_here(Stop::GuestFault, pc, fault_addr, signal, insn);
         } else {
-            eprintln!("RE-RAISE sig={signal} pc={pc:#x} addr={fault_addr:#x} lr={:#x}", state.lr);
+            if SAFE_COPY_ARMED.with(|a| a.get()) {
+                SAFE_COPY_ARMED.with(|a| a.set(false));
+                SAFE_COPY_BUF.with(|cell| unsafe {
+                    crate::recover::siglongjmp(cell.get(), 1);
+                });
+            }
+            let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+            let sym_name = if unsafe { libc::dladdr(state.lr as *const c_void, &mut info) } != 0
+                && !info.dli_sname.is_null()
+            {
+                unsafe { std::ffi::CStr::from_ptr(info.dli_sname) }
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                String::from("?")
+            };
+            eprintln!(
+                "RE-RAISE sig={signal} pc={pc:#x} addr={fault_addr:#x} lr={:#x} ({sym_name})",
+                state.lr
+            );
             re_raise(signal);
         }
         return;

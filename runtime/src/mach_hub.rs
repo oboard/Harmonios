@@ -938,6 +938,14 @@ pub fn start_ipc_poll_pump(
                     } else {
                         None
                     };
+                    let mut ool_segments: Vec<DeliveredOolSegment> = msg
+                        .ool_segments
+                        .into_iter()
+                        .map(|s| DeliveredOolSegment {
+                            descriptor_address_offset: s.descriptor_address_offset,
+                            data: s.data,
+                        })
+                        .collect();
                     if bytes.len() >= 28 && (read_u32(&bytes, 0) & 0x8000_0000) != 0 {
                         let desc_count = read_u32(&bytes, 24) as usize;
                         let mut off = 28usize;
@@ -1202,7 +1210,139 @@ pub fn start_ipc_poll_pump(
                                     }
                                     off += 12;
                                 }
-                                1 | 2 => off += 16, // OOL / OOL_PORTS
+                                1 | 3 => off += 16, // OOL / OOL_VOLATILE
+                                2 => {
+                                    // MACH_MSG_OOL_PORTS_DESCRIPTOR (16 bytes)
+                                    if off + 16 > bytes.len() {
+                                        break;
+                                    }
+                                    let orig_disp = bytes[off + 10];
+                                    let rx_disp = match orig_disp {
+                                        21 | 18 => 18u8,
+                                        20 | 17 | 19 => 17u8,
+                                        16 => 16u8,
+                                        other => other,
+                                    };
+                                    bytes[off + 10] = rx_disp;
+                                    if let Some(seg) = ool_segments
+                                        .iter_mut()
+                                        .find(|s| s.descriptor_address_offset == off)
+                                    {
+                                        let count = seg.data.len() / 4;
+                                        for pi in 0..count {
+                                            let p_off = pi * 4;
+                                            let orig_name = u32::from_le_bytes([
+                                                seg.data[p_off],
+                                                seg.data[p_off + 1],
+                                                seg.data[p_off + 2],
+                                                seg.data[p_off + 3],
+                                            ]);
+                                            if orig_name == 0 {
+                                                continue;
+                                            }
+                                            let new_name = if rx_disp == 16 {
+                                                owner.ports.allocate_receive().unwrap_or(0)
+                                            } else {
+                                                owner.ports.construct_send().unwrap_or(0)
+                                            };
+                                            if new_name == 0 {
+                                                continue;
+                                            }
+                                            let gid = hub.alloc_global_id();
+                                            let (target_pid, target_svc) = if rx_disp == 16 {
+                                                if let Some(transport) = ipc_transport() {
+                                                    let key = format!(
+                                                        "port_owner:{desc_from_pid}:{orig_name:#x}"
+                                                    );
+                                                    let _ = transport.register_service(
+                                                        pid,
+                                                        &key,
+                                                        &format!("{new_name:#x}"),
+                                                    );
+                                                }
+                                                (pid, format!("port:{new_name:#x}"))
+                                            } else {
+                                                let moved = ipc_transport().and_then(|t| {
+                                                    let key = format!(
+                                                        "port_owner:{desc_from_pid}:{orig_name:#x}"
+                                                    );
+                                                    t.lookup_service(&key).ok().flatten()
+                                                });
+                                                if let Some((owner_pid, owner_port_hex)) = moved {
+                                                    (owner_pid, format!("port:{owner_port_hex}"))
+                                                } else {
+                                                    (desc_from_pid, format!("port:{orig_name:#x}"))
+                                                }
+                                            };
+                                            {
+                                                let mut state = hub
+                                                    .inner
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                state.ports.insert(
+                                                    gid,
+                                                    PortObject {
+                                                        owner_pid: target_pid,
+                                                        owner_port: if rx_disp == 16 {
+                                                            new_name
+                                                        } else {
+                                                            orig_name
+                                                        },
+                                                        send_holders: if rx_disp == 16 {
+                                                            Vec::new()
+                                                        } else {
+                                                            vec![(pid, new_name)]
+                                                        },
+                                                        port_destroyed_notify: None,
+                                                    },
+                                                );
+                                                if rx_disp != 16 {
+                                                    state.bindings.insert(
+                                                        (pid, new_name),
+                                                        PortBinding {
+                                                            global_id: gid,
+                                                            is_send_once: rx_disp == 18,
+                                                        },
+                                                    );
+                                                    state
+                                                        .remote_services
+                                                        .insert(gid, (target_pid, target_svc));
+                                                }
+                                            }
+                                            #[cfg(unix)]
+                                            if rx_disp != 16 {
+                                                if let Some(transport) = ipc_transport() {
+                                                    if let Ok(Some((_, val))) = transport
+                                                        .lookup_service(&format!(
+                                                            "iosurf_port:{desc_from_pid}:{orig_name:#x}"
+                                                        ))
+                                                    {
+                                                        if let Ok(surface_id) = val.parse::<u32>() {
+                                                            let mut st = hub
+                                                                .inner
+                                                                .lock()
+                                                                .unwrap_or_else(|e| e.into_inner());
+                                                            st.iosurface_ports
+                                                                .insert(gid, surface_id);
+                                                            drop(st);
+                                                            let _ = transport.register_service(
+                                                                pid,
+                                                                &format!(
+                                                                    "iosurf_port:{pid}:{new_name:#x}"
+                                                                ),
+                                                                &val,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            seg.data[p_off..p_off + 4]
+                                                .copy_from_slice(&new_name.to_le_bytes());
+                                        }
+                                    }
+                                    off += 16;
+                                }
+                                4 => off += 16, // GUARDED_PORT
                                 _ => break,
                             }
                         }
@@ -1272,14 +1412,6 @@ pub fn start_ipc_poll_pump(
                             eprintln!("[mach_hub] relay body: {preview}{err_note}{xpc_fields}");
                         }
                     }
-                    let ool_segments: Vec<DeliveredOolSegment> = msg
-                        .ool_segments
-                        .into_iter()
-                        .map(|s| DeliveredOolSegment {
-                            descriptor_address_offset: s.descriptor_address_offset,
-                            data: s.data,
-                        })
-                        .collect();
                     let pushed = owner.vpm_inbox.push(DeliveredMessage {
                         dest_port,
                         bytes,
@@ -4321,7 +4453,48 @@ impl MachHub {
                                     off += 16;
                                 }
                                 MACH_MSG_OOL_PORTS_DESCRIPTOR => {
-                                    let _ = ool_iter.pop_front();
+                                    if off + 16 > payload.len() {
+                                        break;
+                                    }
+                                    if let Some(data) = ool_iter.pop_front() {
+                                        #[cfg(unix)]
+                                        {
+                                            let count = data.len() / 4;
+                                            for pi in 0..count {
+                                                let p_off = pi * 4;
+                                                let port_name = u32::from_le_bytes([
+                                                    data[p_off],
+                                                    data[p_off + 1],
+                                                    data[p_off + 2],
+                                                    data[p_off + 3],
+                                                ]);
+                                                if port_name == 0 {
+                                                    continue;
+                                                }
+                                                let surf_id = state
+                                                    .bindings
+                                                    .get(&(sender.pid, port_name))
+                                                    .and_then(|b| {
+                                                        state.iosurface_ports.get(&b.global_id)
+                                                    })
+                                                    .copied();
+                                                if let Some(sid) = surf_id {
+                                                    let _ = transport.register_service(
+                                                        sender.pid,
+                                                        &format!(
+                                                            "iosurf_port:{}:{port_name:#x}",
+                                                            sender.pid
+                                                        ),
+                                                        &sid.to_string(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        relay_ool.push(crate::host::hub_relay::RelayedOol {
+                                            descriptor_address_offset: off,
+                                            data,
+                                        });
+                                    }
                                     off += 16;
                                 }
                                 _ => break,
