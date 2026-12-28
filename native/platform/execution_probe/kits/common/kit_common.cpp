@@ -39,6 +39,35 @@ void *CreateGuestEmptyArray(const GuestSceneCalls &calls)
     return cls ? calls.callObject(cls, "array") : nullptr;
 }
 
+void *OverrideInstanceMethod(GuestSceneCalls &calls, void *cls, const char *selName, void *newImp)
+{
+    if (!cls || !selName || !newImp) return nullptr;
+    using GetMethod = void *(*)(void *, void *);
+    using GetImp = void *(*)(void *);
+    using GetTypes = const char *(*)(void *);
+    using Replace = void *(*)(void *, void *, void *, const char *);
+    const auto getMethod = reinterpret_cast<GetMethod>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto getImp = reinterpret_cast<GetImp>(GuestObjcRuntimeSymbol("_method_getImplementation"));
+    const auto getTypes = reinterpret_cast<GetTypes>(GuestObjcRuntimeSymbol("_method_getTypeEncoding"));
+    const auto replace = reinterpret_cast<Replace>(GuestObjcRuntimeSymbol("_class_replaceMethod"));
+    if (!getMethod || !getImp || !getTypes || !replace) return nullptr;
+    void *sel = calls.selector(selName);
+    if (!sel) return nullptr;
+    SyncCurrentGuestX18();
+    void *method = getMethod(cls, sel);
+    if (!method) return nullptr;
+    const char *types = getTypes(method);
+    void *inherited = getImp(method);
+    if (!types || !inherited) return nullptr;
+
+    // The lookup may have returned a superclass Method. Replace on the target
+    // class only. Adding an override returns nil, so keep the inherited IMP.
+    SyncCurrentGuestX18();
+    void *previous = replace(cls, sel, newImp, types);
+    return reinterpret_cast<void *>(hm_pac_strip_instruction(
+        reinterpret_cast<uint64_t>(previous ? previous : inherited)));
+}
+
 void *SwizzleInstanceMethod(GuestSceneCalls &calls, void *cls, const char *selName, void *newImp)
 {
     if (!cls || !selName || !newImp) return nullptr;

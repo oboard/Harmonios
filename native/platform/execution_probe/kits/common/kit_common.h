@@ -25,6 +25,8 @@ void *Utf8ToGuestString(const GuestSceneCalls &calls, const char *str);
 void *CreateGuestNSError(const GuestSceneCalls &calls, const char *domain, int64_t code);
 void *CreateGuestEmptyArray(const GuestSceneCalls &calls);
 
+// Install an override only on cls, including for inherited methods.
+void *OverrideInstanceMethod(GuestSceneCalls &calls, void *cls, const char *selName, void *newImp);
 void *SwizzleInstanceMethod(GuestSceneCalls &calls, void *cls, const char *selName, void *newImp);
 void *SwizzleClassMethod(GuestSceneCalls &calls, void *cls, const char *selName, void *newImp);
 

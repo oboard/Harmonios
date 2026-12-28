@@ -3075,6 +3075,8 @@ int InstallAudioKit(GuestSceneCalls &calls)
             // MediaPlayer's MPVolumeView reads AVAudioSession.sharedInstance.sessionCore during init;
             // since user apps receive HMStubAudioSession (no AVAudioSessionCore _impl ivar), delegate
             // MPVolumeView init to UIView's initWithFrame: to avoid NULL dereference at cache+0x1f60687c.
+            // MPVolumeView can inherit init from UIView. Mutating that Method would
+            // skip initWithFrame: on unrelated UIKit subclasses and their Swift models.
             if (void *mvCls = calls.getClass("MPVolumeView")) {
                 struct CgRect4 { double x, y, w, h; };
                 auto initFn = +[](void *self, void *, CgRect4 frame, int64_t) -> void * {
@@ -3098,8 +3100,8 @@ int InstallAudioKit(GuestSceneCalls &calls)
                     }
                     return self;
                 };
-                SwizzleInstanceMethod(calls, mvCls, "initWithFrame:style:", reinterpret_cast<void *>(initFn));
-                SwizzleInstanceMethod(calls, mvCls, "initWithFrame:", reinterpret_cast<void *>(+[](void *self, void *, CgRect4 frame) -> void * {
+                OverrideInstanceMethod(calls, mvCls, "initWithFrame:style:", reinterpret_cast<void *>(initFn));
+                OverrideInstanceMethod(calls, mvCls, "initWithFrame:", reinterpret_cast<void *>(+[](void *self, void *, CgRect4 frame) -> void * {
                     GuestX18Guard guard;
                     GuestSceneCalls c;
                     if (void *uiView = c.getClass("UIView")) {
@@ -3120,7 +3122,7 @@ int InstallAudioKit(GuestSceneCalls &calls)
                     }
                     return self;
                 }));
-                SwizzleInstanceMethod(calls, mvCls, "init", reinterpret_cast<void *>(+[](void *self, void *) -> void * {
+                OverrideInstanceMethod(calls, mvCls, "init", reinterpret_cast<void *>(+[](void *self, void *) -> void * {
                     GuestX18Guard guard;
                     GuestSceneCalls c;
                     if (void *uiView = c.getClass("UIView")) {
@@ -3141,7 +3143,7 @@ int InstallAudioKit(GuestSceneCalls &calls)
                     }
                     return self;
                 }));
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio", "Hooked MPVolumeView init -> UIView super");
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio", "MPVolumeView: isolated view initializers");
             }
             ag.sessionInstalled = true;
             ++installed;

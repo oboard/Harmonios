@@ -34,6 +34,13 @@
   - 单元测试：`cargo test --manifest-path runtime/Cargo.toml --lib services::` **27/27 passed**，`xpc::tests` **passed**。
   - `--release` Benchmark 关键提升（macOS 本机）：`cfprefsd/read_hit_large_100k` `42,257.7 -> 9,323.8 ns`（**4.53×**）、`cfprefsd/batch_op5_10` `308.4 -> 78.0 µs`（**3.95×**）、`containermanager/cmd39_query_group` `1,970.8 -> 512.3 ns`（**3.85×**）、`notifyd/register_and_cancel` `536.1 -> 137.4 ns`（**3.90×**）、`notifyd/check_token` `113.6 -> 29.3 ns`（**3.88×**）、`logd/query_4096_filtered` `618.0 -> 6.5 µs`（**95.1×**）、`timed/get_timezone` `2,476.4 -> 135.3 ns`（**18.3×**）、`profile/resolve_mach_hit` `140.3 -> 4.7 ns`（**29.9×**）。
 
+### 2026-12-27 限制 MPVolumeView 初始化替换的作用范围（HOP-AL00，iOS 27.3）
+
+- `MPVolumeView` 可能继承 `UIView` 的 `init`。直接修改查到的 `Method` 会影响其他视图，让它们跳过自身的 `initWithFrame:`。原版 Aidoku 0.9.1 在首次点击时可能退出，书架菜单也可能缺少文字。
+- 音量兼容层仅在 `MPVolumeView` 上覆盖三个初始化入口，继续复用现有音量桥接。保留继承实现，缺少运行时符号时跳过该项。未改其他模块的方法替换策略。
+- Pura X Max 实测两次从鸿蒙桌面冷启。书架菜单可读，能关闭、切换浏览和历史，能进入设置和外观并返回。核对了来宾进程及实际画面。未验证排序和筛选子菜单、实际阅读以及其他机型。
+- 回归检查应覆盖父类、兄弟类、原有子类实现及缺符号路径。复测应用时保留系统模块与主包，使用同版本、同签名的原运行时包即可回退。
+
 ### 2026-12-27 `v1001574` `iPhone Duo` GPU 3D 外壳与 Xcode DeviceHub 级折展动画实机验证
 
 - **改动**：
