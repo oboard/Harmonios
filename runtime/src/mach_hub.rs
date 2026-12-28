@@ -384,6 +384,8 @@ struct MemoryEntry {
     immutable: bool,
     #[cfg(unix)]
     shm_path: Option<String>,
+    #[cfg(target_os = "macos")]
+    owns_shm_path: bool,
 }
 
 impl Drop for MemoryEntry {
@@ -395,6 +397,88 @@ impl Drop for MemoryEntry {
             }
         }
         self.fd = -1;
+        #[cfg(target_os = "macos")]
+        if self.owns_shm_path {
+            if let Some(path) = self.shm_path.take() {
+                defer_unlink_mem_entry_shm(path);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn deferred_mem_entry_unlink_queue() -> &'static Mutex<VecDeque<(Instant, String)>> {
+    static QUEUE: OnceLock<Mutex<VecDeque<(Instant, String)>>> = OnceLock::new();
+    QUEUE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+#[cfg(target_os = "macos")]
+fn created_mem_entry_ring() -> &'static Mutex<VecDeque<(Instant, String)>> {
+    static RING: OnceLock<Mutex<VecDeque<(Instant, String)>>> = OnceLock::new();
+    RING.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+#[cfg(target_os = "macos")]
+fn prune_deferred_mem_entry_shms() {
+    let now = Instant::now();
+    let mut to_remove = Vec::new();
+    if let Ok(mut q) = deferred_mem_entry_unlink_queue().lock() {
+        while q.len() > 16
+            || q.front()
+                .is_some_and(|(t, _)| now.duration_since(*t) >= Duration::from_secs(5))
+        {
+            if let Some((_, old)) = q.pop_front() {
+                to_remove.push(old);
+            }
+        }
+    }
+    for old in to_remove {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn defer_unlink_mem_entry_shm(path: String) {
+    let now = Instant::now();
+    let mut to_remove = Vec::new();
+    if let Ok(mut q) = deferred_mem_entry_unlink_queue().lock() {
+        q.push_back((now, path));
+        while q.len() > 16
+            || q.front()
+                .is_some_and(|(t, _)| now.duration_since(*t) >= Duration::from_secs(5))
+        {
+            if let Some((_, old)) = q.pop_front() {
+                to_remove.push(old);
+            }
+        }
+    }
+    for old in to_remove {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn track_created_mem_entry_shm(path: String) {
+    let now = Instant::now();
+    let mut to_remove = Vec::new();
+    if let Ok(mut ring) = created_mem_entry_ring().lock() {
+        ring.push_back((now, path));
+        // Unlinking an already-opened/mmapped .shm file on macOS keeps existing
+        // fds & mappings valid while guaranteeing disk space is freed as soon as
+        // holders close it, even if a daemon leaks Mach port references.
+        while ring.len() > 48
+            || (ring.len() > 16
+                && ring
+                    .front()
+                    .is_some_and(|(t, _)| now.duration_since(*t) >= Duration::from_secs(20)))
+        {
+            if let Some((_, old)) = ring.pop_front() {
+                to_remove.push(old);
+            }
+        }
+    }
+    for old in to_remove {
+        let _ = std::fs::remove_file(old);
     }
 }
 
@@ -412,6 +496,8 @@ unsafe extern "C" {
 
 #[cfg(unix)]
 fn create_cross_process_mem_entry_fd(alloc_len: u64) -> Option<(i32, String)> {
+    #[cfg(target_os = "macos")]
+    prune_deferred_mem_entry_shms();
     let sock_path = hub_sock_path()?;
     let dir = std::path::Path::new(&sock_path)
         .parent()?
@@ -438,8 +524,12 @@ fn create_cross_process_mem_entry_fd(alloc_len: u64) -> Option<(i32, String)> {
         unsafe {
             host_close_fd(fd);
         }
+        #[cfg(target_os = "macos")]
+        let _ = std::fs::remove_file(&path);
         return None;
     }
+    #[cfg(target_os = "macos")]
+    track_created_mem_entry_shm(path_str.clone());
     Some((fd, path_str))
 }
 
@@ -955,9 +1045,15 @@ pub fn start_ipc_poll_pump(
                             }
                             let desc_type = bytes[off + 11];
                             match desc_type {
-                                0 => {
-                                    // MACH_MSG_PORT_DESCRIPTOR (12 bytes)
-                                    let orig_name = read_u32(&bytes, off);
+                                0 | 4 => {
+                                    // MACH_MSG_PORT_DESCRIPTOR (12B, name@+0) or
+                                    // MACH_MSG_GUARDED_PORT_DESCRIPTOR (16B, name@+12).
+                                    let is_guarded = desc_type == 4;
+                                    if is_guarded && off + 16 > bytes.len() {
+                                        break;
+                                    }
+                                    let name_off = if is_guarded { off + 12 } else { off };
+                                    let orig_name = read_u32(&bytes, name_off);
                                     let orig_disp = bytes[off + 10];
                                     let rx_disp = match orig_disp {
                                         21 | 18 => 18u8,
@@ -1083,6 +1179,36 @@ pub fn start_ipc_poll_pump(
                                                 drop(state);
                                                 #[cfg(unix)]
                                                 if let Some(transport) = ipc_transport() {
+                                                    #[cfg(target_os = "macos")]
+                                                    let resolved_task_pid = if orig_name == 0x103 {
+                                                        Some(desc_from_pid)
+                                                    } else {
+                                                        transport
+                                                            .lookup_service(&format!(
+                                                                "task_port:{desc_from_pid}:{orig_name:#x}"
+                                                            ))
+                                                            .ok()
+                                                            .flatten()
+                                                            .and_then(|(_, val)| val.parse::<u32>().ok())
+                                                    };
+                                                    #[cfg(target_os = "macos")]
+                                                    if let Some(tpid) = resolved_task_pid {
+                                                        let mut st = hub
+                                                            .inner
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner());
+                                                        st.task_pids_by_port.insert(gid, tpid);
+                                                        st.task_ports_by_pid
+                                                            .entry(tpid)
+                                                            .or_insert(gid);
+                                                        st.remote_services.remove(&gid);
+                                                        drop(st);
+                                                        let _ = transport.register_service(
+                                                            pid,
+                                                            &format!("task_port:{pid}:{new_name:#x}"),
+                                                            &tpid.to_string(),
+                                                        );
+                                                    }
                                                     let me_key = format!(
                                                         "mem_entry:{desc_from_pid}:{orig_name:#x}"
                                                     );
@@ -1120,6 +1246,8 @@ pub fn start_ipc_poll_pump(
                                                                         base_offset,
                                                                         immutable,
                                                                         shm_path: Some(shm_path),
+                                                                        #[cfg(target_os = "macos")]
+                                                                        owns_shm_path: false,
                                                                     },
                                                                 );
                                                                 drop(st);
@@ -1200,15 +1328,15 @@ pub fn start_ipc_poll_pump(
                                                     }
                                                 }
                                             }
-                                            write_u32(&mut bytes, off, new_name);
+                                            write_u32(&mut bytes, name_off, new_name);
                                             if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
                                                 eprintln!(
-                                                    "[mach_hub] relay desc[{idx}] pid={pid} port {orig_name:#x}->{new_name:#x} disp {orig_disp}->{rx_disp} target={target_pid}:{target_svc}"
+                                                    "[mach_hub] relay desc[{idx}] pid={pid} type={desc_type} port {orig_name:#x}->{new_name:#x} disp {orig_disp}->{rx_disp} target={target_pid}:{target_svc}"
                                                 );
                                             }
                                         }
                                     }
-                                    off += 12;
+                                    off += if is_guarded { 16 } else { 12 };
                                 }
                                 1 | 3 => off += 16, // OOL / OOL_VOLATILE
                                 2 => {
@@ -1342,9 +1470,26 @@ pub fn start_ipc_poll_pump(
                                     }
                                     off += 16;
                                 }
-                                4 => off += 16, // GUARDED_PORT
                                 _ => break,
                             }
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    if bytes.len() >= 24 && std::env::var_os("HM_TRACE_CARENDER").is_some() {
+                        let mid = read_u32(&bytes, 20);
+                        if (0x9c00..=0x9dff).contains(&mid) {
+                            let ret = if bytes.len() >= 36 {
+                                read_u32(&bytes, 32) as i32
+                            } else {
+                                0
+                            };
+                            eprintln!(
+                                "[ca_trace] RECV pid={pid} from={} svc={} dest={dest_port:#x} id={mid:#x} len={} ool={} ret={ret}",
+                                msg.from_pid,
+                                msg.service,
+                                bytes.len(),
+                                ool_segments.len()
+                            );
                         }
                     }
                     if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
@@ -2688,6 +2833,8 @@ impl MachHub {
                     immutable: parent_info.immutable,
                     #[cfg(unix)]
                     shm_path: parent_shm_path.clone(),
+                    #[cfg(target_os = "macos")]
+                    owns_shm_path: false,
                 },
             );
             drop(state);
@@ -2838,6 +2985,10 @@ impl MachHub {
                         if pwrite_failed {
                             host_close_fd(active_fd);
                             backing_fd = -1;
+                            #[cfg(target_os = "macos")]
+                            if let Some(path) = backing_shm_path.take() {
+                                let _ = std::fs::remove_file(path);
+                            }
                         } else {
                             // For live shared entries (`CA::Render::Shmem` / `VM_SHARE`, which
                             // often pass `VM_PROT_READ` for the peer while the creator keeps
@@ -2893,6 +3044,10 @@ impl MachHub {
                         host_close_fd(backing_fd);
                     }
                 }
+                #[cfg(target_os = "macos")]
+                if let Some(path) = backing_shm_path.take() {
+                    let _ = std::fs::remove_file(path);
+                }
                 return None;
             }
         };
@@ -2930,6 +3085,8 @@ impl MachHub {
                 immutable,
                 #[cfg(unix)]
                 shm_path: backing_shm_path.clone(),
+                #[cfg(target_os = "macos")]
+                owns_shm_path: backing_shm_path.is_some(),
             },
         );
         drop(state);
@@ -3193,6 +3350,18 @@ impl MachHub {
                 is_send_once: false,
             },
         );
+        #[cfg(target_os = "macos")]
+        {
+            let caller_pid = caller.pid;
+            drop(state);
+            if let Some(t) = ipc_transport() {
+                let _ = t.register_service(
+                    caller_pid,
+                    &format!("task_port:{caller_pid}:{send_name:#x}"),
+                    &target_pid.to_string(),
+                );
+            }
+        }
         Some(send_name)
     }
 
@@ -4438,8 +4607,69 @@ impl MachHub {
                             }
                             let desc_type = payload[off + 11];
                             match desc_type {
-                                MACH_MSG_PORT_DESCRIPTOR => off += 12,
-                                MACH_MSG_GUARDED_PORT_DESCRIPTOR => off += 16,
+                                MACH_MSG_PORT_DESCRIPTOR => {
+                                    #[cfg(target_os = "macos")]
+                                    {
+                                        let port_name = read_u32(&payload, off);
+                                        if port_name != 0 {
+                                            let task_pid = if port_name == 0x103 {
+                                                Some(sender.pid)
+                                            } else {
+                                                state
+                                                    .bindings
+                                                    .get(&(sender.pid, port_name))
+                                                    .and_then(|b| {
+                                                        state.task_pids_by_port.get(&b.global_id)
+                                                    })
+                                                    .copied()
+                                            };
+                                            if let Some(tpid) = task_pid {
+                                                let _ = transport.register_service(
+                                                    sender.pid,
+                                                    &format!(
+                                                        "task_port:{}:{port_name:#x}",
+                                                        sender.pid
+                                                    ),
+                                                    &tpid.to_string(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    off += 12;
+                                }
+                                MACH_MSG_GUARDED_PORT_DESCRIPTOR => {
+                                    if off + 16 > payload.len() {
+                                        break;
+                                    }
+                                    #[cfg(target_os = "macos")]
+                                    {
+                                        let port_name = read_u32(&payload, off + 12);
+                                        if port_name != 0 {
+                                            let task_pid = if port_name == 0x103 {
+                                                Some(sender.pid)
+                                            } else {
+                                                state
+                                                    .bindings
+                                                    .get(&(sender.pid, port_name))
+                                                    .and_then(|b| {
+                                                        state.task_pids_by_port.get(&b.global_id)
+                                                    })
+                                                    .copied()
+                                            };
+                                            if let Some(tpid) = task_pid {
+                                                let _ = transport.register_service(
+                                                    sender.pid,
+                                                    &format!(
+                                                        "task_port:{}:{port_name:#x}",
+                                                        sender.pid
+                                                    ),
+                                                    &tpid.to_string(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    off += 16;
+                                }
                                 MACH_MSG_OOL_DESCRIPTOR | MACH_MSG_OOL_VOLATILE_DESCRIPTOR => {
                                     if off + 16 > payload.len() {
                                         break;
@@ -4551,11 +4781,17 @@ impl MachHub {
                             );
                         }
                     }
-                    let move_recv_port = (complex
-                        && payload.len() >= 40
-                        && payload[39] == 0
-                        && payload[38] == 16)
-                        .then(|| read_u32(&payload, 28));
+                    let move_recv_port = if complex && payload.len() >= 40 && payload[38] == 16 {
+                        if payload[39] == 0 {
+                            Some(read_u32(&payload, 28))
+                        } else if payload[39] == 4 && payload.len() >= 44 {
+                            Some(read_u32(&payload, 40))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     if let Some(d0) = move_recv_port {
                         let pd_info = {
                             let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -4577,17 +4813,37 @@ impl MachHub {
                             let _ = transport.register_service(npid, &pd_key, &format!("{nport:#x}"));
                         }
                     }
-                    if transport
-                        .send_mach_msg_with_ool(
-                            from_pid,
-                            target_pid,
-                            &service_name,
-                            msg_id,
-                            payload,
-                            relay_ool,
-                        )
-                        .is_ok()
+                    #[cfg(target_os = "macos")]
+                    if (0x9c00..=0x9dff).contains(&msg_id)
+                        && std::env::var_os("HM_TRACE_CARENDER").is_some()
                     {
+                        let ret = if payload.len() >= 36 {
+                            read_u32(&payload, 32) as i32
+                        } else {
+                            0
+                        };
+                        eprintln!(
+                            "[ca_trace] SEND from={from_pid} to={target_pid} svc={service_name} id={msg_id:#x} len={} ool={} complex={} ret={ret}",
+                            payload.len(),
+                            relay_ool.len(),
+                            complex
+                        );
+                    }
+                    match transport.send_mach_msg_with_ool(
+                        from_pid,
+                        target_pid,
+                        &service_name,
+                        msg_id,
+                        payload,
+                        relay_ool,
+                    ) {
+                        Err(_err) => {
+                            #[cfg(target_os = "macos")]
+                            eprintln!(
+                                "[mach_hub] relay send ERR from={from_pid} to={target_pid} svc={service_name} msg_id={msg_id:#x}: {_err}"
+                            );
+                        }
+                        Ok(()) => {
                         if let Some(d0) = move_recv_port {
                             // Recursively migrate queued messages for `d0` and any nested
                             // `MOVE_RECEIVE` (`disp == 16`) ports carried inside those queued
@@ -4724,6 +4980,7 @@ impl MachHub {
                             }
                         }
                         return Some(0);
+                        }
                     }
                     return Some(MACH_SEND_INVALID_DEST);
                 }

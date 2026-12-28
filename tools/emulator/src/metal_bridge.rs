@@ -21,7 +21,14 @@ extern "C" {
     fn hm_ca_renderer_register_default_metal_device() -> bool;
     fn hm_metal_objc_device_create() -> u64;
     fn hm_metal_objc_last_error() -> *const c_char;
+    fn hm_metal_objc_gpu_hud_totals(
+        out_commits: *mut u64,
+        out_passes: *mut u64,
+        out_draws: *mut u64,
+        out_work_us: *mut u64,
+    );
     fn hm_iokit_on_vsync_tick(timestamp_ns: u64, period_ns: u64, seq: u64, hardware_backed: bool);
+    fn hm_iokit_front_surface_id() -> u32;
     fn hm_emulator_set_metal_process_info(pid: u32, argv0: *const c_char);
     pub fn hm_main_entry_trampoline();
 }
@@ -35,11 +42,13 @@ fn start_vsync_thread() {
     {
         return;
     }
+    let pid = CURRENT_PID.load(Ordering::Acquire);
     let _ = std::thread::Builder::new()
         .name("hm-vsync-60hz".into())
-        .spawn(|| {
+        .spawn(move || {
             let mut seq = 1u64;
             let period_ns = 16_666_667u64;
+            let mut last_log = std::time::Instant::now();
             loop {
                 let mut ts = libc::timespec {
                     tv_sec: 0,
@@ -51,6 +60,17 @@ fn start_vsync_thread() {
                     .saturating_add(ts.tv_nsec as u64);
                 unsafe { hm_iokit_on_vsync_tick(now_ns, period_ns, seq, false) };
                 seq = seq.wrapping_add(1);
+                if last_log.elapsed() >= std::time::Duration::from_secs(5) {
+                    last_log = std::time::Instant::now();
+                    let (mut c, mut p, mut d, mut w) = (0u64, 0u64, 0u64, 0u64);
+                    unsafe { hm_metal_objc_gpu_hud_totals(&mut c, &mut p, &mut d, &mut w) };
+                    let front = unsafe { hm_iokit_front_surface_id() };
+                    if std::env::var("HM_TRACE_METAL_HUD").as_deref() == Ok("1") {
+                        eprintln!(
+                            "[metal_hud] pid={pid} commits={c} passes={p} draws={d} work_us={w} front_sid={front} vsync_seq={seq}"
+                        );
+                    }
+                }
                 std::thread::sleep(std::time::Duration::from_millis(16));
             }
         });
@@ -187,7 +207,10 @@ pub extern "C" fn hm_emulator_on_main_entry() {
     let pid = CURRENT_PID.load(Ordering::Acquire);
     let ok = unsafe { hm_ca_renderer_register_default_metal_device() };
     if ok {
-        eprintln!("[metal_bridge] pid={pid} register_default_metal_device -> true");
+        eprintln!(
+            "[metal_bridge] pid={pid} os_pid={} register_default_metal_device -> true",
+            std::process::id()
+        );
         start_vsync_thread();
     } else {
         let err_ptr = unsafe { hm_metal_objc_last_error() };

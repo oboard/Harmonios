@@ -11,14 +11,6 @@ use harmonios_runtime::host::posix;
 use harmonios_runtime::host::HubRelayClient;
 
 extern "C" {
-    fn hm_iokit_set_root_and_panel(
-        root_ptr: *const std::os::raw::c_char,
-        root_len: usize,
-        width: u32,
-        height: u32,
-        ppi: u32,
-        refresh_hz: u32,
-    );
     fn hm_iokit_set_present_callback(
         cb: Option<
             extern "C" fn(
@@ -41,11 +33,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-/// Guest display geometry. iOS points, taken from the tested device session so
-/// `UIScreen`/safe-area arithmetic has the same inputs as on the phone.
-const DISPLAY_WIDTH: u32 = 1272;
-const DISPLAY_HEIGHT: u32 = 2860;
-const DISPLAY_SCALE: f32 = 3.5;
+/// Guest display geometry (iPhone 14 Plus / iOS 27.3 default; overridden by
+/// `configure_root_and_panel` from `identity` when available).
+const DISPLAY_WIDTH: u32 = 1284;
+const DISPLAY_HEIGHT: u32 = 2778;
+const DISPLAY_SCALE: f32 = 3.0;
 
 pub static PENDING_SETEXEC_UNWIND: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -133,14 +125,6 @@ impl Backend {
             );
             hm_process_set_display_refresh_rate(process, 60);
             posix::install_posix_callbacks(process);
-            hm_iokit_set_root_and_panel(
-                std::ptr::null(),
-                0,
-                DISPLAY_WIDTH,
-                DISPLAY_HEIGHT,
-                460,
-                60,
-            );
             hm_iokit_set_present_callback(Some(on_present_surface));
         }
         {
@@ -253,6 +237,10 @@ impl Backend {
                         (
                             "com.apple.managedconfiguration.profiled",
                             "/usr/libexec/profiled",
+                        ),
+                        (
+                            "com.apple.mobilegestalt.xpc",
+                            "/usr/libexec/MobileGestaltHelper",
                         ),
                         ("com.apple.backboardd", "/usr/libexec/backboardd"),
                         (
@@ -474,16 +462,16 @@ pub unsafe extern "C" fn copy_in(
     output: *mut u8,
     size: usize,
 ) -> u32 {
+    if size == 0 {
+        return 0;
+    }
     match unsafe { signals::check(address, size as u64, false) } {
-        Ok(source) => {
-            // Fast path when the entire copy stays within a single 16 KiB page.
-            if size == 0 || ((address & 0x3fff) + (size as u64)) <= 0x4000 {
-                unsafe { std::ptr::copy_nonoverlapping(source, output, size) };
-                return 0;
-            }
-            // Cross-page copy: use Darwin `mach_vm_read_overwrite` so touching a
-            // `PROT_NONE` guard page or unmapped tail inside a registered region
-            // cleanly returns EFAULT (14) instead of raising SIGSEGV inside copy_in.
+        Ok(_source) => {
+            // Always use Darwin `mach_vm_read_overwrite` so touching a
+            // `PROT_NONE` guard page or unmapped/deallocated page inside a
+            // registered region (including single-page 16 KiB reads from
+            // `create_memory_entry_full`) cleanly returns EFAULT (14) instead
+            // of raising SIGSEGV and killing the guest process.
             extern "C" {
                 fn mach_vm_read_overwrite(
                     target_task: u32,
@@ -537,11 +525,18 @@ extern "C" fn on_present_surface(
     if pixels.is_null() || byte_len == 0 || width == 0 || height == 0 {
         return;
     }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = harmonios_runtime::iosurface::table().sync_gpu_to_cpu_now(surface_id);
-    }
+    let synced = {
+        #[cfg(target_os = "macos")]
+        {
+            harmonios_runtime::iosurface::table().sync_gpu_to_cpu_now(surface_id)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    };
     let slice = unsafe { std::slice::from_raw_parts(pixels, byte_len) };
+    let non_zero = slice.iter().step_by(64).filter(|&&b| b != 0).count();
     let ipc_dir = std::env::var_os("HM_IPC_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp/hm_ios273_ipc"));
@@ -552,7 +547,7 @@ extern "C" fn on_present_surface(
     if std::fs::write(&tmp_path, slice).is_ok() {
         let _ = std::fs::rename(&tmp_path, &final_path);
         eprintln!(
-            "[present] swap={swap_id} surface={surface_id} {width}x{height} bpr={bytes_per_row} bytes={byte_len} -> {}",
+            "[present] swap={swap_id} surface={surface_id} {width}x{height} bpr={bytes_per_row} bytes={byte_len} synced={synced} nz64={non_zero} -> {}",
             final_path.display()
         );
         let hub_sock = std::env::var_os("HM_HUB_SOCK")

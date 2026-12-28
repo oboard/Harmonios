@@ -432,13 +432,15 @@ fn run_inproc(options: &Options) -> Result<bool, String> {
         .or_else(|| options.rootfs.last());
     if let Some(root) = sys_root {
         harmonios_runtime::darwin::sysctl::load_identity_from_ios_root(root);
+        let (pw, ph, ppi) = read_identity_panel(root).unwrap_or((1284, 2778, 458));
         harmonios_runtime::darwin::iokit_sim::configure_root_and_panel(
             Some(root),
-            1272,
-            2860,
-            460,
-            120,
+            pw,
+            ph,
+            ppi,
+            60,
         );
+        harmonios_runtime::darwin::iokit_sim::hm_sim_set_display_render_scale(1.0);
     }
 
     eprintln!(
@@ -669,13 +671,15 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
         .or_else(|| options.rootfs.last());
     if let Some(root) = sys_root {
         harmonios_runtime::darwin::sysctl::load_identity_from_ios_root(root);
+        let (pw, ph, ppi) = read_identity_panel(root).unwrap_or((1284, 2778, 458));
         harmonios_runtime::darwin::iokit_sim::configure_root_and_panel(
             Some(root),
-            1272,
-            2860,
-            460,
-            120,
+            pw,
+            ph,
+            ppi,
+            60,
         );
+        harmonios_runtime::darwin::iokit_sim::hm_sim_set_display_render_scale(1.0);
     }
 
     eprintln!(
@@ -739,6 +743,7 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                 {"guestPath": "/System/Library/PrivateFrameworks/IntlPreferences.framework/Support/localizationswitcherd"},
                 {"guestPath": "/System/Library/PrivateFrameworks/UserNotificationsCore.framework/Support/usernotificationsd"},
                 {"guestPath": "/usr/libexec/profiled"},
+                {"guestPath": "/usr/libexec/MobileGestaltHelper"},
                 {"guestPath": "/usr/libexec/backboardd"},
                 {"guestPath": "/System/Library/CoreServices/SpringBoard.app/SpringBoard"},
             ]
@@ -1031,6 +1036,18 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
             Some("com.apple.managedconfiguration.profiled.exec"),
         ),
         (
+            "mobilegestalthelper",
+            "/usr/libexec/MobileGestaltHelper",
+            926u32,
+            Some("com.apple.mobilegestalt.xpc"),
+        ),
+        (
+            "mobilegestalthelper-exec",
+            "/usr/libexec/MobileGestaltHelper",
+            927u32,
+            Some("com.apple.mobilegestalt.xpc.exec"),
+        ),
+        (
             "backboardd",
             "/usr/libexec/backboardd",
             2u32,
@@ -1070,13 +1087,14 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
     let started = std::time::Instant::now();
     let mut children: Vec<(&str, u32, libc::pid_t)> = Vec::new();
     for (name, guest_path, pid, want_label, host_binary) in &active {
-        // Spawn SpringBoard as a fresh execve() process so macOS launchd grants
-        // it its own XPC domain for MTLCompilerService (MoltenVK shader compile),
-        // avoiding fork()-without-exec ESRCH when backboardd already holds one.
-        if *name == "SpringBoard" {
+        // Spawn Metal/MoltenVK graphics processes (`backboardd-exec` and
+        // `SpringBoard`) as fresh execve() workers so macOS launchd grants each
+        // its own XPC domain for `MTLCompilerService` (MoltenVK shader compile),
+        // avoiding `VK_ERROR_INITIALIZATION_FAILED (-3)` on forked children.
+        if *name == "SpringBoard" || *name == "backboardd-exec" {
             if let Ok(exe) = std::env::current_exe() {
                 let mut cmd = std::process::Command::new(exe);
-                cmd.args(["--vpm-worker", "SpringBoard"]);
+                cmd.args(["--vpm-worker", *name]);
                 if let Some(ref c) = options.cache {
                     cmd.arg("--cache").arg(c);
                 }
@@ -1271,9 +1289,26 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                             .bind_remote_bootstrap_port(proc_ref, target_pid, svc);
                     }
                 }
+                if run_pid == 1 {
+                    for kv in [
+                        "PATH=/usr/sbin:/sbin:/usr/bin:/bin",
+                        "HOME=/var/root",
+                        "USER=root",
+                        "LOGNAME=root",
+                    ] {
+                        let prefix = kv.split('=').next().unwrap_or("");
+                        if !run_envp.iter().any(|e| e.starts_with(&format!("{prefix}="))) {
+                            run_envp.push(kv.to_string());
+                        }
+                    }
+                }
+                if !run_envp.iter().any(|e| e.starts_with("CA_HEARTBEAT_RATE=")) {
+                    run_envp.push("CA_HEARTBEAT_RATE=60".to_string());
+                }
                 if std::env::var("HM_OS_ACTIVITY_DT_MODE").as_deref() == Ok("1")
                     && (run_guest_path == "/usr/libexec/lsd"
                         || run_guest_path.contains("SpringBoard")
+                        || run_guest_path.contains("backboardd")
                         || run_guest_path.contains("containermanagerd"))
                 {
                     if !run_envp.iter().any(|e| e.starts_with("OS_ACTIVITY_DT_MODE=")) {
@@ -1503,6 +1538,23 @@ fn print_human(outcome: &Outcome, image: &Image, backend: &Backend) {
     }
 }
 
+fn read_identity_panel(root: &std::path::Path) -> Option<(u32, u32, u32)> {
+    let text = std::fs::read_to_string(root.join("System/Library/Caches/harmonios/identity")).ok()?;
+    let mut w = 0u32;
+    let mut h = 0u32;
+    let mut ppi = 0u32;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("panel_width=") {
+            w = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("panel_height=") {
+            h = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("panel_ppi=") {
+            ppi = v.trim().parse().unwrap_or(0);
+        }
+    }
+    (w > 0 && h > 0).then_some((w, h, if ppi > 0 { ppi } else { 458 }))
+}
+
 /// Standalone `execve()`'d VPM worker process (used for `SpringBoard` so macOS
 /// gives it a fresh XPC domain for `MTLCompilerService` / MoltenVK).
 fn run_vpm_worker(worker_name: &str, options: &Options) -> Result<bool, String> {
@@ -1523,6 +1575,29 @@ fn run_vpm_worker(worker_name: &str, options: &Options) -> Result<bool, String> 
             harmonios_runtime::darwin::sysctl::load_identity_from_ios_root(dir);
         }
     }
+    let sys_root = options
+        .rootfs
+        .iter()
+        .find(|r| r.join("System/Library/Caches/harmonios/registry.bin").exists())
+        .or_else(|| {
+            options
+                .rootfs
+                .iter()
+                .find(|r| r.join("System/Library/CoreServices/SystemVersion.plist").exists())
+        })
+        .or_else(|| options.rootfs.last());
+    if let Some(root) = sys_root {
+        harmonios_runtime::darwin::sysctl::load_identity_from_ios_root(root);
+        let (pw, ph, ppi) = read_identity_panel(root).unwrap_or((1284, 2778, 458));
+        harmonios_runtime::darwin::iokit_sim::configure_root_and_panel(
+            Some(root),
+            pw,
+            ph,
+            ppi,
+            60,
+        );
+        harmonios_runtime::darwin::iokit_sim::hm_sim_set_display_render_scale(1.0);
+    }
     let info = CacheInfo::load(info_path)?;
     let cache = LoadedSharedCache::load(cache_path, &info)?;
     let ipc_dir = options
@@ -1542,7 +1617,8 @@ fn run_vpm_worker(worker_name: &str, options: &Options) -> Result<bool, String> 
     }
     harmonios_runtime::mach_hub::set_hub_sock_path(Some(hub_sock.clone()));
     let client = harmonios_runtime::host::HubRelayClient::new(hub_sock.clone());
-    let default_pid = 3u32;
+    let is_backboardd = worker_name == "backboardd-exec";
+    let default_pid = if is_backboardd { 4u32 } else { 3u32 };
     let _ = client.register_process(default_pid, worker_name);
 
     let bs_wait = std::time::Instant::now();
@@ -1553,9 +1629,17 @@ fn run_vpm_worker(worker_name: &str, options: &Options) -> Result<bool, String> 
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
 
-    let label = format!("com.apple.{worker_name}");
+    let label = if is_backboardd {
+        "com.apple.backboardd.exec".to_string()
+    } else {
+        format!("com.apple.{worker_name}")
+    };
     let mut run_pid = default_pid;
-    let mut run_guest_path = "/System/Library/CoreServices/SpringBoard.app/SpringBoard".to_string();
+    let mut run_guest_path = if is_backboardd {
+        "/usr/libexec/backboardd".to_string()
+    } else {
+        "/System/Library/CoreServices/SpringBoard.app/SpringBoard".to_string()
+    };
     let mut run_argv: Vec<String> = Vec::new();
     let mut run_envp: Vec<String> = Vec::new();
     let mut run_bootstrap_target: Option<(u32, String)> = None;
@@ -1568,6 +1652,9 @@ fn run_vpm_worker(worker_name: &str, options: &Options) -> Result<bool, String> 
             run_argv = job.argv;
             run_envp = job.envp;
             run_bootstrap_target = job.bootstrap_target;
+            if is_backboardd {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+            }
             let _ = client.register_process(run_pid, &run_guest_path);
             eprintln!(
                 "[exec {worker_name}] claimed launchd {label} pid={run_pid} exec={run_guest_path} argv={run_argv:?}"
@@ -1580,17 +1667,19 @@ fn run_vpm_worker(worker_name: &str, options: &Options) -> Result<bool, String> 
         return Ok(true);
     }
 
-    let ws_wait = std::time::Instant::now();
-    while ws_wait.elapsed() < std::time::Duration::from_secs(60) {
-        if let Ok(Some(_)) = client.lookup_service("svc_owner:com.apple.backboard.watchdog") {
-            eprintln!(
-                "[exec {worker_name}] backboard.watchdog ready after {}ms",
-                ws_wait.elapsed().as_millis()
-            );
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            break;
+    if !is_backboardd {
+        let ws_wait = std::time::Instant::now();
+        while ws_wait.elapsed() < std::time::Duration::from_secs(60) {
+            if let Ok(Some(_)) = client.lookup_service("svc_owner:com.apple.backboard.watchdog") {
+                eprintln!(
+                    "[exec {worker_name}] backboard.watchdog ready after {}ms",
+                    ws_wait.elapsed().as_millis()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
     if std::env::var("HM_NATIVE_TIER1").as_deref() == Ok("1") {
@@ -1617,12 +1706,16 @@ fn run_vpm_worker(worker_name: &str, options: &Options) -> Result<bool, String> 
                 .bind_remote_bootstrap_port(proc_ref, target_pid, svc);
         }
     }
+    if !run_envp.iter().any(|e| e.starts_with("CA_HEARTBEAT_RATE=")) {
+        run_envp.push("CA_HEARTBEAT_RATE=60".to_string());
+    }
     if std::env::var("HM_OS_ACTIVITY_DT_MODE").as_deref() == Ok("1")
         && !run_envp.iter().any(|e| e.starts_with("OS_ACTIVITY_DT_MODE="))
     {
         run_envp.push("OS_ACTIVITY_DT_MODE=1".to_string());
     }
-    harmonios_runtime::darwin::vpm_proc::register_process(run_pid, 1, 501, 501, &run_guest_path);
+    let (uid, gid) = if is_backboardd { (0, 0) } else { (501, 501) };
+    harmonios_runtime::darwin::vpm_proc::register_process(run_pid, 1, uid, gid, &run_guest_path);
     eprintln!(
         "[exec {worker_name}] launching pid={run_pid} os_pid={} exec={run_guest_path}",
         std::process::id()
