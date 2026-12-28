@@ -58,6 +58,45 @@ struct DeviceStoreData {
     devices: Vec<DeviceRecord>,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeRecord {
+    id: String,
+    os_name: String,
+    os_version: String,
+    build_version: String,
+    product_type: String,
+    ipsw_path: String,
+    root_dir: String,
+    os_mount: String,
+    sysos_mount: String,
+    cache_path: String,
+    cache_info_path: String,
+    ready: bool,
+    installed_at: u64,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallState {
+    active: bool,
+    phase: String,
+    progress: f32,
+    detail: String,
+    error: String,
+    runtime_id: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstalledApp {
+    name: String,
+    bundle_id: String,
+    version: String,
+    path: String,
+    system: bool,
+}
+
 fn emulator_data_root() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -70,6 +109,14 @@ fn devices_json_path() -> PathBuf {
     emulator_data_root().join("devices.json")
 }
 
+fn runtimes_json_path() -> PathBuf {
+    emulator_data_root().join("runtimes.json")
+}
+
+fn runtimes_base_dir() -> PathBuf {
+    emulator_data_root().join("runtimes")
+}
+
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -77,10 +124,1025 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn install_state_lock() -> &'static Mutex<InstallState> {
+    static STATE: OnceLock<Mutex<InstallState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(InstallState::default()))
+}
+
+fn set_install_state(
+    active: bool,
+    phase: impl Into<String>,
+    progress: f32,
+    detail: impl Into<String>,
+    error: impl Into<String>,
+    runtime_id: impl Into<String>,
+) -> InstallState {
+    let next = InstallState {
+        active,
+        phase: phase.into(),
+        progress: progress.clamp(0.0, 1.0),
+        detail: detail.into(),
+        error: error.into(),
+        runtime_id: runtime_id.into(),
+    };
+    if let Ok(mut guard) = install_state_lock().lock() {
+        *guard = next.clone();
+    }
+    next
+}
+
+fn app_scan_cache() -> &'static Mutex<HashMap<(String, String), Vec<InstalledApp>>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), Vec<InstalledApp>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn read_plist_json_file(path: &Path) -> Option<serde_json::Value> {
+    if !path.exists() {
+        return None;
+    }
+    let out = Command::new("plutil")
+        .args(["-convert", "json", "-o", "-"])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+fn read_zip_plist_json(ipsw: &Path, entry: &str) -> Option<serde_json::Value> {
+    let unzip = Command::new("unzip")
+        .arg("-p")
+        .arg(ipsw)
+        .arg(entry)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !unzip.status.success() || unzip.stdout.is_empty() {
+        return None;
+    }
+    let mut plutil = Command::new("plutil")
+        .args(["-convert", "json", "-o", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = plutil.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(&unzip.stdout);
+    }
+    let out = plutil.wait_with_output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+fn locate_dyld_cache_in_mounts(sysos_mount: &Path, os_mount: &Path) -> Option<PathBuf> {
+    let rels = [
+        "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e",
+        "System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e",
+        "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64",
+        "System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64",
+    ];
+    for root in [sysos_mount, os_mount] {
+        if root.as_os_str().is_empty() || !root.exists() {
+            continue;
+        }
+        for rel in rels {
+            let candidate = root.join(rel);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn ensure_cache_info_json(cache_path: &Path, target_info_path: &Path) -> Result<PathBuf, String> {
+    if target_info_path.exists() {
+        return Ok(target_info_path.to_path_buf());
+    }
+    if let Some(parent) = target_info_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create cache-info dir {}: {e}", parent.display()))?;
+    }
+    let cache = harmonios_runtime::cache::read(cache_path)
+        .map_err(|e| format!("parse dyld_shared_cache {}: {e}", cache_path.display()))?;
+    let json = serde_json::to_string_pretty(&cache)
+        .map_err(|e| format!("serialize cache-info.json: {e}"))?;
+    let tmp = target_info_path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)
+        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, target_info_path)
+        .map_err(|e| format!("rename {}: {e}", target_info_path.display()))?;
+    Ok(target_info_path.to_path_buf())
+}
+
+fn is_mount_populated(mount_point: &Path) -> bool {
+    if mount_point.as_os_str().is_empty() || !mount_point.exists() {
+        return false;
+    }
+    mount_point.join("System").exists()
+        || mount_point.join("sbin").exists()
+        || mount_point.join("usr").exists()
+        || std::fs::read_dir(mount_point)
+            .ok()
+            .and_then(|mut it| it.next())
+            .is_some()
+}
+
+fn attach_dmg(dmg_path: &Path, mount_point: &Path) -> Result<(), String> {
+    if is_mount_populated(mount_point) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(mount_point)
+        .map_err(|e| format!("create mountpoint {}: {e}", mount_point.display()))?;
+    let out = Command::new("hdiutil")
+        .args(["attach", "-nobrowse", "-readonly", "-noverify", "-mountpoint"])
+        .arg(mount_point)
+        .arg(dmg_path)
+        .output()
+        .map_err(|e| format!("spawn hdiutil attach: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        return Err(format!(
+            "hdiutil attach {} failed: {} {}",
+            dmg_path.display(),
+            stderr.trim(),
+            stdout.trim()
+        ));
+    }
+    Ok(())
+}
+
+fn detach_mount(mount_point: &Path) {
+    if mount_point.as_os_str().is_empty() || !mount_point.exists() {
+        return;
+    }
+    if is_mount_populated(mount_point) {
+        let _ = Command::new("hdiutil")
+            .args(["detach", "-force"])
+            .arg(mount_point)
+            .output();
+    }
+}
+
+fn detect_imported_ios273_runtime() -> Option<RuntimeRecord> {
+    let os_root = std::env::var_os("HM_IOS_OS_ROOTFS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/hm_ios273_os"));
+    let sysos = std::env::var_os("HM_IOS_ROOTFS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/hm_ios273_sysos"));
+    let cache = std::env::var_os("HM_IOS_CACHE")
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .or_else(|| locate_dyld_cache_in_mounts(&sysos, &os_root))?;
+    if !cache.exists() {
+        return None;
+    }
+
+    let sys_ver_plist = read_plist_json_file(
+        &os_root.join("System/Library/CoreServices/SystemVersion.plist"),
+    );
+    let os_version = sys_ver_plist
+        .as_ref()
+        .and_then(|v| v.get("ProductVersion"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("27.3")
+        .to_string();
+    let build_version = sys_ver_plist
+        .as_ref()
+        .and_then(|v| v.get("ProductBuildVersion"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("24C69")
+        .to_string();
+    let raw_product_name = sys_ver_plist
+        .as_ref()
+        .and_then(|v| v.get("ProductName"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("iPhone OS");
+    let os_name = match raw_product_name {
+        "Watch OS" | "watchOS" => "watchOS",
+        "Apple TVOS" | "tvOS" => "tvOS",
+        "xrOS" | "visionOS" => "visionOS",
+        _ => "iOS",
+    }
+    .to_string();
+
+    let mut info_candidates = Vec::new();
+    if let Some(explicit) = std::env::var_os("HM_IOS_CACHE_INFO") {
+        info_candidates.push(PathBuf::from(explicit));
+    }
+    info_candidates.push(PathBuf::from("../../../artifacts/ios273-sysroot/cache-info.json"));
+    info_candidates.push(PathBuf::from("../../../../artifacts/ios273-sysroot/cache-info.json"));
+    info_candidates.push(PathBuf::from("artifacts/ios273-sysroot/cache-info.json"));
+    if let Some(home) = std::env::var_os("HOME") {
+        info_candidates.push(
+            PathBuf::from(home).join("Development/Harmonios/artifacts/ios273-sysroot/cache-info.json"),
+        );
+    }
+    let fallback_info = runtimes_base_dir()
+        .join(format!("imported-{}", build_version.to_ascii_lowercase()))
+        .join("cache-info.json");
+    let cache_info = info_candidates
+        .into_iter()
+        .find(|p| p.exists())
+        .or_else(|| ensure_cache_info_json(&cache, &fallback_info).ok())?;
+
+    let id = format!("imported-ios-{}", build_version.to_ascii_lowercase());
+    Some(RuntimeRecord {
+        id,
+        os_name,
+        os_version,
+        build_version,
+        product_type: "iPhone (Mounted)".into(),
+        ipsw_path: String::new(),
+        root_dir: String::new(),
+        os_mount: os_root.to_string_lossy().into_owned(),
+        sysos_mount: sysos.to_string_lossy().into_owned(),
+        cache_path: cache.to_string_lossy().into_owned(),
+        cache_info_path: cache_info.to_string_lossy().into_owned(),
+        ready: true,
+        installed_at: now_unix_secs(),
+    })
+}
+
+fn find_stored_dmg(root_dir: &Path, kind: &str) -> Option<PathBuf> {
+    let dmg_dir = root_dir.join("dmg");
+    if !dmg_dir.exists() {
+        return None;
+    }
+    let named = dmg_dir.join(format!("{kind}.dmg"));
+    if named.exists() {
+        return Some(named);
+    }
+    // Fallback: inspect any .dmg files in dmg_dir
+    let mut dmgs: Vec<PathBuf> = std::fs::read_dir(&dmg_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("dmg"))
+        .collect();
+    dmgs.sort();
+    if kind == "os" {
+        dmgs.into_iter().next()
+    } else {
+        dmgs.into_iter().nth(1)
+    }
+}
+
+fn runtime_is_available(rt: &RuntimeRecord) -> bool {
+    if rt.root_dir.is_empty() {
+        let has_cache = !rt.cache_path.is_empty() && Path::new(&rt.cache_path).exists();
+        let has_os = !rt.os_mount.is_empty() && is_mount_populated(Path::new(&rt.os_mount));
+        return has_cache && has_os;
+    }
+    let root = Path::new(&rt.root_dir);
+    let has_mounted = !rt.cache_path.is_empty()
+        && Path::new(&rt.cache_path).exists()
+        && is_mount_populated(Path::new(&rt.os_mount));
+    let has_dmg = find_stored_dmg(root, "os").is_some();
+    has_mounted || has_dmg
+}
+
+fn save_runtimes(runtimes: &[RuntimeRecord]) {
+    let path = runtimes_json_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(runtimes) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn refresh_runtimes_vec(runtimes: &mut Vec<RuntimeRecord>) -> bool {
+    let mut dirty = false;
+    if let Some(imported) = detect_imported_ios273_runtime() {
+        if let Some(existing) = runtimes
+            .iter_mut()
+            .find(|r| r.id == imported.id || (r.root_dir.is_empty() && r.os_mount == imported.os_mount))
+        {
+            if existing.cache_path != imported.cache_path
+                || existing.cache_info_path != imported.cache_info_path
+                || !existing.ready
+            {
+                existing.cache_path = imported.cache_path;
+                existing.cache_info_path = imported.cache_info_path;
+                existing.os_version = imported.os_version;
+                existing.build_version = imported.build_version;
+                existing.ready = true;
+                dirty = true;
+            }
+        } else {
+            runtimes.insert(0, imported);
+            dirty = true;
+        }
+    }
+    for rt in runtimes.iter_mut() {
+        let next_ready = runtime_is_available(rt);
+        if rt.ready != next_ready {
+            rt.ready = next_ready;
+            dirty = true;
+        }
+    }
+    dirty
+}
+
+fn load_runtimes() -> Vec<RuntimeRecord> {
+    let path = runtimes_json_path();
+    let mut runtimes = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<RuntimeRecord>>(&raw).ok())
+        .unwrap_or_default();
+    if refresh_runtimes_vec(&mut runtimes) || !path.exists() {
+        save_runtimes(&runtimes);
+    }
+    runtimes
+}
+
+fn runtime_store() -> &'static Mutex<Vec<RuntimeRecord>> {
+    static STORE: OnceLock<Mutex<Vec<RuntimeRecord>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(load_runtimes()))
+}
+
+fn find_matching_runtime_in<'a>(
+    runtimes: &'a [RuntimeRecord],
+    os_name: &str,
+    os_version: &str,
+) -> Option<&'a RuntimeRecord> {
+    let ver = os_version.trim();
+    let matches_ver = |r: &RuntimeRecord| -> bool {
+        if !r.ready {
+            return false;
+        }
+        if ver.is_empty() {
+            return true;
+        }
+        r.os_version == ver
+            || r.build_version.eq_ignore_ascii_case(ver)
+            || ver.starts_with(&r.os_version)
+            || r.os_version.starts_with(ver)
+    };
+    runtimes
+        .iter()
+        .find(|r| matches_ver(r) && r.os_name.eq_ignore_ascii_case(os_name))
+        .or_else(|| runtimes.iter().find(|r| matches_ver(r)))
+}
+
+fn has_ready_runtime_for(os_name: &str, os_version: &str) -> bool {
+    if let Ok(rts) = runtime_store().lock() {
+        return find_matching_runtime_in(&rts, os_name, os_version).is_some();
+    }
+    os_version.starts_with("27.3") && detect_ios273_boot_assets().is_some()
+}
+
+fn sync_device_availability_with_runtimes(runtimes: &[RuntimeRecord]) {
+    if let Ok(mut store) = device_store().lock() {
+        let mut dirty = false;
+        for dev in &mut store.devices {
+            let next = find_matching_runtime_in(runtimes, &dev.os_name, &dev.os_version).is_some();
+            if dev.available != next {
+                dev.available = next;
+                dirty = true;
+            }
+        }
+        if dirty {
+            save_device_store(&store);
+        }
+    }
+}
+
+fn seed_device_data_dir(data_dir: &Path) {
+    let _ = std::fs::create_dir_all(data_dir.join("private/var/tmp"));
+    let _ = std::fs::create_dir_all(data_dir.join("private/var/mobile/Library/Preferences"));
+    let _ = std::fs::create_dir_all(data_dir.join("private/var/containers/Data/Application"));
+    let _ = std::fs::create_dir_all(data_dir.join("private/etc"));
+    let _ = std::fs::create_dir_all(data_dir.join("Library"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        for (link, target) in [
+            ("var", "private/var"),
+            ("tmp", "private/var/tmp"),
+            ("etc", "private/etc"),
+        ] {
+            let p = data_dir.join(link);
+            if !p.exists() && p.symlink_metadata().is_err() {
+                let _ = symlink(target, &p);
+            }
+        }
+    }
+}
+
+fn ensure_runtime_boot_assets(
+    rt: &mut RuntimeRecord,
+    device_data_dir: Option<&Path>,
+) -> Result<BootAssets, String> {
+    let os_mount = PathBuf::from(&rt.os_mount);
+    let sysos_mount = PathBuf::from(&rt.sysos_mount);
+
+    // Auto-mount managed runtime DMGs if they were detached after a reboot.
+    if !rt.root_dir.is_empty() {
+        let root_dir = PathBuf::from(&rt.root_dir);
+        if !is_mount_populated(&os_mount) {
+            if let Some(os_dmg) = find_stored_dmg(&root_dir, "os") {
+                attach_dmg(&os_dmg, &os_mount)?;
+            }
+        }
+        if !rt.sysos_mount.is_empty() && !is_mount_populated(&sysos_mount) {
+            if let Some(sysos_dmg) = find_stored_dmg(&root_dir, "sysos") {
+                attach_dmg(&sysos_dmg, &sysos_mount)?;
+            }
+        }
+    }
+
+    let cache = if !rt.cache_path.is_empty() && Path::new(&rt.cache_path).exists() {
+        PathBuf::from(&rt.cache_path)
+    } else {
+        locate_dyld_cache_in_mounts(&sysos_mount, &os_mount).ok_or_else(|| {
+            format!(
+                "dyld_shared_cache not found in {} or {}",
+                sysos_mount.display(),
+                os_mount.display()
+            )
+        })?
+    };
+    rt.cache_path = cache.to_string_lossy().into_owned();
+
+    let cache_info = if !rt.cache_info_path.is_empty() && Path::new(&rt.cache_info_path).exists() {
+        PathBuf::from(&rt.cache_info_path)
+    } else {
+        let target = if !rt.root_dir.is_empty() {
+            PathBuf::from(&rt.root_dir).join("cache-info.json")
+        } else {
+            runtimes_base_dir()
+                .join(format!("imported-{}", rt.build_version.to_ascii_lowercase()))
+                .join("cache-info.json")
+        };
+        ensure_cache_info_json(&cache, &target)?
+    };
+    rt.cache_info_path = cache_info.to_string_lossy().into_owned();
+
+    let launchd = [os_mount.join("sbin/launchd"), sysos_mount.join("sbin/launchd")]
+        .into_iter()
+        .find(|p| p.exists())
+        .ok_or_else(|| format!("sbin/launchd not found in {}", os_mount.display()))?;
+
+    let mut rootfs = Vec::new();
+    if let Some(data_dir) = device_data_dir {
+        seed_device_data_dir(data_dir);
+        rootfs.push(data_dir.to_path_buf());
+    }
+    let var_overlay = PathBuf::from("/tmp/hm_ios273_var");
+    if var_overlay.exists()
+        && (rt.id.starts_with("imported-") || rt.os_mount == "/tmp/hm_ios273_os")
+    {
+        rootfs.push(var_overlay);
+    }
+    if os_mount.exists() {
+        rootfs.push(os_mount);
+    }
+    if !rt.sysos_mount.is_empty() && sysos_mount.exists() && sysos_mount != PathBuf::from(&rt.os_mount) {
+        rootfs.push(sysos_mount);
+    }
+
+    Ok(BootAssets {
+        launchd,
+        cache,
+        cache_info,
+        rootfs,
+    })
+}
+
+fn sanitize_path_component(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
+        .collect();
+    if cleaned.is_empty() {
+        format!("rt-{}", now_unix_secs())
+    } else {
+        cleaned
+    }
+}
+
+fn extract_dmg_member_from_ipsw(ipsw: &Path, member: &str, dest_path: &Path) -> Result<(), String> {
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create dmg dir {}: {e}", parent.display()))?;
+    }
+    let tmp_dir = dest_path
+        .parent()
+        .unwrap_or_else(|| Path::new("/tmp"))
+        .join("_extract_tmp");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("create temp dir {}: {e}", tmp_dir.display()))?;
+
+    let out = Command::new("unzip")
+        .args(["-o", "-j"])
+        .arg(ipsw)
+        .arg(member)
+        .arg("-d")
+        .arg(&tmp_dir)
+        .output()
+        .map_err(|e| format!("spawn unzip: {e}"))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("unzip {member} failed: {}", stderr.trim()));
+    }
+
+    let extracted_name = Path::new(member)
+        .file_name()
+        .ok_or_else(|| format!("invalid ZIP member path: {member}"))?;
+    let extracted = tmp_dir.join(extracted_name);
+    if !extracted.exists() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(format!("extracted member {} not found", extracted.display()));
+    }
+
+    if member.ends_with(".aea") {
+        let aea_out = Command::new("aea")
+            .args(["decrypt", "-i"])
+            .arg(&extracted)
+            .arg("-o")
+            .arg(dest_path)
+            .output();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        match aea_out {
+            Ok(res) if res.status.success() && dest_path.exists() => return Ok(()),
+            Ok(res) => {
+                let stderr = String::from_utf8_lossy(&res.stderr);
+                return Err(format!(
+                    "{member} is AEA-encrypted and could not be decrypted automatically: {}",
+                    stderr.trim()
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "{member} is AEA-encrypted and macOS `aea` tool failed: {e}"
+                ));
+            }
+        }
+    }
+
+    if dest_path.exists() {
+        let _ = std::fs::remove_file(dest_path);
+    }
+    std::fs::rename(&extracted, dest_path)
+        .map_err(|e| format!("move {} -> {}: {e}", extracted.display(), dest_path.display()))?;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    Ok(())
+}
+
+fn find_largest_dmg_in_ipsw(ipsw: &Path) -> Option<String> {
+    let out = Command::new("unzip").args(["-l"]).arg(ipsw).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut best: Option<(u64, String)> = None;
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 4 {
+            if let Ok(size) = parts[0].parse::<u64>() {
+                let name = parts[3..].join(" ");
+                if name.ends_with(".dmg") || name.ends_with(".dmg.aea") {
+                    if best.as_ref().map(|(s, _)| size > *s).unwrap_or(true) {
+                        best = Some((size, name));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+fn run_install_ipsw_worker(ipsw_path: PathBuf) {
+    let fail = |msg: String| {
+        session().append_log(format!("IPSW install failed: {msg}"));
+        set_install_state(false, "Failed", 0.0, msg.clone(), msg, "");
+    };
+
+    set_install_state(
+        true,
+        "Reading IPSW manifest",
+        0.08,
+        format!("Inspecting {}", ipsw_path.display()),
+        "",
+        "",
+    );
+
+    let manifest = read_zip_plist_json(&ipsw_path, "BuildManifest.plist");
+    let restore = read_zip_plist_json(&ipsw_path, "Restore.plist");
+    if manifest.is_none() && restore.is_none() {
+        fail("Not a valid .ipsw archive: missing BuildManifest.plist and Restore.plist".into());
+        return;
+    }
+
+    let os_version = manifest
+        .as_ref()
+        .and_then(|v| v.get("ProductVersion"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            restore
+                .as_ref()
+                .and_then(|v| v.get("ProductVersion"))
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or("unknown")
+        .to_string();
+
+    let build_version = manifest
+        .as_ref()
+        .and_then(|v| v.get("ProductBuildVersion"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            restore
+                .as_ref()
+                .and_then(|v| v.get("ProductBuildVersion"))
+                .and_then(|v| v.as_str())
+        })
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            ipsw_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("custom")
+                .to_string()
+        });
+
+    let product_type = manifest
+        .as_ref()
+        .and_then(|v| v.get("SupportedProductTypes"))
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            restore
+                .as_ref()
+                .and_then(|v| v.get("SupportedProductTypes"))
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or("iPhone")
+        .to_string();
+
+    let os_name = if product_type.starts_with("Watch") {
+        "watchOS"
+    } else if product_type.starts_with("AppleTV") {
+        "tvOS"
+    } else if product_type.starts_with("RealityDevice") {
+        "visionOS"
+    } else if product_type.starts_with("iPad") {
+        "iPadOS"
+    } else {
+        "iOS"
+    }
+    .to_string();
+
+    let mut os_dmg_member: Option<String> = None;
+    let mut sysos_dmg_member: Option<String> = None;
+
+    if let Some(identities) = manifest
+        .as_ref()
+        .and_then(|v| v.get("BuildIdentities"))
+        .and_then(|v| v.as_array())
+    {
+        for identity in identities {
+            let Some(m) = identity.get("Manifest") else {
+                continue;
+            };
+            if os_dmg_member.is_none() {
+                os_dmg_member = m
+                    .get("OS")
+                    .and_then(|o| o.get("Info"))
+                    .and_then(|i| i.get("Path"))
+                    .and_then(|p| p.as_str())
+                    .map(|s| s.to_string());
+            }
+            if sysos_dmg_member.is_none() {
+                sysos_dmg_member = m
+                    .get("Cryptex1,SystemOS")
+                    .and_then(|o| o.get("Info"))
+                    .and_then(|i| i.get("Path"))
+                    .and_then(|p| p.as_str())
+                    .map(|s| s.to_string());
+            }
+            if os_dmg_member.is_some() && sysos_dmg_member.is_some() {
+                break;
+            }
+        }
+    }
+
+    if os_dmg_member.is_none() {
+        os_dmg_member = restore
+            .as_ref()
+            .and_then(|v| v.get("SystemRestoreImages"))
+            .and_then(|s| s.get("User"))
+            .and_then(|u| u.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| find_largest_dmg_in_ipsw(&ipsw_path));
+    }
+
+    let Some(os_member) = os_dmg_member else {
+        fail("Could not locate Root OS DMG inside .ipsw archive".into());
+        return;
+    };
+
+    let build_dir_name = sanitize_path_component(&build_version);
+    let runtime_id = format!(
+        "{}-{}-{}",
+        os_name.to_ascii_lowercase(),
+        sanitize_path_component(&os_version),
+        build_dir_name.to_ascii_lowercase()
+    );
+    let root_dir = runtimes_base_dir().join(&build_dir_name);
+    let dmg_dir = root_dir.join("dmg");
+    let os_mount = root_dir.join("mounts").join("os");
+    let sysos_mount = root_dir.join("mounts").join("sysos");
+
+    // Detach any prior mounts in this build directory before overwriting DMGs.
+    detach_mount(&os_mount);
+    detach_mount(&sysos_mount);
+
+    set_install_state(
+        true,
+        "Extracting Root OS DMG",
+        0.22,
+        format!("Extracting {os_member} for {os_name} {os_version} ({build_version})..."),
+        "",
+        &runtime_id,
+    );
+    let os_dmg_dest = dmg_dir.join("os.dmg");
+    if let Err(err) = extract_dmg_member_from_ipsw(&ipsw_path, &os_member, &os_dmg_dest) {
+        fail(err);
+        return;
+    }
+
+    let mut has_sysos = false;
+    if let Some(sysos_member) = sysos_dmg_member.filter(|m| m != &os_member) {
+        set_install_state(
+            true,
+            "Extracting SystemOS Cryptex DMG",
+            0.52,
+            format!("Extracting {sysos_member}..."),
+            "",
+            &runtime_id,
+        );
+        let sysos_dmg_dest = dmg_dir.join("sysos.dmg");
+        if let Err(err) = extract_dmg_member_from_ipsw(&ipsw_path, &sysos_member, &sysos_dmg_dest) {
+            fail(err);
+            return;
+        }
+        has_sysos = true;
+    }
+
+    set_install_state(
+        true,
+        "Mounting Root OS image",
+        0.74,
+        format!("Attaching {} -> {}", os_dmg_dest.display(), os_mount.display()),
+        "",
+        &runtime_id,
+    );
+    if let Err(err) = attach_dmg(&os_dmg_dest, &os_mount) {
+        fail(err);
+        return;
+    }
+
+    if has_sysos {
+        let sysos_dmg_dest = dmg_dir.join("sysos.dmg");
+        set_install_state(
+            true,
+            "Mounting SystemOS Cryptex",
+            0.82,
+            format!(
+                "Attaching {} -> {}",
+                sysos_dmg_dest.display(),
+                sysos_mount.display()
+            ),
+            "",
+            &runtime_id,
+        );
+        if let Err(err) = attach_dmg(&sysos_dmg_dest, &sysos_mount) {
+            fail(err);
+            return;
+        }
+    }
+
+    set_install_state(
+        true,
+        "Indexing dyld_shared_cache",
+        0.90,
+        "Locating dyld_shared_cache and generating cache-info.json...",
+        "",
+        &runtime_id,
+    );
+    let effective_sysos = if has_sysos {
+        sysos_mount.clone()
+    } else {
+        PathBuf::new()
+    };
+    let cache_path = locate_dyld_cache_in_mounts(&effective_sysos, &os_mount);
+    let (cache_path_str, cache_info_str, ready) = match cache_path {
+        Some(cp) => {
+            let info_dest = root_dir.join("cache-info.json");
+            match ensure_cache_info_json(&cp, &info_dest) {
+                Ok(ip) => (
+                    cp.to_string_lossy().into_owned(),
+                    ip.to_string_lossy().into_owned(),
+                    true,
+                ),
+                Err(err) => {
+                    fail(err);
+                    return;
+                }
+            }
+        }
+        None => {
+            fail("Mounted IPSW images do not contain a dyld_shared_cache_arm64e".into());
+            return;
+        }
+    };
+
+    let record = RuntimeRecord {
+        id: runtime_id.clone(),
+        os_name: os_name.clone(),
+        os_version: os_version.clone(),
+        build_version: build_version.clone(),
+        product_type,
+        ipsw_path: ipsw_path.to_string_lossy().into_owned(),
+        root_dir: root_dir.to_string_lossy().into_owned(),
+        os_mount: os_mount.to_string_lossy().into_owned(),
+        sysos_mount: if has_sysos {
+            sysos_mount.to_string_lossy().into_owned()
+        } else {
+            String::new()
+        },
+        cache_path: cache_path_str,
+        cache_info_path: cache_info_str,
+        ready,
+        installed_at: now_unix_secs(),
+    };
+
+    if let Ok(mut runtimes) = runtime_store().lock() {
+        runtimes.retain(|r| r.id != record.id);
+        runtimes.push(record);
+        save_runtimes(&runtimes);
+        sync_device_availability_with_runtimes(&runtimes);
+    }
+
+    if let Ok(mut cache) = app_scan_cache().lock() {
+        cache.clear();
+    }
+
+    let done_msg = format!("Installed {os_name} {os_version} ({build_version})");
+    session().append_log(done_msg.clone());
+    set_install_state(false, "Installed", 1.0, done_msg, "", runtime_id);
+}
+
+fn scan_apps_in_mounts(os_mount: &str, sysos_mount: &str) -> Vec<InstalledApp> {
+    let key = (os_mount.to_string(), sysos_mount.to_string());
+    if let Ok(cache) = app_scan_cache().lock() {
+        if let Some(hit) = cache.get(&key) {
+            return hit.clone();
+        }
+    }
+
+    // Fast path via system python3 plistlib (reads 200+ binary Info.plists in ~0.25s).
+    let py_script = r#"
+import glob, json, os, plistlib, sys
+roots = [r for r in sys.argv[1:] if r and os.path.isdir(r)]
+seen = set()
+apps = []
+patterns = []
+for r in roots:
+    patterns.append(os.path.join(r, "System", "Library", "CoreServices", "SpringBoard.app"))
+    patterns.append(os.path.join(r, "Applications", "*.app"))
+    patterns.append(os.path.join(r, "System", "Applications", "*.app"))
+for pat in patterns:
+    for app_dir in sorted(glob.glob(pat)):
+        if not os.path.isdir(app_dir):
+            continue
+        info_path = os.path.join(app_dir, "Info.plist")
+        name = os.path.basename(app_dir)[:-4]
+        bundle_id = ""
+        version = ""
+        if os.path.isfile(info_path):
+            try:
+                with open(info_path, "rb") as f:
+                    d = plistlib.load(f)
+                name = str(d.get("CFBundleDisplayName") or d.get("CFBundleName") or name)
+                bundle_id = str(d.get("CFBundleIdentifier") or "")
+                version = str(d.get("CFBundleShortVersionString") or d.get("CFBundleVersion") or "")
+            except Exception:
+                pass
+        dedup = bundle_id or app_dir
+        if dedup in seen:
+            continue
+        seen.add(dedup)
+        apps.append({
+            "name": name,
+            "bundleId": bundle_id or f"com.apple.{os.path.basename(app_dir)[:-4]}",
+            "version": version,
+            "path": app_dir,
+            "system": True,
+        })
+apps.sort(key=lambda a: (0 if a["bundleId"] == "com.apple.springboard" else 1, a["name"].lower()))
+print(json.dumps(apps))
+"#;
+
+    let mut apps: Vec<InstalledApp> = Command::new("python3")
+        .args(["-c", py_script, os_mount, sysos_mount])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| serde_json::from_slice::<Vec<InstalledApp>>(&o.stdout).ok())
+        .unwrap_or_default();
+
+    // Pure-Rust + plutil fallback if python3 is unavailable.
+    if apps.is_empty() {
+        let mut seen = std::collections::HashSet::new();
+        for root_str in [os_mount, sysos_mount] {
+            if root_str.is_empty() {
+                continue;
+            }
+            let apps_dir = Path::new(root_str).join("Applications");
+            if let Ok(entries) = std::fs::read_dir(&apps_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) != Some("app") || !path.is_dir() {
+                        continue;
+                    }
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("App")
+                        .to_string();
+                    let plist = read_plist_json_file(&path.join("Info.plist"));
+                    let name = plist
+                        .as_ref()
+                        .and_then(|v| {
+                            v.get("CFBundleDisplayName")
+                                .or_else(|| v.get("CFBundleName"))
+                                .and_then(|s| s.as_str())
+                        })
+                        .unwrap_or(&stem)
+                        .to_string();
+                    let bundle_id = plist
+                        .as_ref()
+                        .and_then(|v| v.get("CFBundleIdentifier"))
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("com.apple.{stem}"));
+                    let version = plist
+                        .as_ref()
+                        .and_then(|v| {
+                            v.get("CFBundleShortVersionString")
+                                .or_else(|| v.get("CFBundleVersion"))
+                                .and_then(|s| s.as_str())
+                        })
+                        .unwrap_or("")
+                        .to_string();
+                    if seen.insert(bundle_id.clone()) {
+                        apps.push(InstalledApp {
+                            name,
+                            bundle_id,
+                            version,
+                            path: path.to_string_lossy().into_owned(),
+                            system: true,
+                        });
+                    }
+                }
+            }
+        }
+        apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    }
+
+    if !apps.is_empty() {
+        if let Ok(mut cache) = app_scan_cache().lock() {
+            cache.insert(key, apps.clone());
+        }
+    }
+    apps
+}
+
 fn default_device_store() -> DeviceStoreData {
     let root = emulator_data_root().join("devices");
     let now = now_unix_secs();
-    let has_273 = detect_ios273_boot_assets().is_some();
+    let has_273 = has_ready_runtime_for("iOS", "27.3");
     DeviceStoreData {
         selected_id: "sim-iphone-duo-273".into(),
         devices: vec![
@@ -142,7 +1204,10 @@ fn save_device_store(store: &DeviceStoreData) {
 
 fn load_device_store() -> DeviceStoreData {
     let path = devices_json_path();
-    let has_273 = detect_ios273_boot_assets().is_some();
+    let runtimes = runtime_store()
+        .lock()
+        .map(|r| r.clone())
+        .unwrap_or_default();
     let mut store = std::fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str::<DeviceStoreData>(&raw).ok())
@@ -159,8 +1224,10 @@ fn load_device_store() -> DeviceStoreData {
             dev.udid = make_udid(&dev.id, dev.created_at);
             dirty = true;
         }
-        if dev.os_version.starts_with("27.3") && !has_273 {
-            dev.available = false;
+        let has_rt = find_matching_runtime_in(&runtimes, &dev.os_name, &dev.os_version).is_some();
+        if dev.available != has_rt {
+            dev.available = has_rt;
+            dirty = true;
         }
     }
     if dirty {
@@ -617,7 +1684,7 @@ impl EmulatorNative {
         let id = format!("sim-{norm_profile}-{now}");
         let data_dir = emulator_data_root().join("devices").join(&id);
         let _ = std::fs::create_dir_all(&data_dir);
-        let available = clean_ver.starts_with("27.3") && detect_ios273_boot_assets().is_some();
+        let available = has_ready_runtime_for(os_name, &clean_ver);
         let record = DeviceRecord {
             id: id.clone(),
             udid: make_udid(&id, now),
@@ -721,9 +1788,133 @@ impl EmulatorNative {
         Self::list_devices()
     }
 
-    /// Launch `hm-emulator --mode vpm` in the background with
-    /// `--ipc-dir /tmp/hm_ios273_ipc` and stream live BGRA8888 frames from
-    /// `/tmp/hm_ios273_ipc/surfaces/` into `MirrorServer`.
+    /// Return all installed and auto-detected runtimes from
+    /// `~/.harmonios/emulator/runtimes.json` as a JSON array.
+    pub fn list_runtimes() -> String {
+        if let Ok(mut rts) = runtime_store().lock() {
+            if refresh_runtimes_vec(&mut rts) {
+                save_runtimes(&rts);
+                sync_device_availability_with_runtimes(&rts);
+            }
+            return serde_json::to_string(&*rts).unwrap_or_else(|_| "[]".into());
+        }
+        "[]".into()
+    }
+
+    /// Open the native macOS file picker to choose a `.ipsw` firmware image.
+    /// Returns the selected POSIX path, or an empty string if cancelled.
+    pub fn pick_ipsw_file() -> String {
+        let script = r#"try
+POSIX path of (choose file with prompt "Select an iOS IPSW firmware image" of type {"ipsw", "com.apple.itunes.ipsw", "public.zip-archive"})
+on error number -128
+""
+end try"#;
+        match Command::new("osascript").args(["-e", script]).output() {
+            Ok(out) if out.status.success() => {
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// Install a `.ipsw` runtime on a background thread into
+    /// `~/.harmonios/emulator/runtimes/<build>/`, updating `get_install_state()`.
+    pub fn install_ipsw(ipsw_path: String) -> String {
+        let trimmed = ipsw_path.trim().to_string();
+        if trimmed.is_empty() {
+            let st = set_install_state(false, "Failed", 0.0, "No .ipsw file selected", "No .ipsw file selected", "");
+            return serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+        }
+        let path = PathBuf::from(&trimmed);
+        if !path.exists() {
+            let msg = format!("IPSW file not found: {trimmed}");
+            let st = set_install_state(false, "Failed", 0.0, msg.clone(), msg, "");
+            return serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+        }
+        if let Ok(cur) = install_state_lock().lock() {
+            if cur.active {
+                return serde_json::to_string(&*cur).unwrap_or_else(|_| "{}".into());
+            }
+        }
+        let initial = set_install_state(
+            true,
+            "Starting",
+            0.03,
+            format!("Preparing {}", path.display()),
+            "",
+            "",
+        );
+        let _ = thread::Builder::new()
+            .name("hm-ipsw-installer".into())
+            .spawn(move || run_install_ipsw_worker(path));
+        serde_json::to_string(&initial).unwrap_or_else(|_| "{}".into())
+    }
+
+    /// Return the current background IPSW installation progress as JSON.
+    pub fn get_install_state() -> String {
+        let st = install_state_lock()
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        serde_json::to_string(&st).unwrap_or_else(|_| "{}".into())
+    }
+
+    /// Detach mounted DMGs (if managed), remove the runtime directory, remove
+    /// the entry from `runtimes.json`, and refresh device availability.
+    pub fn remove_runtime(id: String) -> String {
+        let mut removed: Option<RuntimeRecord> = None;
+        if let Ok(mut rts) = runtime_store().lock() {
+            if let Some(pos) = rts.iter().position(|r| r.id == id) {
+                removed = Some(rts.remove(pos));
+                save_runtimes(&rts);
+                sync_device_availability_with_runtimes(&rts);
+            }
+        }
+        if let Some(rt) = removed {
+            if !rt.root_dir.is_empty() {
+                let root_path = PathBuf::from(&rt.root_dir);
+                if root_path.starts_with(runtimes_base_dir()) {
+                    detach_mount(Path::new(&rt.os_mount));
+                    detach_mount(Path::new(&rt.sysos_mount));
+                    let _ = std::fs::remove_dir_all(&root_path);
+                }
+            }
+            if let Ok(mut cache) = app_scan_cache().lock() {
+                cache.clear();
+            }
+            session().append_log(format!(
+                "Removed runtime {} {} ({})",
+                rt.os_name, rt.os_version, rt.build_version
+            ));
+        }
+        Self::list_runtimes()
+    }
+
+    /// Scan real `/Applications/*.app` inside the active runtime's `osMount` /
+    /// `sysosMount` and return real app names and bundle IDs from `Info.plist`.
+    pub fn list_installed_apps() -> String {
+        let selected = device_store()
+            .lock()
+            .ok()
+            .and_then(|s| s.devices.iter().find(|d| d.id == s.selected_id).cloned());
+        let active_rt = runtime_store().lock().ok().and_then(|rts| {
+            if let Some(dev) = selected.as_ref() {
+                find_matching_runtime_in(&rts, &dev.os_name, &dev.os_version).cloned()
+            } else {
+                None
+            }
+            .or_else(|| rts.iter().find(|r| r.ready).cloned())
+        });
+        let apps = match active_rt {
+            Some(rt) => scan_apps_in_mounts(&rt.os_mount, &rt.sysos_mount),
+            None => Vec::new(),
+        };
+        serde_json::to_string(&apps).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// Launch `hm-emulator --mode vpm` in the background using the selected
+    /// device's matching installed runtime (auto-mounting its DMGs if needed)
+    /// and its persistent `dataDir`, streaming live BGRA8888 frames into `MirrorServer`.
     pub fn boot_ios() -> String {
         stop_live_vm_inner(false);
 
@@ -736,13 +1927,75 @@ impl EmulatorNative {
             return serde_json::to_string(&session().snapshot()).unwrap_or_else(|_| "{}".into());
         }
 
-        let Some(assets) = detect_ios273_boot_assets() else {
-            session().set_boot_state(false, "error", "iOS 27.3 cache/rootfs not found");
-            session().append_log(
-                "ERROR: missing /tmp/hm_ios273_sysos dyld_shared_cache_arm64e or cache-info.json",
-            );
-            session().render_frame();
-            return serde_json::to_string(&session().snapshot()).unwrap_or_else(|_| "{}".into());
+        let selected = device_store()
+            .lock()
+            .ok()
+            .and_then(|s| s.devices.iter().find(|d| d.id == s.selected_id).cloned());
+        let data_dir_opt = selected
+            .as_ref()
+            .filter(|d| !d.data_dir.is_empty())
+            .map(|d| PathBuf::from(&d.data_dir));
+
+        let resolved_assets: Result<BootAssets, String> = (|| {
+            if let Ok(mut rts) = runtime_store().lock() {
+                refresh_runtimes_vec(&mut rts);
+                let matched_idx = if let Some(dev) = selected.as_ref() {
+                    let target_ver = dev.os_version.trim();
+                    rts.iter()
+                        .position(|r| {
+                            r.ready
+                                && r.os_name.eq_ignore_ascii_case(&dev.os_name)
+                                && (r.os_version == target_ver
+                                    || target_ver.starts_with(&r.os_version)
+                                    || r.os_version.starts_with(target_ver))
+                        })
+                        .or_else(|| {
+                            rts.iter().position(|r| {
+                                r.ready
+                                    && (r.os_version == target_ver
+                                        || target_ver.starts_with(&r.os_version)
+                                        || r.os_version.starts_with(target_ver))
+                            })
+                        })
+                } else {
+                    rts.iter().position(|r| r.ready)
+                };
+
+                if let Some(idx) = matched_idx {
+                    let assets = ensure_runtime_boot_assets(
+                        &mut rts[idx],
+                        data_dir_opt.as_deref(),
+                    )?;
+                    save_runtimes(&rts);
+                    return Ok(assets);
+                }
+            }
+
+            if let Some(mut assets) = detect_ios273_boot_assets() {
+                if let Some(ref data_dir) = data_dir_opt {
+                    seed_device_data_dir(data_dir);
+                    assets.rootfs.insert(0, data_dir.clone());
+                }
+                return Ok(assets);
+            }
+
+            let label = selected
+                .as_ref()
+                .map(|d| format!("{} {}", d.os_name, d.os_version))
+                .unwrap_or_else(|| "iOS".into());
+            Err(format!(
+                "No installed runtime for {label}. Install an .ipsw runtime first."
+            ))
+        })();
+
+        let assets = match resolved_assets {
+            Ok(a) => a,
+            Err(err) => {
+                session().set_boot_state(false, "error", err.clone());
+                session().append_log(format!("ERROR: {err}"));
+                session().render_frame();
+                return serde_json::to_string(&session().snapshot()).unwrap_or_else(|_| "{}".into());
+            }
         };
 
         let bin = find_hm_emulator_bin();

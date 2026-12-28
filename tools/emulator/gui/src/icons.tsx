@@ -17,12 +17,14 @@ import {
   Contrast,
   Copy,
   Cpu,
+  Download,
   Eye,
   FileText,
   FolderOpen,
   Gauge,
   Glasses,
   Globe,
+  HardDrive,
   Headphones,
   House,
   Info,
@@ -146,7 +148,9 @@ export type IconName =
   | "mic"
   | "columns"
   | "book"
-  | "rect";
+  | "rect"
+  | "download"
+  | "hard-drive";
 
 const glyphs: Record<IconName, string> = {
   activity: Activity,
@@ -221,6 +225,8 @@ const glyphs: Record<IconName, string> = {
   columns: Columns2,
   book: BookOpen,
   rect: RectangleHorizontal,
+  download: Download,
+  "hard-drive": HardDrive,
 };
 
 export function Icon(props: {
