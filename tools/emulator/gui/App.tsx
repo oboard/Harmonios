@@ -12,10 +12,11 @@ import {
   signal,
 } from "nsh";
 import { Input } from "nsh/base";
-import { Window, currentWindow, titleBar } from "nsh/desktop";
+import { Window } from "nsh/desktop";
 import { EmulatorNative } from "harmonios-emulator-native";
 
 type DeviceProfile = "iphone" | "duo" | "watch";
+type DrawerTab = "none" | "logs" | "info" | "controls";
 
 interface SessionState {
   profile: DeviceProfile;
@@ -54,78 +55,47 @@ interface DragState {
   startedAt: number;
 }
 
-const HEADER_HEIGHT = 38;
-
-function parseState(raw: string, fallback: SessionState): SessionState {
-  try {
-    return JSON.parse(raw) as SessionState;
-  } catch {
-    return fallback;
-  }
+interface DeviceEntry {
+  id: DeviceProfile;
+  title: string;
+  subtitle: string;
+  version: string;
+  osLabel: string;
 }
 
-function HudPill(props: {
-  label: string;
-  active?: boolean;
-  danger?: boolean;
-  onPress: () => void;
-}) {
-  const bgColor = props.danger
-    ? "rgba(239,68,68,0.22)"
-    : props.active
-      ? "rgba(56,189,248,0.22)"
-      : "rgba(255,255,255,0.06)";
-  const borderColor = props.danger
-    ? "rgba(248,113,113,0.45)"
-    : props.active
-      ? "rgba(56,189,248,0.45)"
-      : "rgba(255,255,255,0.08)";
-  const textColor = props.danger
-    ? "#fecaca"
-    : props.active
-      ? "#bae6fd"
-      : "#d4d4d8";
-
-  return (
-    <View
-      role="button"
-      onPress={props.onPress}
-      desktop={{ windowDrag: false }}
-      style={{
-        height: 24,
-        paddingHorizontal: 8,
-        borderRadius: 6,
-        borderCurve: "continuous",
-        alignItems: "center",
-        justifyContent: "center",
-        backgroundColor: bgColor,
-        borderWidth: 1,
-        borderColor,
-      }}
-      hoverStyle={{ backgroundColor: "rgba(255,255,255,0.14)" }}
-    >
-      <Text
-        style={{
-          fontSize: 11,
-          fontWeight: "600",
-          color: textColor,
-        }}
-      >
-        {props.label}
-      </Text>
-    </View>
-  );
-}
+const DEVICES: DeviceEntry[] = [
+  {
+    id: "duo",
+    title: "iPhone Duo",
+    subtitle: "Simulator",
+    version: "27.3",
+    osLabel: "iOS 27.3",
+  },
+  {
+    id: "iphone",
+    title: "iPhone",
+    subtitle: "iPhone 16 Pro",
+    version: "27.3",
+    osLabel: "iOS 27.3",
+  },
+  {
+    id: "watch",
+    title: "Apple Watch",
+    subtitle: "Apple Watch Series 10",
+    version: "27.3",
+    osLabel: "watchOS 27.3",
+  },
+];
 
 const EMPTY_STATE: SessionState = {
-  profile: "iphone",
-  duoUnfolded: false,
+  profile: "duo",
+  duoUnfolded: true,
   booting: false,
-  deviceName: "iPhone (iOS 27.3)",
-  width: 1272,
-  height: 2860,
-  previewWidth: 360,
-  previewHeight: 810,
+  deviceName: "iPhone Duo",
+  width: 2853,
+  height: 2007,
+  previewWidth: 640,
+  previewHeight: 450,
   seq: 0,
   bytes: 0,
   baseUrl: "",
@@ -137,436 +107,1410 @@ const EMPTY_STATE: SessionState = {
   elapsedMs: 0,
   returned: null,
   consoleLines: [],
-  lastEvent: "",
+  lastEvent: "ready",
 };
 
-export function App() {
-  const winRef = (() => {
-    try {
-      return currentWindow();
-    } catch {
-      return null;
-    }
-  })();
+const BG_SIDEBAR = "#222334";
+const BG_CANVAS = "#1d1e2a";
+const BORDER_SUBTLE = "rgba(255,255,255,0.08)";
+const PILL_BG = "rgba(255,255,255,0.07)";
+const PILL_BORDER = "rgba(255,255,255,0.11)";
+const PILL_HOVER = "rgba(255,255,255,0.14)";
+const ACCENT_BLUE = "#3b82f6";
+const TEXT_PRIMARY = "#f3f4f8";
+const TEXT_MUTED = "#8d90a6";
 
-  const state = signal<SessionState>(parseState(EmulatorNative.getState(), EMPTY_STATE));
-  const settledSeq = signal(0);
-  const stageSize = signal({ width: 340, height: 680 });
-  const pinnedOnTop = signal(false);
-  const consoleOpen = signal(false);
-  const imageInput = signal("");
+function parseState(raw: string, fallback: SessionState): SessionState {
+  try {
+    return JSON.parse(raw) as SessionState;
+  } catch {
+    return fallback;
+  }
+}
+
+type VectorIconName =
+  | "plus"
+  | "filter"
+  | "sidebar"
+  | "search"
+  | "keyboard"
+  | "window"
+  | "zoom-out"
+  | "zoom-in"
+  | "zoom-fit"
+  | "chevron-down"
+  | "play"
+  | "stop"
+  | "more"
+  | "sliders"
+  | "logs"
+  | "info"
+  | "grid"
+  | "capture"
+  | "record"
+  | "rotate"
+  | "folded"
+  | "unfolded"
+  | "display"
+  | "device-duo"
+  | "device-iphone"
+  | "device-watch";
+
+function VectorIcon(props: {
+  name: VectorIconName;
+  size?: number;
+  color?: string;
+  active?: boolean;
+}) {
+  const s = props.size ?? 15;
+  const stroke = props.color ?? (props.active ? ACCENT_BLUE : "#d6d8e5");
+  return (
+    <Canvas
+      style={{ width: s, height: s }}
+      draw={(ctx, size) => {
+        const w = size.width;
+        const h = size.height;
+        ctx.clearRect(0, 0, w, h);
+        ctx.strokeStyle = stroke;
+        ctx.fillStyle = stroke;
+        ctx.lineWidth = Math.max(1.25, s * 0.095);
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        const u = w / 16;
+
+        const rrect = (x: number, y: number, rw: number, rh: number, r: number) => {
+          ctx.beginPath();
+          ctx.moveTo((x + r) * u, y * u);
+          ctx.lineTo((x + rw - r) * u, y * u);
+          ctx.quadraticCurveTo((x + rw) * u, y * u, (x + rw) * u, (y + r) * u);
+          ctx.lineTo((x + rw) * u, (y + rh - r) * u);
+          ctx.quadraticCurveTo((x + rw) * u, (y + rh) * u, (x + rw - r) * u, (y + rh) * u);
+          ctx.lineTo((x + r) * u, (y + rh) * u);
+          ctx.quadraticCurveTo(x * u, (y + rh) * u, x * u, (y + rh - r) * u);
+          ctx.lineTo(x * u, (y + r) * u);
+          ctx.quadraticCurveTo(x * u, y * u, (x + r) * u, y * u);
+          ctx.closePath();
+        };
+
+        switch (props.name) {
+          case "plus":
+            ctx.beginPath();
+            ctx.moveTo(8 * u, 3 * u);
+            ctx.lineTo(8 * u, 13 * u);
+            ctx.moveTo(3 * u, 8 * u);
+            ctx.lineTo(13 * u, 8 * u);
+            ctx.stroke();
+            break;
+          case "filter":
+            ctx.beginPath();
+            ctx.moveTo(2.5 * u, 4.5 * u);
+            ctx.lineTo(13.5 * u, 4.5 * u);
+            ctx.moveTo(4.5 * u, 8 * u);
+            ctx.lineTo(11.5 * u, 8 * u);
+            ctx.moveTo(6.5 * u, 11.5 * u);
+            ctx.lineTo(9.5 * u, 11.5 * u);
+            ctx.stroke();
+            break;
+          case "sidebar":
+            rrect(2, 3, 12, 10, 2);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(6 * u, 3 * u);
+            ctx.lineTo(6 * u, 13 * u);
+            ctx.stroke();
+            break;
+          case "search":
+            ctx.beginPath();
+            ctx.arc(7 * u, 7 * u, 4.2 * u, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(10.2 * u, 10.2 * u);
+            ctx.lineTo(13.5 * u, 13.5 * u);
+            ctx.stroke();
+            break;
+          case "keyboard":
+            rrect(1.5, 4, 13, 8, 1.8);
+            ctx.stroke();
+            for (const x of [4, 6.5, 9, 11.5]) {
+              ctx.fillRect(x * u - 0.5 * u, 6.3 * u, 1.1 * u, 1.1 * u);
+            }
+            ctx.beginPath();
+            ctx.moveTo(5 * u, 9.8 * u);
+            ctx.lineTo(11 * u, 9.8 * u);
+            ctx.stroke();
+            break;
+          case "window":
+            rrect(2, 3, 12, 10, 2);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(2 * u, 6.2 * u);
+            ctx.lineTo(14 * u, 6.2 * u);
+            ctx.stroke();
+            break;
+          case "zoom-out":
+            ctx.beginPath();
+            ctx.arc(7 * u, 7 * u, 4.3 * u, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(5 * u, 7 * u);
+            ctx.lineTo(9 * u, 7 * u);
+            ctx.moveTo(10.2 * u, 10.2 * u);
+            ctx.lineTo(13.5 * u, 13.5 * u);
+            ctx.stroke();
+            break;
+          case "zoom-in":
+            ctx.beginPath();
+            ctx.arc(7 * u, 7 * u, 4.3 * u, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(5 * u, 7 * u);
+            ctx.lineTo(9 * u, 7 * u);
+            ctx.moveTo(7 * u, 5 * u);
+            ctx.lineTo(7 * u, 9 * u);
+            ctx.moveTo(10.2 * u, 10.2 * u);
+            ctx.lineTo(13.5 * u, 13.5 * u);
+            ctx.stroke();
+            break;
+          case "zoom-fit":
+            ctx.beginPath();
+            ctx.arc(7 * u, 7 * u, 4.3 * u, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(7 * u, 7 * u, 1.3 * u, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.beginPath();
+            ctx.moveTo(10.2 * u, 10.2 * u);
+            ctx.lineTo(13.5 * u, 13.5 * u);
+            ctx.stroke();
+            break;
+          case "chevron-down":
+            ctx.beginPath();
+            ctx.moveTo(4 * u, 6 * u);
+            ctx.lineTo(8 * u, 10 * u);
+            ctx.lineTo(12 * u, 6 * u);
+            ctx.stroke();
+            break;
+          case "play":
+            ctx.beginPath();
+            ctx.moveTo(4.5 * u, 3 * u);
+            ctx.lineTo(12.5 * u, 8 * u);
+            ctx.lineTo(4.5 * u, 13 * u);
+            ctx.closePath();
+            ctx.fill();
+            break;
+          case "stop":
+            rrect(4, 4, 8, 8, 1.4);
+            ctx.fill();
+            break;
+          case "more":
+            for (const cx of [4, 8, 12]) {
+              ctx.beginPath();
+              ctx.arc(cx * u, 8 * u, 1.15 * u, 0, Math.PI * 2);
+              ctx.fill();
+            }
+            break;
+          case "sliders":
+            for (const [y, knob] of [
+              [4.5, 6],
+              [8, 10.5],
+              [11.5, 5],
+            ]) {
+              ctx.beginPath();
+              ctx.moveTo(2.5 * u, y * u);
+              ctx.lineTo(13.5 * u, y * u);
+              ctx.stroke();
+              ctx.beginPath();
+              ctx.arc(knob * u, y * u, 1.35 * u, 0, Math.PI * 2);
+              ctx.fill();
+            }
+            break;
+          case "logs":
+            rrect(3, 2, 10, 12, 1.5);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(5.5 * u, 5.5 * u);
+            ctx.lineTo(10.5 * u, 5.5 * u);
+            ctx.moveTo(5.5 * u, 8 * u);
+            ctx.lineTo(10.5 * u, 8 * u);
+            ctx.moveTo(5.5 * u, 10.5 * u);
+            ctx.lineTo(8.8 * u, 10.5 * u);
+            ctx.stroke();
+            break;
+          case "info":
+            ctx.beginPath();
+            ctx.arc(8 * u, 8 * u, 5.5 * u, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(8 * u, 5.3 * u, 0.85 * u, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.beginPath();
+            ctx.moveTo(8 * u, 7.4 * u);
+            ctx.lineTo(8 * u, 11.2 * u);
+            ctx.stroke();
+            break;
+          case "grid":
+            for (const gx of [3.2, 7.1, 11]) {
+              for (const gy of [3.2, 7.1, 11]) {
+                ctx.fillRect(gx * u, gy * u, 2 * u, 2 * u);
+              }
+            }
+            break;
+          case "capture":
+            ctx.beginPath();
+            ctx.moveTo(2.5 * u, 5.5 * u);
+            ctx.lineTo(2.5 * u, 3 * u);
+            ctx.lineTo(5.5 * u, 3 * u);
+            ctx.moveTo(10.5 * u, 3 * u);
+            ctx.lineTo(13.5 * u, 3 * u);
+            ctx.lineTo(13.5 * u, 5.5 * u);
+            ctx.moveTo(13.5 * u, 10.5 * u);
+            ctx.lineTo(13.5 * u, 13 * u);
+            ctx.lineTo(10.5 * u, 13 * u);
+            ctx.moveTo(5.5 * u, 13 * u);
+            ctx.lineTo(2.5 * u, 13 * u);
+            ctx.lineTo(2.5 * u, 10.5 * u);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(8 * u, 8 * u, 2.3 * u, 0, Math.PI * 2);
+            ctx.stroke();
+            break;
+          case "record":
+            ctx.beginPath();
+            ctx.arc(8 * u, 8 * u, 5.5 * u, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(8 * u, 8 * u, 2.4 * u, 0, Math.PI * 2);
+            ctx.fill();
+            break;
+          case "rotate":
+            rrect(4, 4, 7.2, 7.2, 1.4);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(8 * u, 8 * u, 5.8 * u, -0.3, 1.4);
+            ctx.stroke();
+            break;
+          case "folded":
+            rrect(4.5, 2.2, 7, 11.6, 1.6);
+            ctx.stroke();
+            break;
+          case "unfolded":
+            rrect(2, 3.2, 12, 9.6, 1.8);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(8 * u, 3.4 * u);
+            ctx.lineTo(8 * u, 12.6 * u);
+            ctx.stroke();
+            break;
+          case "display":
+            rrect(2, 3.5, 12, 9, 1.8);
+            ctx.stroke();
+            break;
+          case "device-duo":
+            rrect(4.2, 2, 7.6, 12, 1.7);
+            if (props.active) {
+              ctx.fillStyle = "#60a5fa";
+              ctx.fill();
+              ctx.strokeStyle = "#11131d";
+              ctx.stroke();
+            } else {
+              ctx.stroke();
+            }
+            break;
+          case "device-iphone":
+            rrect(4.5, 2, 7, 12, 1.7);
+            if (props.active) {
+              ctx.fillStyle = "#60a5fa";
+              ctx.fill();
+              ctx.strokeStyle = "#11131d";
+              ctx.stroke();
+            } else {
+              ctx.stroke();
+            }
+            break;
+          case "device-watch":
+            rrect(4.5, 4, 7, 8, 2);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(6.2 * u, 2 * u);
+            ctx.lineTo(9.8 * u, 2 * u);
+            ctx.moveTo(6.2 * u, 14 * u);
+            ctx.lineTo(9.8 * u, 14 * u);
+            ctx.stroke();
+            break;
+        }
+      }}
+    />
+  );
+}
+
+function PillGroup(props: { children: any; height?: number }) {
+  return (
+    <View
+      desktop={{ windowDrag: false }}
+      style={{
+        height: props.height ?? 30,
+        flexDirection: "row",
+        alignItems: "center",
+        paddingHorizontal: 4,
+        borderRadius: 15,
+        borderCurve: "continuous",
+        backgroundColor: PILL_BG,
+        borderWidth: 1,
+        borderColor: PILL_BORDER,
+        gap: 2,
+      }}
+    >
+      {props.children}
+    </View>
+  );
+}
+
+function PillDivider() {
+  return (
+    <View
+      style={{
+        width: 1,
+        height: 14,
+        backgroundColor: "rgba(255,255,255,0.12)",
+        marginHorizontal: 2,
+      }}
+    />
+  );
+}
+
+function PillIconButton(props: {
+  icon: VectorIconName;
+  active?: boolean;
+  danger?: boolean;
+  color?: string;
+  size?: number;
+  width?: number;
+  onPress: () => void;
+}) {
+  return (
+    <View
+      role="button"
+      onPress={props.onPress}
+      desktop={{ windowDrag: false }}
+      style={{
+        width: props.width ?? 28,
+        height: 24,
+        borderRadius: 12,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: props.danger
+          ? "rgba(239,68,68,0.22)"
+          : props.active
+            ? "rgba(59,130,246,0.22)"
+            : "transparent",
+      }}
+      hoverStyle={{ backgroundColor: PILL_HOVER }}
+    >
+      <VectorIcon
+        name={props.icon}
+        size={props.size ?? 14}
+        active={props.active}
+        color={props.danger ? "#f87171" : props.color}
+      />
+    </View>
+  );
+}
+
+function App() {
+  const state = signal<SessionState>(
+    parseState(EmulatorNative.getState(), EMPTY_STATE),
+  );
+  const sidebarOpen = signal(true);
+  const searchQuery = signal("");
+  const drawerTab = signal<DrawerTab>("none");
+  const zoomScale = signal(1.0);
+  const keyboardOpen = signal(false);
+  const stageSize = signal({ width: 760, height: 600 });
   const drag = signal<DragState | null>(null);
-  const lastFeedback = signal<{ text: string; px: number; py: number } | null>(null);
+  const settledSeq = signal(0);
+  const binaryPath = signal("");
+  const lastFeedback = signal<{ text: string; px: number; py: number } | null>(
+    null,
+  );
   const tapMotion = createMotion({ initial: { opacity: 0, scale: 0.4 } });
 
-  const refresh = () => {
+  const refreshState = () => {
     state.set(parseState(EmulatorNative.getState(), state()));
   };
 
-  const timer = setInterval(refresh, 120);
+  // Initialize to iPhone Duo unfolded outside reactive tracking pass
+  setTimeout(() => {
+    state.set(parseState(EmulatorNative.setProfile("duo"), state()));
+    state.set(parseState(EmulatorNative.setDuoUnfolded(true), state()));
+  }, 0);
+  const timer = setInterval(refreshState, 250);
   cleanup(() => clearInterval(timer));
+
+  const activeDeviceEntry = () => {
+    const cur = state().profile;
+    return DEVICES.find((d) => d.id === cur) ?? DEVICES[0];
+  };
+
+  const filteredDevices = () => {
+    const q = searchQuery().trim().toLowerCase();
+    if (!q) return DEVICES;
+    return DEVICES.filter(
+      (d) =>
+        d.title.toLowerCase().includes(q) ||
+        d.subtitle.toLowerCase().includes(q) ||
+        d.version.toLowerCase().includes(q),
+    );
+  };
 
   const screenDims = () => {
     const s = state();
-    const fw = Math.max(1, s.width || 1272);
-    const fh = Math.max(1, s.height || 2860);
+    const fw = Math.max(1, s.width || 2853);
+    const fh = Math.max(1, s.height || 2007);
     const ratio = fh / fw;
     const st = stageSize();
-    const availW = Math.max(160, st.width - 24);
-    const availH = Math.max(220, st.height - 24);
-    const h = Math.min(availH, availW * ratio);
-    const w = h / ratio;
-    return { width: Math.round(w), height: Math.round(h), fw, fh };
+    const availW = Math.max(220, st.width - 110);
+    const availH = Math.max(220, st.height - 130);
+    const baseH = Math.min(availH, availW * ratio);
+    const baseW = baseH / ratio;
+    const z = zoomScale();
+    return {
+      width: Math.round(baseW * z),
+      height: Math.round(baseH * z),
+      fw,
+      fh,
+    };
   };
 
   const toDeviceCoords = (lx: number, ly: number) => {
     const d = screenDims();
     const clampedX = Math.max(0, Math.min(d.width, lx));
     const clampedY = Math.max(0, Math.min(d.height, ly));
-    const devX = Math.max(0, Math.min(d.fw - 1, Math.round((clampedX / Math.max(1, d.width)) * d.fw)));
-    const devY = Math.max(0, Math.min(d.fh - 1, Math.round((clampedY / Math.max(1, d.height)) * d.fh)));
+    const devX = Math.max(
+      0,
+      Math.min(d.fw - 1, Math.round((clampedX / Math.max(1, d.width)) * d.fw)),
+    );
+    const devY = Math.max(
+      0,
+      Math.min(
+        d.fh - 1,
+        Math.round((clampedY / Math.max(1, d.height)) * d.fh),
+      ),
+    );
     return { lx: clampedX, ly: clampedY, devX, devY };
   };
 
   const playRipple = (px: number, py: number, text: string, big = false) => {
     lastFeedback.set({ text, px, py });
     tapMotion.play({
-      duration: big ? 460 : 320,
+      duration: big ? 440 : 300,
       easing: Easing.out(Easing.cubic),
-      keyframes: { opacity: [0.92, 0], scale: [0.45, big ? 2.3 : 1.7] },
+      keyframes: { opacity: [0.9, 0], scale: [0.45, big ? 2.2 : 1.7] },
     });
   };
 
   const onResponderGrant = (e: GestureResponderEvent) => {
-    const p = toDeviceCoords(e.locationX, e.locationY);
+    const { locationX, locationY, pageX, pageY } = e.nativeEvent;
+    const pt = toDeviceCoords(locationX, locationY);
     drag.set({
-      startLx: p.lx,
-      startLy: p.ly,
-      startPageX: e.pageX,
-      startPageY: e.pageY,
-      startDevX: p.devX,
-      startDevY: p.devY,
-      currLx: p.lx,
-      currLy: p.ly,
-      currDevX: p.devX,
-      currDevY: p.devY,
+      startLx: pt.lx,
+      startLy: pt.ly,
+      startPageX: pageX,
+      startPageY: pageY,
+      startDevX: pt.devX,
+      startDevY: pt.devY,
+      currLx: pt.lx,
+      currLy: pt.ly,
+      currDevX: pt.devX,
+      currDevY: pt.devY,
       startedAt: Date.now(),
     });
   };
 
   const onResponderMove = (e: GestureResponderEvent) => {
-    const s = drag();
-    if (!s) return;
-    const p = toDeviceCoords(s.startLx + (e.pageX - s.startPageX), s.startLy + (e.pageY - s.startPageY));
-    drag.set({ ...s, currLx: p.lx, currLy: p.ly, currDevX: p.devX, currDevY: p.devY });
+    const cur = drag();
+    if (!cur) return;
+    const dx = e.nativeEvent.pageX - cur.startPageX;
+    const dy = e.nativeEvent.pageY - cur.startPageY;
+    const pt = toDeviceCoords(cur.startLx + dx, cur.startLy + dy);
+    drag.set({
+      ...cur,
+      currLx: pt.lx,
+      currLy: pt.ly,
+      currDevX: pt.devX,
+      currDevY: pt.devY,
+    });
   };
 
   const onResponderRelease = (e: GestureResponderEvent) => {
-    const s = drag();
+    const cur = drag();
     drag.set(null);
-    if (!s) return;
-    const end = toDeviceCoords(s.startLx + (e.pageX - s.startPageX), s.startLy + (e.pageY - s.startPageY));
-    const elapsed = Math.max(60, Date.now() - s.startedAt);
-    const moved = Math.abs(end.devX - s.startDevX) + Math.abs(end.devY - s.startDevY);
-
-    if (moved > 24) {
-      const dur = Math.max(120, Math.min(1200, elapsed));
-      playRipple(end.lx, end.ly, `Swipe (${s.startDevX},${s.startDevY}) → (${end.devX},${end.devY})`);
-      state.set(parseState(EmulatorNative.sendSwipe(s.startDevX, s.startDevY, end.devX, end.devY, dur), state()));
-    } else if (elapsed >= 520) {
-      playRipple(end.lx, end.ly, `Long Press (${end.devX}, ${end.devY})`, true);
-      state.set(parseState(EmulatorNative.sendLongPress(end.devX, end.devY), state()));
+    if (!cur) return;
+    const dx = e.nativeEvent.pageX - cur.startPageX;
+    const dy = e.nativeEvent.pageY - cur.startPageY;
+    const pt = toDeviceCoords(cur.startLx + dx, cur.startLy + dy);
+    const distPx = Math.hypot(pt.lx - cur.startLx, pt.ly - cur.startLy);
+    const heldMs = Date.now() - cur.startedAt;
+    if (distPx < 10) {
+      if (heldMs >= 450) {
+        playRipple(pt.lx, pt.ly, "Hold", true);
+        state.set(parseState(EmulatorNative.sendLongPress(pt.devX, pt.devY), state()));
+      } else {
+        playRipple(pt.lx, pt.ly, "Tap", false);
+        state.set(parseState(EmulatorNative.sendTap(pt.devX, pt.devY), state()));
+      }
     } else {
-      playRipple(end.lx, end.ly, `Tap (${end.devX}, ${end.devY})`);
-      state.set(parseState(EmulatorNative.sendTap(end.devX, end.devY), state()));
+      playRipple(pt.lx, pt.ly, "Swipe", true);
+      state.set(
+        parseState(
+          EmulatorNative.sendSwipe(
+            cur.startDevX,
+            cur.startDevY,
+            pt.devX,
+            pt.devY,
+            Math.max(120, Math.min(700, heldMs)),
+          ),
+          state(),
+        ),
+      );
     }
   };
 
-  const togglePin = () => {
-    const next = !pinnedOnTop();
-    pinnedOnTop.set(next);
-    winRef?.set({ level: next ? "floating" : "normal" });
+  const selectDevice = (id: DeviceProfile) => {
+    state.set(parseState(EmulatorNative.setProfile(id), state()));
   };
 
-  const switchProfile = (next: DeviceProfile) => {
-    settledSeq.set(0);
-    state.set(parseState(EmulatorNative.setProfile(next), state()));
-  };
-
-  const toggleDuoPosture = () => {
-    settledSeq.set(0);
-    state.set(parseState(EmulatorNative.setDuoUnfolded(!state().duoUnfolded), state()));
-  };
-
-  const toggleBootIos = () => {
+  const toggleBoot = () => {
     if (state().booting) {
       state.set(parseState(EmulatorNative.stopIos(), state()));
     } else {
-      settledSeq.set(0);
       state.set(parseState(EmulatorNative.bootIos(), state()));
     }
   };
 
-  const runImage = () => {
-    const path = imageInput().trim();
+  const toggleDrawer = (tab: DrawerTab) => {
+    drawerTab.set(drawerTab() === tab ? "none" : tab);
+  };
+
+  const runBinary = () => {
+    const path = binaryPath().trim();
     if (!path) return;
     state.set(parseState(EmulatorNative.runImage(path), state()));
   };
 
+  const dims = () => screenDims();
+  const isDuoUnfolded = () => state().profile === "duo" && state().duoUnfolded;
+  const isWatch = () => state().profile === "watch";
+
   const frameUrl = (seq: number) => {
     const base = state().baseUrl;
-    return base && seq > 0 ? `${base}/frame.bmp?seq=${seq}` : "";
+    return base && seq > 0 ? `${base}/frame.png?seq=${seq}` : "";
   };
 
-  const trafficLeft = () => Math.max(72, titleBar().left + 8);
-
   return (
-      <View style={{ flex: 1, backgroundColor: "#0e1014" }}>
-        {/* Dedicated non-overlapping macOS header bar (matches inspector MirroringView) */}
+    <View
+      style={{
+        flex: 1,
+        flexDirection: "row",
+        backgroundColor: BG_CANVAS,
+      }}
+    >
+      {/* Left Sidebar (DeviceHub / Xcode Simulator style) */}
+      {() =>
+        sidebarOpen() ? (
+          <View
+            style={{
+              width: 230,
+              backgroundColor: BG_SIDEBAR,
+              borderRightWidth: 1,
+              borderColor: BORDER_SUBTLE,
+              flexDirection: "column",
+            }}
+          >
+            {/* Sidebar top toolbar aligned with macOS traffic lights */}
+            <View
+              desktop={{ windowDrag: true }}
+              style={{
+                height: 46,
+                paddingLeft: 76,
+                paddingRight: 10,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "flex-end",
+                gap: 6,
+              }}
+            >
+              <PillGroup height={28}>
+                <PillIconButton
+                  icon="plus"
+                  size={13}
+                  onPress={() => toggleDrawer("controls")}
+                />
+                <PillIconButton
+                  icon="filter"
+                  size={13}
+                  onPress={() => searchQuery.set("")}
+                />
+              </PillGroup>
+              <PillGroup height={28}>
+                <PillIconButton
+                  icon="sidebar"
+                  size={14}
+                  onPress={() => sidebarOpen.set(false)}
+                />
+              </PillGroup>
+            </View>
+
+            {/* Search field */}
+            <View
+              style={{
+                paddingHorizontal: 10,
+                paddingBottom: 10,
+              }}
+            >
+              <View
+                style={{
+                  height: 30,
+                  borderRadius: 15,
+                  backgroundColor: "rgba(255,255,255,0.08)",
+                  borderWidth: 1,
+                  borderColor: "rgba(255,255,255,0.08)",
+                  flexDirection: "row",
+                  alignItems: "center",
+                  paddingHorizontal: 10,
+                  gap: 6,
+                }}
+              >
+                <VectorIcon name="search" size={13} color={TEXT_MUTED} />
+                <Input
+                  value={searchQuery()}
+                  onChange={(e) => searchQuery.set(e.value)}
+                  placeholder="Search"
+                  style={{
+                    flex: 1,
+                    fontSize: 12,
+                    color: TEXT_PRIMARY,
+                    backgroundColor: "transparent",
+                  }}
+                />
+              </View>
+            </View>
+
+            {/* Device list */}
+            <Scroll style={{ flex: 1, paddingHorizontal: 10 }}>
+              <Text
+                style={{
+                  fontSize: 11,
+                  fontWeight: "600",
+                  color: TEXT_MUTED,
+                  paddingHorizontal: 8,
+                  paddingVertical: 6,
+                }}
+              >
+                Available
+              </Text>
+
+              <View style={{ gap: 2 }}>
+                {() =>
+                  filteredDevices().map((dev) => {
+                    const selected = state().profile === dev.id;
+                    const iconName: VectorIconName =
+                      dev.id === "duo"
+                        ? "device-duo"
+                        : dev.id === "watch"
+                          ? "device-watch"
+                          : "device-iphone";
+                    return (
+                      <View
+                        role="button"
+                        onPress={() => selectDevice(dev.id)}
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          paddingHorizontal: 8,
+                          paddingVertical: 7,
+                          borderRadius: 9,
+                          borderCurve: "continuous",
+                          backgroundColor: selected
+                            ? "rgba(255,255,255,0.12)"
+                            : "transparent",
+                          gap: 9,
+                        }}
+                        hoverStyle={{
+                          backgroundColor: selected
+                            ? "rgba(255,255,255,0.14)"
+                            : "rgba(255,255,255,0.06)",
+                        }}
+                      >
+                        <View
+                          style={{
+                            width: 28,
+                            height: 28,
+                            borderRadius: 14,
+                            backgroundColor: selected
+                              ? "rgba(96,165,250,0.18)"
+                              : "rgba(255,255,255,0.06)",
+                            alignItems: "center",
+                            justifyContent: "center",
+                          }}
+                        >
+                          <VectorIcon
+                            name={iconName}
+                            size={16}
+                            active={selected}
+                            color={selected ? "#93c5fd" : "#8b8ea3"}
+                          />
+                        </View>
+                        <View style={{ flex: 1 }}>
+                          <Text
+                            style={{
+                              fontSize: 12.5,
+                              fontWeight: selected ? "600" : "500",
+                              color: selected ? TEXT_PRIMARY : "#d2d4e0",
+                            }}
+                          >
+                            {dev.title}
+                          </Text>
+                          <Text
+                            style={{
+                              fontSize: 11,
+                              color: TEXT_MUTED,
+                              marginTop: 1,
+                            }}
+                          >
+                            {dev.subtitle}
+                          </Text>
+                        </View>
+                        <Text
+                          style={{
+                            fontSize: 11,
+                            color: TEXT_MUTED,
+                          }}
+                        >
+                          {dev.version}
+                        </Text>
+                      </View>
+                    );
+                  })
+                }
+              </View>
+
+              <Text
+                style={{
+                  fontSize: 11,
+                  fontWeight: "600",
+                  color: TEXT_MUTED,
+                  paddingHorizontal: 8,
+                  paddingTop: 16,
+                  paddingBottom: 6,
+                }}
+              >
+                Unavailable
+              </Text>
+            </Scroll>
+          </View>
+        ) : null
+      }
+
+      {/* Main Content Area */}
+      <View style={{ flex: 1, flexDirection: "column", backgroundColor: BG_CANVAS }}>
+        {/* Unified Top Header Bar */}
         <View
           desktop={{ windowDrag: true }}
           style={{
-            height: HEADER_HEIGHT,
-            paddingLeft: trafficLeft(),
-            paddingRight: 10,
+            height: 46,
+            paddingLeft: sidebarOpen() ? 16 : 78,
+            paddingRight: 14,
             flexDirection: "row",
             alignItems: "center",
             justifyContent: "space-between",
-            backgroundColor: "#14161b",
-            borderBottomWidth: 1,
-            borderBottomColor: "rgba(255,255,255,0.08)",
-            gap: 8,
           }}
         >
-          <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <View
-              style={{
-                width: 6,
-                height: 6,
-                borderRadius: 999,
-                backgroundColor:
-                  state().status === "live" || state().status === "presenting"
-                    ? "#34d399"
-                    : state().booting
-                      ? "#38bdf8"
-                      : state().seq > 0
-                        ? "#34d399"
-                        : "#f59e0b",
-              }}
-            />
-            <Text class="line-clamp-1" style={{ fontSize: 11, fontWeight: "600", color: "#f4f4f5" }}>
-              {state().deviceName}
-            </Text>
+          {/* Left: optional sidebar reopen + Device title & OS subtitle */}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+            {() =>
+              !sidebarOpen() ? (
+                <PillGroup height={28}>
+                  <PillIconButton
+                    icon="sidebar"
+                    size={14}
+                    onPress={() => sidebarOpen.set(true)}
+                  />
+                </PillGroup>
+              ) : null
+            }
+            <View style={{ flexDirection: "column" }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <Text
+                  style={{
+                    fontSize: 13,
+                    fontWeight: "600",
+                    color: TEXT_PRIMARY,
+                  }}
+                >
+                  {() => activeDeviceEntry().title}
+                </Text>
+                {() =>
+                  state().booting ? (
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 3,
+                        backgroundColor: "#34d399",
+                      }}
+                    />
+                  ) : null
+                }
+              </View>
+              <Text
+                style={{
+                  fontSize: 11,
+                  color: TEXT_MUTED,
+                }}
+              >
+                {() =>
+                  state().booting
+                    ? `${activeDeviceEntry().osLabel} · Running`
+                    : activeDeviceEntry().osLabel
+                }
+              </Text>
+            </View>
           </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-            <HudPill
-              label="iPhone"
-              active={state().profile === "iphone"}
-              onPress={() => switchProfile("iphone")}
-            />
-            <HudPill
-              label="Duo"
-              active={state().profile === "duo"}
-              onPress={() => switchProfile("duo")}
-            />
-            <HudPill
-              label="Watch"
-              active={state().profile === "watch"}
-              onPress={() => switchProfile("watch")}
-            />
-            <If when={state().profile === "duo"}>
-              <HudPill
-                label={state().duoUnfolded ? "Fold" : "Unfold"}
-                active={state().duoUnfolded}
-                onPress={toggleDuoPosture}
+
+          {/* Right: 5 macOS Sequoia translucent toolbar pill groups */}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <PillGroup>
+              <PillIconButton
+                icon="keyboard"
+                active={keyboardOpen()}
+                onPress={() => keyboardOpen.set(!keyboardOpen())}
               />
-            </If>
-            <HudPill
-              label={state().booting ? "Stop" : "Boot iOS"}
-              active={!state().booting}
-              danger={state().booting}
-              onPress={toggleBootIos}
-            />
-            <HudPill label="Logs" active={consoleOpen()} onPress={() => consoleOpen.set(!consoleOpen())} />
-            <HudPill label="Pin" active={pinnedOnTop()} onPress={togglePin} />
+              <PillIconButton
+                icon="window"
+                onPress={() =>
+                  state.set(parseState(EmulatorNative.sendKey("app_switch"), state()))
+                }
+              />
+            </PillGroup>
+
+            <PillGroup>
+              <PillIconButton
+                icon="zoom-out"
+                onPress={() =>
+                  zoomScale.set(Math.max(0.6, +(zoomScale() - 0.1).toFixed(2)))
+                }
+              />
+              <PillIconButton
+                icon="zoom-in"
+                onPress={() =>
+                  zoomScale.set(Math.min(1.35, +(zoomScale() + 0.1).toFixed(2)))
+                }
+              />
+            </PillGroup>
+
+            <PillGroup>
+              <PillIconButton
+                icon="zoom-fit"
+                onPress={() => zoomScale.set(1.0)}
+              />
+              <PillIconButton
+                icon="chevron-down"
+                size={11}
+                width={20}
+                onPress={() => zoomScale.set(1.0)}
+              />
+            </PillGroup>
+
+            <PillGroup>
+              <PillIconButton
+                icon={state().booting ? "stop" : "play"}
+                danger={state().booting}
+                color={state().booting ? "#f87171" : "#4ade80"}
+                onPress={toggleBoot}
+              />
+              <PillIconButton
+                icon="more"
+                onPress={() => toggleDrawer("controls")}
+              />
+            </PillGroup>
+
+            <PillGroup>
+              <PillIconButton
+                icon="sliders"
+                active={drawerTab() === "controls"}
+                onPress={() => toggleDrawer("controls")}
+              />
+              <PillDivider />
+              <PillIconButton
+                icon="logs"
+                active={drawerTab() === "logs"}
+                onPress={() => toggleDrawer("logs")}
+              />
+              <PillDivider />
+              <PillIconButton
+                icon="info"
+                active={drawerTab() === "info"}
+                onPress={() => toggleDrawer("info")}
+              />
+            </PillGroup>
           </View>
         </View>
 
-        {/* Dark titanium mirroring stage */}
-        <View
-          style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 10 }}
-          onLayout={(e) => {
-            stageSize.set({
-              width: e.bounds.size.width,
-              height: e.bounds.size.height,
-            });
-          }}
-        >
+        {/* Body: Device Stage + optional right inspector drawer */}
+        <View style={{ flex: 1, flexDirection: "row" }}>
+          {/* Center Stage */}
           <View
+            onLayout={(e: any) => {
+              const layout = e?.nativeEvent?.layout ?? e;
+              const width = layout?.width ?? 0;
+              const height = layout?.height ?? 0;
+              if (width > 80 && height > 80) {
+                stageSize.set({ width, height });
+              }
+            }}
             style={{
-              padding: 7,
-              borderRadius:
-                state().profile === "watch"
-                  ? 40
-                  : state().profile === "duo"
-                    ? state().duoUnfolded
-                      ? 24
-                      : 28
-                    : 32,
-              borderCurve: "continuous",
-              backgroundColor: "#14161b",
-              borderWidth: 1,
-              borderColor: "rgba(255,255,255,0.14)",
-              boxShadow: "0 14px 36px rgba(0,0,0,0.55)",
+              flex: 1,
+              alignItems: "center",
+              justifyContent: "center",
+              position: "relative",
             }}
           >
+            {/* Hardware Bezel + Side Buttons + Live Interactive Screen */}
             <View
-              onStartShouldSetResponder={() => true}
-              onMoveShouldSetResponder={() => true}
-              onResponderGrant={onResponderGrant}
-              onResponderMove={onResponderMove}
-              onResponderRelease={onResponderRelease}
-              onResponderTerminate={() => drag.set(null)}
               style={{
-                width: screenDims().width,
-                height: screenDims().height,
-                borderRadius:
-                  state().profile === "watch"
-                    ? 33
-                    : state().profile === "duo"
-                      ? state().duoUnfolded
-                        ? 18
-                        : 22
-                      : 27,
-                borderCurve: "continuous",
-                overflow: "hidden",
-                backgroundColor: "#000000",
-                position: "relative",
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "center",
               }}
             >
-              {/* Double-buffered live mirroring frames from runtime::host::MirrorServer */}
-              <If when={settledSeq() > 0}>
-                <Image
-                  src={frameUrl(settledSeq())}
-                  fadeDuration={0}
+              {/* Outer Titanium/Aluminum Frame */}
+              <View
+                style={{
+                  padding: isWatch() ? 10 : 9,
+                  borderRadius: isWatch() ? 42 : isDuoUnfolded() ? 30 : 38,
+                  borderCurve: "continuous",
+                  backgroundColor: "#06070a",
+                  borderWidth: 2.5,
+                  borderColor: "#5c606c",
+                  position: "relative",
+                }}
+              >
+                {/* Live Touch Surface */}
+                <View
+                  onStartShouldSetResponder={() => true}
+                  onMoveShouldSetResponder={() => true}
+                  onResponderGrant={onResponderGrant}
+                  onResponderMove={onResponderMove}
+                  onResponderRelease={onResponderRelease}
                   style={{
-                    position: "absolute",
-                    left: 0,
-                    top: 0,
-                    width: screenDims().width,
-                    height: screenDims().height,
-                    pointerEvents: "none",
+                    width: dims().width,
+                    height: dims().height,
+                    borderRadius: isWatch() ? 32 : isDuoUnfolded() ? 22 : 30,
+                    borderCurve: "continuous",
+                    overflow: "hidden",
+                    backgroundColor: "#090a0f",
+                    position: "relative",
                   }}
-                />
-              </If>
-              <If when={state().seq > 0}>
-                <Image
-                  src={frameUrl(state().seq)}
-                  fadeDuration={0}
-                  onLoad={() => {
-                    const s = state().seq;
-                    if (s > settledSeq()) settledSeq.set(s);
-                  }}
-                  style={{
-                    position: "absolute",
-                    left: 0,
-                    top: 0,
-                    width: screenDims().width,
-                    height: screenDims().height,
-                    pointerEvents: "none",
-                  }}
-                />
-              </If>
+                >
+                  {/* Settled frame behind incoming frame to prevent flicker */}
+                  {() =>
+                    settledSeq() > 0 && settledSeq() !== state().seq ? (
+                      <Image
+                        src={frameUrl(settledSeq())}
+                        fadeDuration={0}
+                        style={{
+                          position: "absolute",
+                          top: 0,
+                          left: 0,
+                          width: dims().width,
+                          height: dims().height,
+                          pointerEvents: "none",
+                        }}
+                      />
+                    ) : null
+                  }
+                  {() =>
+                    state().seq > 0 && state().baseUrl ? (
+                      <Image
+                        src={frameUrl(state().seq)}
+                        fadeDuration={0}
+                        onLoad={() => {
+                          const s = state().seq;
+                          if (s > settledSeq()) settledSeq.set(s);
+                        }}
+                        style={{
+                          position: "absolute",
+                          top: 0,
+                          left: 0,
+                          width: dims().width,
+                          height: dims().height,
+                          pointerEvents: "none",
+                        }}
+                      />
+                    ) : null
+                  }
 
-              {/* Swipe trajectory overlay */}
-              <If when={Boolean(drag())}>
-                <Canvas
-                  style={{
-                    position: "absolute",
-                    left: 0,
-                    top: 0,
-                    width: screenDims().width,
-                    height: screenDims().height,
-                    pointerEvents: "none",
-                  }}
-                  draw={(ctx) => {
-                    const d = drag();
-                    if (!d) return;
-                    ctx.beginPath();
-                    ctx.moveTo(d.startLx, d.startLy);
-                    ctx.lineTo(d.currLx, d.currLy);
-                    ctx.strokeStyle = "rgba(56,189,248,0.85)";
-                    ctx.lineWidth = 3;
-                    ctx.stroke();
-                  }}
-                />
-              </If>
+                  {/* Dynamic Island for iPhone */}
+                  {() =>
+                    state().profile === "iphone" ? (
+                      <View
+                        style={{
+                          position: "absolute",
+                          top: 9,
+                          left: Math.round(dims().width / 2 - 42),
+                          width: 84,
+                          height: 22,
+                          borderRadius: 11,
+                          backgroundColor: "#000000",
+                          pointerEvents: "none",
+                        }}
+                      />
+                    ) : null
+                  }
 
-              {/* Touch ripple feedback */}
-              <If when={Boolean(lastFeedback())}>
+                  {/* Subtle center fold crease for iPhone Duo Unfolded */}
+                  {() =>
+                    isDuoUnfolded() ? (
+                      <View
+                        style={{
+                          position: "absolute",
+                          top: 0,
+                          bottom: 0,
+                          left: Math.round(dims().width / 2 - 1),
+                          width: 2,
+                          backgroundColor: "rgba(0,0,0,0.22)",
+                          pointerEvents: "none",
+                        }}
+                      />
+                    ) : null
+                  }
+
+                  {/* Touch feedback ripple */}
+                  {() => {
+                    const fb = lastFeedback();
+                    if (!fb) return null;
+                    return (
+                      <View
+                        style={{
+                          position: "absolute",
+                          left: fb.px - 18,
+                          top: fb.py - 18,
+                          width: 36,
+                          height: 36,
+                          borderRadius: 18,
+                          borderWidth: 2,
+                          borderColor: "#60a5fa",
+                          backgroundColor: "rgba(96,165,250,0.24)",
+                          pointerEvents: "none",
+                        }}
+                      />
+                    );
+                  }}
+                </View>
+              </View>
+
+              {/* Hardware Side Buttons (right edge) */}
+              <View
+                style={{
+                  marginLeft: 1,
+                  flexDirection: "column",
+                  gap: isWatch() ? 10 : 12,
+                  alignItems: "flex-start",
+                }}
+              >
                 <View
                   style={{
-                    position: "absolute",
-                    left: (lastFeedback()?.px ?? 0) - 16,
-                    top: (lastFeedback()?.py ?? 0) - 16,
-                    width: 32,
-                    height: 32,
-                    borderRadius: 16,
-                    borderWidth: 2,
-                    borderColor: "#38bdf8",
-                    backgroundColor: "rgba(56,189,248,0.22)",
-                    pointerEvents: "none",
-                    ...tapMotion.style,
+                    width: isWatch() ? 6 : 3,
+                    height: isWatch() ? 28 : 42,
+                    borderTopRightRadius: 3,
+                    borderBottomRightRadius: 3,
+                    backgroundColor: "#5c606c",
                   }}
                 />
-              </If>
-
-              {/* Interactive Home Indicator */}
-              <If when={state().profile === "iphone" || state().profile === "duo"}>
                 <View
-                  role="button"
-                  onPress={() => state.set(parseState(EmulatorNative.sendKey("home"), state()))}
                   style={{
-                    position: "absolute",
-                    bottom: 6,
-                    left: screenDims().width / 2 - 56,
-                    width: 112,
-                    height: 16,
+                    width: 3,
+                    height: isWatch() ? 22 : 60,
+                    borderTopRightRadius: 3,
+                    borderBottomRightRadius: 3,
+                    backgroundColor: "#5c606c",
                   }}
                 />
-              </If>
+              </View>
             </View>
-          </View>
-        </View>
 
-        {/* Bottom action dock: hardware keys + Run Mach-O image */}
-        <View
-          style={{
-            paddingHorizontal: 10,
-            paddingVertical: 8,
-            backgroundColor: "#14161b",
-            borderTopWidth: 1,
-            borderTopColor: "rgba(255,255,255,0.08)",
-            gap: 6,
-          }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Input
-              value={imageInput()}
-              onChange={(e) => imageInput.set(e.value)}
-              onSubmit={runImage}
-              placeholder="Path to arm64/arm64e Mach-O..."
+            {/* Floating Bottom Action Pills (DeviceHub / Simulator style) */}
+            <View
               style={{
-                flex: 1,
-                height: 28,
-                paddingHorizontal: 8,
-                borderRadius: 6,
-                backgroundColor: "#0c0d10",
-                borderWidth: 1,
-                borderColor: "rgba(255,255,255,0.10)",
-                color: "#f4f4f5",
-                fontSize: 11,
+                position: "absolute",
+                bottom: 18,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
               }}
-            />
-            <HudPill label="Run" active onPress={runImage} />
-          </View>
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-            <View style={{ flexDirection: "row", gap: 4 }}>
-              <HudPill label="Home" onPress={() => state.set(parseState(EmulatorNative.sendKey("home"), state()))} />
-              <HudPill label="Switcher" onPress={() => state.set(parseState(EmulatorNative.sendKey("app_switch"), state()))} />
-              <HudPill label="Power" onPress={() => state.set(parseState(EmulatorNative.sendKey("power"), state()))} />
-            </View>
-            <Text style={{ fontSize: 10, color: "#a1a1aa" }}>
-              {`${state().status} · ${state().traps} traps`}
-            </Text>
-          </View>
-        </View>
+            >
+              {/* Pill 1: Home Grid, Screenshot, Boot/Record */}
+              <PillGroup height={34}>
+                <PillIconButton
+                  icon="grid"
+                  size={15}
+                  width={34}
+                  onPress={() =>
+                    state.set(parseState(EmulatorNative.sendKey("home"), state()))
+                  }
+                />
+                <PillIconButton
+                  icon="capture"
+                  size={15}
+                  width={34}
+                  onPress={refreshState}
+                />
+                <PillIconButton
+                  icon="record"
+                  size={15}
+                  width={34}
+                  danger={state().booting}
+                  onPress={toggleBoot}
+                />
+              </PillGroup>
 
-        {/* Collapsible live console drawer */}
-        <If when={consoleOpen()}>
-          <View
-            style={{
-              height: 150,
-              backgroundColor: "#090a0d",
-              borderTopWidth: 1,
-              borderTopColor: "rgba(255,255,255,0.08)",
-              padding: 8,
-            }}
-          >
-            <View style={{ flexDirection: "row", justifyContent: "space-between", marginBottom: 4 }}>
-              <Text style={{ fontSize: 10, fontWeight: "700", color: "#94a3b8" }}>CONSOLE</Text>
-              <HudPill label="Clear" onPress={() => state.set(parseState(EmulatorNative.clearLogs(), state()))} />
+              {/* Pill 2: Rotate, Folded, Unfolded (blue active), External Display */}
+              <PillGroup height={34}>
+                <PillIconButton
+                  icon="rotate"
+                  size={15}
+                  width={34}
+                  onPress={() => {
+                    if (state().profile === "duo") {
+                      state.set(
+                        parseState(
+                          EmulatorNative.setDuoUnfolded(!state().duoUnfolded),
+                          state(),
+                        ),
+                      );
+                    }
+                  }}
+                />
+                <PillIconButton
+                  icon="folded"
+                  size={15}
+                  width={34}
+                  active={
+                    state().profile === "iphone" ||
+                    (state().profile === "duo" && !state().duoUnfolded)
+                  }
+                  onPress={() => {
+                    if (state().profile === "duo") {
+                      state.set(
+                        parseState(EmulatorNative.setDuoUnfolded(false), state()),
+                      );
+                    } else {
+                      selectDevice("iphone");
+                    }
+                  }}
+                />
+                <PillIconButton
+                  icon="unfolded"
+                  size={15}
+                  width={34}
+                  active={isDuoUnfolded()}
+                  onPress={() => {
+                    selectDevice("duo");
+                    state.set(
+                      parseState(EmulatorNative.setDuoUnfolded(true), state()),
+                    );
+                  }}
+                />
+                <PillIconButton
+                  icon="display"
+                  size={15}
+                  width={34}
+                  active={zoomScale() > 1.05}
+                  onPress={() => zoomScale.set(zoomScale() > 1.05 ? 1.0 : 1.15)}
+                />
+              </PillGroup>
             </View>
-            <Scroll style={{ flex: 1 }}>
-              {state().consoleLines.map((line) => (
-                <Text style={{ fontSize: 10, color: "#cbd5e1", fontFamily: "Menlo" }}>
-                  {line}
-                </Text>
-              ))}
-            </Scroll>
           </View>
-        </If>
+
+          {/* Collapsible Right Drawer (Logs / Info / Controls — hidden by default!) */}
+          {() =>
+            drawerTab() !== "none" ? (
+              <View
+                style={{
+                  width: 300,
+                  backgroundColor: BG_SIDEBAR,
+                  borderLeftWidth: 1,
+                  borderColor: BORDER_SUBTLE,
+                  padding: 12,
+                  gap: 10,
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      fontWeight: "600",
+                      color: TEXT_PRIMARY,
+                    }}
+                  >
+                    {drawerTab() === "logs"
+                      ? "Runtime Console"
+                      : drawerTab() === "info"
+                        ? "Device Information"
+                        : "Simulator Controls"}
+                  </Text>
+                  <View
+                    role="button"
+                    onPress={() => drawerTab.set("none")}
+                    style={{ paddingHorizontal: 6, paddingVertical: 2 }}
+                  >
+                    <Text style={{ fontSize: 11, color: TEXT_MUTED }}>Done</Text>
+                  </View>
+                </View>
+
+                {drawerTab() === "controls" ? (
+                  <View style={{ gap: 10 }}>
+                    <View
+                      role="button"
+                      onPress={toggleBoot}
+                      style={{
+                        height: 32,
+                        borderRadius: 8,
+                        backgroundColor: state().booting
+                          ? "rgba(239,68,68,0.22)"
+                          : ACCENT_BLUE,
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                    >
+                      <Text style={{ fontSize: 12, fontWeight: "600", color: "#fff" }}>
+                        {state().booting ? "Stop iOS 27.3 VM" : "Boot iOS 27.3 VM"}
+                      </Text>
+                    </View>
+                    <Text style={{ fontSize: 11, color: TEXT_MUTED }}>
+                      Run standalone ARM64 Mach-O binary:
+                    </Text>
+                    <Input
+                      value={binaryPath()}
+                      onChange={(e) => binaryPath.set(e.value)}
+                      onSubmit={runBinary}
+                      placeholder="/path/to/guest-arm64-macho"
+                      style={{
+                        height: 28,
+                        borderRadius: 7,
+                        paddingHorizontal: 8,
+                        fontSize: 11,
+                        color: TEXT_PRIMARY,
+                        backgroundColor: "rgba(255,255,255,0.07)",
+                        borderWidth: 1,
+                        borderColor: BORDER_SUBTLE,
+                      }}
+                    />
+                    <View
+                      role="button"
+                      onPress={runBinary}
+                      style={{
+                        height: 28,
+                        borderRadius: 7,
+                        backgroundColor: "rgba(255,255,255,0.1)",
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                    >
+                      <Text style={{ fontSize: 11, color: TEXT_PRIMARY }}>
+                        Run Mach-O Image
+                      </Text>
+                    </View>
+                  </View>
+                ) : drawerTab() === "info" ? (
+                  <View style={{ gap: 8 }}>
+                    {[
+                      ["Device", state().deviceName],
+                      ["OS", activeDeviceEntry().osLabel],
+                      ["Resolution", `${state().width} × ${state().height}`],
+                      ["Status", state().status],
+                      ["Frames", String(state().seq)],
+                      ["Traps", String(state().traps)],
+                      ["TLS Traps", String(state().tlsTraps)],
+                      ["Last Event", state().lastEvent],
+                      ["Mirror URL", state().baseUrl || "—"],
+                    ].map(([k, v]) => (
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          justifyContent: "space-between",
+                          gap: 8,
+                        }}
+                      >
+                        <Text style={{ fontSize: 11, color: TEXT_MUTED }}>{k}</Text>
+                        <Text
+                          style={{
+                            fontSize: 11,
+                            color: TEXT_PRIMARY,
+                            flexShrink: 1,
+                          }}
+                        >
+                          {v}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : (
+                  <View style={{ flex: 1, gap: 6 }}>
+                    <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+                      <View
+                        role="button"
+                        onPress={() =>
+                          state.set(parseState(EmulatorNative.clearLogs(), state()))
+                        }
+                        style={{
+                          paddingHorizontal: 8,
+                          paddingVertical: 3,
+                          borderRadius: 6,
+                          backgroundColor: PILL_BG,
+                        }}
+                      >
+                        <Text style={{ fontSize: 10.5, color: TEXT_MUTED }}>Clear</Text>
+                      </View>
+                    </View>
+                    <Scroll style={{ flex: 1 }}>
+                      {() => {
+                        const lines = state().consoleLines;
+                        if (!lines.length) {
+                          return (
+                            <Text style={{ fontSize: 11, color: TEXT_MUTED }}>
+                              No logs yet. Click the Play button in the toolbar to boot iOS 27.3.
+                            </Text>
+                          );
+                        }
+                        return lines.map((line) => (
+                          <Text
+                            style={{
+                              fontSize: 10.5,
+                              color: "#cbd5e1",
+                              marginBottom: 3,
+                              fontFamily: "Menlo",
+                            }}
+                          >
+                            {line}
+                          </Text>
+                        ));
+                      }}
+                    </Scroll>
+                  </View>
+                )}
+              </View>
+            ) : null
+          }
+        </View>
       </View>
+    </View>
   );
 }
 
@@ -574,9 +1518,9 @@ mount(() => (
   <Window
     id="main"
     title="Harmonios Emulator"
-    titleBar={{ style: "hidden", height: HEADER_HEIGHT }}
-    defaultSize={{ width: 540, height: 860 }}
-    minSize={{ width: 460, height: 560 }}
+    titleBar={{ style: "hidden", height: 46 }}
+    defaultSize={{ width: 1060, height: 740 }}
+    minSize={{ width: 780, height: 540 }}
   >
     {App}
   </Window>

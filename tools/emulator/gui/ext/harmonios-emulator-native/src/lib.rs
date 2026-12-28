@@ -415,6 +415,7 @@ impl EmulatorNative {
             "--timeout-ms",
             "3600000",
         ])
+        .env("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "YES")
         .env("HM_IPC_DIR", &ipc_dir)
         .env("HM_HUB_SOCK", ipc_dir.join("hub.sock"))
         .env("HM_NATIVE_TIER1", "1")

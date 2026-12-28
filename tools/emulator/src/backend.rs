@@ -495,6 +495,10 @@ extern "C" fn on_present_surface(
     if pixels.is_null() || byte_len == 0 || width == 0 || height == 0 {
         return;
     }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = harmonios_runtime::iosurface::table().sync_gpu_to_cpu_now(surface_id);
+    }
     let slice = unsafe { std::slice::from_raw_parts(pixels, byte_len) };
     let ipc_dir = std::env::var_os("HM_IPC_DIR")
         .map(PathBuf::from)

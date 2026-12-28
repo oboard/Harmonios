@@ -80,6 +80,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
 
 [[package]]
+name = "ash"
+version = "0.38.0+1.3.281"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "async-compression"
 version = "0.4.54"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -605,8 +614,11 @@ dependencies = [
 name = "harmonios-runtime"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "harmonios-format",
  "libc",
+ "metal2vulkan",
+ "metal2vulkan-runtime",
  "plist",
  "reqwest",
  "rustls",
@@ -982,6 +994,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link 0.2.1",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1010,6 +1032,33 @@ name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
+
+[[package]]
+name = "metal2vulkan"
+version = "0.2.0"
+dependencies = [
+ "ash",
+ "metal2vulkan-air",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "metal2vulkan-air"
+version = "0.2.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
+name = "metal2vulkan-runtime"
+version = "0.2.0"
+dependencies = [
+ "ash",
+ "libc",
+ "metal2vulkan",
+ "sha2",
+]
 
 [[package]]
 name = "miniz_oxide"

@@ -1520,6 +1520,46 @@ impl IoSurfaceTable {
         Some(gen)
     }
 
+    /// Synchronize a GPU-rendered `IOSurface` back into its shared CPU backing
+    /// buffer immediately (used in macOS multi-process `hub.sock` mode so
+    /// cross-process `IOSurface` consumers observe fresh MoltenVK-rendered pixels).
+    #[cfg(target_os = "macos")]
+    pub fn sync_gpu_to_cpu_now(&self, id: u32) -> bool {
+        let info = {
+            let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.surfaces.get(&id).and_then(|surf| {
+                if surf.host_ptr == 0 || surf.props.alloc_size == 0 {
+                    return None;
+                }
+                let seed = unsafe { &*((surf.host_ptr + ST_SEED) as *const AtomicU32) }
+                    .load(Ordering::Acquire);
+                Some((
+                    surf.host_ptr + STATE_PAGE_SIZE as usize,
+                    surf.props.alloc_size as usize,
+                    surf.props.width as u32,
+                    surf.props.height as u32,
+                    surf.props.bytes_per_row as u32,
+                    seed,
+                ))
+            })
+        };
+        #[cfg(feature = "metal-renderer")]
+        if let Some((dst_addr, alloc_size, width, height, bytes_per_row, seed)) = info {
+            return crate::metal_objc::sync_gpu_iosurface_to_cpu(
+                id,
+                dst_addr as *mut u8,
+                alloc_size,
+                width,
+                height,
+                bytes_per_row,
+                seed,
+            );
+        }
+        #[cfg(not(feature = "metal-renderer"))]
+        let _ = info;
+        false
+    }
+
     /// Detach and release the GPU backing from `IOSurface` `id`, invoking the GPU release callback.
     pub fn release_gpu_image(&self, id: u32) -> Option<GpuBacking> {
         let removed = {

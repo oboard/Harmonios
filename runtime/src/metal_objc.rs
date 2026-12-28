@@ -1556,11 +1556,26 @@ fn device_options(enable_ohos_swapchain: bool) -> DeviceOptions {
     let loader_path = custom_loader
         .filter(|p| p.exists())
         .or_else(|| {
+            #[cfg(target_os = "macos")]
+            {
+                for candidate in [
+                    "/opt/homebrew/lib/libMoltenVK.dylib",
+                    "/usr/local/lib/libMoltenVK.dylib",
+                    "/opt/homebrew/lib/libvulkan.1.dylib",
+                    "/usr/local/lib/libvulkan.1.dylib",
+                ] {
+                    let p = Path::new(candidate);
+                    if p.exists() {
+                        return Some(p.to_path_buf());
+                    }
+                }
+            }
             let sys = Path::new("/system/lib64/libvulkan.so");
             sys.exists().then(|| sys.to_path_buf())
         });
     if let Some(loader) = loader_path {
         options.loader = Some(loader);
+        #[cfg(not(target_os = "macos"))]
         if enable_ohos_swapchain {
             options
                 .instance_extensions
@@ -1577,6 +1592,8 @@ fn device_options(enable_ohos_swapchain: bool) -> DeviceOptions {
                 .optional_device_extensions
                 .push(CString::new("VK_KHR_swapchain").unwrap());
         }
+        #[cfg(target_os = "macos")]
+        let _ = enable_ohos_swapchain;
     }
     if let Some(cache_dir) = resolve_vulkan_cache_dir() {
         let m2v_dir = cache_dir.join("metal2vulkan");

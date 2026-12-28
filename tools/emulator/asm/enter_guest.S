@@ -42,3 +42,25 @@ _hm_emulator_enter_guest_regs:
     ldp x19, x20, [sp, #16]
     ldp x29, x30, [sp], #32
     ret
+
+// Trampoline jumped to from SIGTRAP on the 1-shot LC_MAIN entry hook.
+// Stack layout pushed by signals.rs (80 bytes, 16-byte aligned):
+//   [sp +  0] = x0,  [sp +  8] = x1
+//   [sp + 16] = x2,  [sp + 24] = x3
+//   [sp + 32] = x4,  [sp + 40] = x5
+//   [sp + 48] = x6,  [sp + 56] = x7
+//   [sp + 64] = lr,  [sp + 72] = original main() PC
+// Runs hm_emulator_on_main_entry() in normal (non-signal) context, restores
+// registers, pops the frame, and branches to original main().
+    .text
+    .p2align 2
+    .globl _hm_main_entry_trampoline
+_hm_main_entry_trampoline:
+    bl _hm_emulator_on_main_entry
+    ldp x0, x1, [sp, #0]
+    ldp x2, x3, [sp, #16]
+    ldp x4, x5, [sp, #32]
+    ldp x6, x7, [sp, #48]
+    ldp x30, x16, [sp, #64]
+    add sp, sp, #80
+    br x16

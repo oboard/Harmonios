@@ -7,7 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
-harmonios-runtime = { path = "../../../../../runtime", default-features = false }
+harmonios-runtime = { path = "../../../../../runtime", default-features = false, features = ["metal-renderer"] }
 libc = "0.2"
 nsh-core = "0.8.1"
 serde = { version = "1", features = ["derive"] }

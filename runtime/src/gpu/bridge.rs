@@ -194,6 +194,10 @@ pub extern "C" fn hm_gpu_cb_flush_iosurface_writes(cb_handle: u64) {
     if let Some(list) = sids {
         for sid in list {
             hm_iosurface_mark_gpu_written(sid);
+            #[cfg(target_os = "macos")]
+            if crate::mach_hub::hub_sock_path().is_some() {
+                let _ = crate::iosurface::table().sync_gpu_to_cpu_now(sid);
+            }
         }
     }
 }

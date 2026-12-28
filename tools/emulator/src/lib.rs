@@ -12,6 +12,7 @@
 
 pub mod backend;
 pub mod guest;
+pub mod metal_bridge;
 pub mod recover;
 pub mod signals;
 

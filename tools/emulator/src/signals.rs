@@ -243,6 +243,25 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
         return;
     }
     if !in_image {
+        if signal == libc::SIGTRAP && pc >= 0x1000_0000 && pc < 0x8000_0000_0000 {
+            let insn = unsafe { (pc as *const u32).read_volatile() };
+            if insn == crate::metal_bridge::BRK_MAIN_ENTRY
+                && crate::metal_bridge::consume_main_entry_hook(pc)
+            {
+                let new_sp = state.sp.wrapping_sub(80);
+                unsafe {
+                    let slots = new_sp as *mut u64;
+                    for i in 0..8 {
+                        slots.add(i).write_volatile(state.x[i]);
+                    }
+                    slots.add(8).write_volatile(state.lr);
+                    slots.add(9).write_volatile(pc);
+                }
+                state.sp = new_sp;
+                state.pc = crate::metal_bridge::hm_main_entry_trampoline as *const () as usize as u64;
+                return;
+            }
+        }
         if std::env::var_os("HM_TRACE_TRAPS").is_some() {
             let insn = if pc >= 0x1000_0000 && pc < 0x8000_0000_0000 {
                 unsafe { (pc as *const u32).read_volatile() }
@@ -284,6 +303,22 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
     }
     if instruction == BRK_UNFAIR_LOCK {
         state.pc = state.lr;
+        return;
+    }
+    if instruction == crate::metal_bridge::BRK_MAIN_ENTRY
+        && crate::metal_bridge::consume_main_entry_hook(pc)
+    {
+        let new_sp = state.sp.wrapping_sub(80);
+        unsafe {
+            let slots = new_sp as *mut u64;
+            for i in 0..8 {
+                slots.add(i).write_volatile(state.x[i]);
+            }
+            slots.add(8).write_volatile(state.lr);
+            slots.add(9).write_volatile(pc);
+        }
+        state.sp = new_sp;
+        state.pc = crate::metal_bridge::hm_main_entry_trampoline as *const () as usize as u64;
         return;
     }
     let entered = now_nanos();
