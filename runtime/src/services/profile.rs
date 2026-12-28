@@ -13,6 +13,7 @@
 //! daemon can be enabled, A/B-benchmarked, and rolled back independently.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 /// Routing target inside `MachHub` when a service is intercepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -317,15 +318,48 @@ pub fn legacy_tier1_override() -> bool {
     LEGACY_TIER1_OVERRIDE.load(Ordering::Acquire)
 }
 
+/// Cached per-profile env var overrides (`HM_NATIVE_<ID>`) parsed once at first
+/// lookup to avoid `getenv` + `String` allocation on every `bootstrap_look_up`.
+fn cached_env_overrides() -> &'static [Option<bool>; NATIVE_SERVICE_PROFILES.len()] {
+    static OVERRIDES: OnceLock<[Option<bool>; NATIVE_SERVICE_PROFILES.len()]> = OnceLock::new();
+    OVERRIDES.get_or_init(|| {
+        let mut arr = [None; NATIVE_SERVICE_PROFILES.len()];
+        for (slot, spec) in arr.iter_mut().zip(NATIVE_SERVICE_PROFILES.iter()) {
+            if let Ok(val) = std::env::var(spec.env_var) {
+                *slot = Some(!matches!(val.trim(), "0" | "false" | "off" | "no" | "FALSE"));
+            }
+        }
+        arr
+    })
+}
+
+#[inline]
+fn is_spec_index_enabled(idx: usize) -> bool {
+    let spec = &NATIVE_SERVICE_PROFILES[idx];
+    if let Some(override_val) = cached_env_overrides()[idx] {
+        return override_val;
+    }
+    if spec.id == "nanoregistry" && crate::darwin::sysctl::is_watchos() {
+        return false;
+    }
+    if spec.tier == 1 && LEGACY_TIER1_OVERRIDE.load(Ordering::Acquire) {
+        return true;
+    }
+    spec.default_enabled
+}
+
 /// Evaluate whether a given `NativeServiceSpec` is currently enabled.
 /// Priority: explicit `HM_NATIVE_<ID>` env var > watchOS guard > legacy tier1 override (for tier 1) > `default_enabled`.
 pub fn is_spec_enabled(spec: &NativeServiceSpec) -> bool {
+    if let Some(idx) = NATIVE_SERVICE_PROFILES
+        .iter()
+        .position(|s| s.id == spec.id)
+    {
+        return is_spec_index_enabled(idx);
+    }
     if let Ok(val) = std::env::var(spec.env_var) {
         return !matches!(val.trim(), "0" | "false" | "off" | "no" | "FALSE");
     }
-    // On watchOS, Carousel (BulletinDistributorGizmo -> NanoRegistry) blocks its
-    // main thread synchronously on `com.apple.nano.nanoregistry.paireddeviceregistry`,
-    // so `nanoregistryd` must run natively on watchOS while remaining parked on iOS.
     if spec.id == "nanoregistry" && crate::darwin::sysctl::is_watchos() {
         return false;
     }
@@ -337,13 +371,47 @@ pub fn is_spec_enabled(spec: &NativeServiceSpec) -> bool {
 
 /// Look up whether `mach_service_name` should be intercepted by an enabled Rust
 /// profile entry, returning `(canonical_service, route)`.
+#[inline]
 pub fn resolve_mach_service(name: &str) -> Option<(&'static str, NativeServiceRoute)> {
-    for spec in NATIVE_SERVICE_PROFILES {
-        if spec.mach_services.contains(&name) {
-            return is_spec_enabled(spec).then_some((spec.canonical_service, spec.route));
-        }
-    }
-    None
+    // Fast jump-table dispatch to avoid scanning ~45 strings on every lookup.
+    let idx = match name {
+        "com.apple.timed.xpc" => 0,
+        "com.apple.system.notification_center" => 1,
+        "com.apple.cfprefsd.daemon"
+        | "com.apple.cfprefsd.agent"
+        | "com.apple.cfprefsd.daemon.system" => 2,
+        "com.apple.logd"
+        | "com.apple.logd.events"
+        | "com.apple.logd.admin"
+        | "com.apple.logd.watchdog" => 3,
+        "com.apple.containermanagerd" | "com.apple.containermanagerd.system" => 4,
+        "com.apple.mobilegestalt.xpc" => 5,
+        "com.apple.distributed_notifications@1v3" | "com.apple.distributed_notifications@Uv3" => 6,
+        "com.apple.mobile.usermanagerd.xpc" => 7,
+        "com.apple.FSEvents" => 8,
+        "com.apple.PowerManagement.control"
+        | "com.apple.iokit.powerdxpc"
+        | "com.apple.powerui.smartchargeclient" => 9,
+        "com.apple.tccd" | "com.apple.tccd.system" => 10,
+        "com.apple.duetactivityscheduler" | "com.apple.dasd" | "com.apple.dasd.stats" => 11,
+        "com.apple.nano.nanoregistry.paireddeviceregistry"
+        | "com.apple.nano.nanoregistry.nanoregistrylaunchd" => 12,
+        "com.apple.wifi.manager" | "com.apple.wifid" => 13,
+        "com.apple.donotdisturb.service" | "com.apple.donotdisturbd" => 14,
+        "com.apple.MobileTimer.alarmserver"
+        | "com.apple.MobileTimer.timerserver"
+        | "com.apple.mobiletimerd" => 15,
+        "com.apple.mediaremoted.xpc" | "com.apple.mediaremoted" => 16,
+        "com.apple.sessionservices" | "com.apple.liveactivitiesd" => 17,
+        "com.apple.appprotectiond.read"
+        | "com.apple.appprotectiond.write"
+        | "com.apple.appprotectiond.guard"
+        | "com.apple.appprotectiond.extensioninfo"
+        | "com.apple.appprotectiond.viewsubjectinfo" => 18,
+        _ => return None,
+    };
+    let spec = &NATIVE_SERVICE_PROFILES[idx];
+    is_spec_index_enabled(idx).then_some((spec.canonical_service, spec.route))
 }
 
 /// Returns `true` if `launchd_label` belongs to an enabled Rust native service

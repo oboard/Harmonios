@@ -96,7 +96,7 @@ impl<'a> XpcReplyBuilder<'a> {
         if buf.len() < 44 {
             return None;
         }
-        buf.fill(0);
+        buf[..44].fill(0);
         XpcEncoder::put_word(buf, 0, 0x1200);
         XpcEncoder::put_word(buf, 12, reply_port);
         XpcEncoder::put_word(buf, 20, MiscMachRoutine::XpcReply.raw());
@@ -124,7 +124,7 @@ impl<'a> XpcReplyBuilder<'a> {
         if buf.len() < header_end {
             return None;
         }
-        buf.fill(0);
+        buf[..header_end].fill(0);
         XpcEncoder::put_word(buf, 0, 0x8000_1200);
         XpcEncoder::put_word(buf, 8, 0);
         XpcEncoder::put_word(buf, 12, reply_port);

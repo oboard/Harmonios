@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::RwLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::system_service::{SystemService, XpcMessage};
 use crate::darwin::Process;
@@ -8,6 +9,13 @@ use crate::xpc::{XpcDecoder, XpcReplyBuilder};
 /// Seconds between Unix epoch (1970-01-01) and Apple CoreFoundation reference
 /// epoch (2001-01-01 00:00:00 UTC).
 const APPLE_REFERENCE_EPOCH_OFFSET_SECS: f64 = 978_307_200.0;
+const TZ_CACHE_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+struct CachedTimezone {
+    name: Box<str>,
+    fetched_at: Instant,
+}
 
 /// Native in-process replacement for iOS `timed` (`com.apple.timed.xpc`).
 ///
@@ -21,6 +29,7 @@ pub struct NativeTimedEngine {
     auto_tz_enabled: AtomicBool,
     /// Optional manual time offset in milliseconds relative to host wall clock.
     manual_offset_ms: AtomicI64,
+    tz_cache: RwLock<Option<CachedTimezone>>,
 }
 
 impl Default for NativeTimedEngine {
@@ -36,6 +45,7 @@ impl NativeTimedEngine {
             auto_time_enabled: AtomicBool::new(true),
             auto_tz_enabled: AtomicBool::new(true),
             manual_offset_ms: AtomicI64::new(0),
+            tz_cache: RwLock::new(None),
         }
     }
 
@@ -84,6 +94,54 @@ impl NativeTimedEngine {
         }
     }
 
+    /// On HarmonyOS (`target_env = "ohos"`), read `persist.time.timezone` directly
+    /// from `libbegetutil.z.so` (`GetParameter`) via dynamic lookup, avoiding
+    /// filesystem probes on `/etc/localtime` (which is often absent or generic UTC).
+    #[cfg(target_env = "ohos")]
+    fn ohos_system_timezone() -> Option<String> {
+        use std::ffi::c_char;
+        use std::sync::OnceLock;
+        type GetParameterFn =
+            unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, u32) -> i32;
+        static GET_PARAM: OnceLock<Option<GetParameterFn>> = OnceLock::new();
+        let func = (*GET_PARAM.get_or_init(|| unsafe {
+            let handle = libc::dlopen(
+                b"libbegetutil.z.so\0".as_ptr() as *const c_char,
+                libc::RTLD_LAZY | libc::RTLD_LOCAL,
+            );
+            if handle.is_null() {
+                return None;
+            }
+            let sym = libc::dlsym(handle, b"GetParameter\0".as_ptr() as *const c_char);
+            if sym.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut libc::c_void, GetParameterFn>(
+                    sym,
+                ))
+            }
+        }))?;
+        let mut buf = [0u8; 128];
+        let rc = unsafe {
+            func(
+                b"persist.time.timezone\0".as_ptr() as *const c_char,
+                b"\0".as_ptr() as *const c_char,
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len() as u32,
+            )
+        };
+        if rc > 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            if let Ok(s) = std::str::from_utf8(&buf[..end]) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        None
+    }
+
     fn current_timezone_name() -> String {
         if let Ok(tz) = std::env::var("TZ") {
             let trimmed = tz.trim().trim_start_matches(':');
@@ -93,6 +151,10 @@ impl NativeTimedEngine {
             if !trimmed.is_empty() {
                 return trimmed.to_string();
             }
+        }
+        #[cfg(target_env = "ohos")]
+        if let Some(tz) = Self::ohos_system_timezone() {
+            return tz;
         }
         if let Ok(target) = std::fs::read_link("/etc/localtime") {
             if let Some(zone) = target.to_str().and_then(Self::extract_zoneinfo_name) {
@@ -113,38 +175,64 @@ impl NativeTimedEngine {
         "UTC".to_string()
     }
 
+    fn cached_timezone_write(&self, b: &mut XpcReplyBuilder<'_>) -> Option<()> {
+        let now = Instant::now();
+        {
+            let guard = self.tz_cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref cached) = *guard {
+                if now.duration_since(cached.fetched_at) < TZ_CACHE_TTL {
+                    return b.put_string(b"TMTimeZone", cached.name.as_bytes());
+                }
+            }
+        }
+        let fresh = Self::current_timezone_name();
+        let res = b.put_string(b"TMTimeZone", fresh.as_bytes());
+        let mut guard = self.tz_cache.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedTimezone {
+            name: fresh.into_boxed_str(),
+            fetched_at: now,
+        });
+        res
+    }
+
     /// Handle an XPC message sent to `com.apple.timed.xpc`.
     /// Returns `Some(reply_bytes)` when `reply_port != 0`.
     pub fn handle_message(&self, payload: Option<&[u8]>, reply_port: u32) -> Option<Vec<u8>> {
         let root = payload.and_then(XpcDecoder::parse_root);
-        let cmd = root
-            .and_then(|r| XpcDecoder::dictionary_get(r, b"TMCommand"))
-            .and_then(XpcDecoder::string)
-            .map(|s| s.trim_end_matches('\0'));
+        let mut cmd: Option<&str> = None;
+        let mut auto_time_val: Option<bool> = None;
+        let mut auto_tz_val: Option<bool> = None;
+        let mut generic_bool_val: Option<bool> = None;
+        let mut manual_time_val: Option<f64> = None;
+
+        if let Some(r) = root {
+            XpcDecoder::dictionary_for_each(r, |k, v| match k {
+                b"TMCommand" => {
+                    cmd = XpcDecoder::string(v).map(|s| s.trim_end_matches('\0'));
+                }
+                b"TMAutomaticTimeEnabled" => auto_time_val = XpcDecoder::bool_val(v),
+                b"TMAutomaticTimeZoneEnabled" => auto_tz_val = XpcDecoder::bool_val(v),
+                b"TMValue" => generic_bool_val = XpcDecoder::bool_val(v),
+                b"TMCurrentTime" => manual_time_val = XpcDecoder::double(v),
+                _ => {}
+            });
+        }
 
         // Apply state-mutating commands even if fire-and-forget.
-        if let (Some(r), Some(command)) = (root, cmd) {
+        if let Some(command) = cmd {
             match command {
                 "TMSetAutomaticTimeEnabled" => {
-                    if let Some(v) = XpcDecoder::dictionary_get(r, b"TMAutomaticTimeEnabled")
-                        .or_else(|| XpcDecoder::dictionary_get(r, b"TMValue"))
-                        .and_then(XpcDecoder::bool_val)
-                    {
+                    if let Some(v) = auto_time_val.or(generic_bool_val) {
                         self.auto_time_enabled.store(v, Ordering::Relaxed);
                     }
                 }
                 "TMSetAutomaticTimeZoneEnabled" => {
-                    if let Some(v) = XpcDecoder::dictionary_get(r, b"TMAutomaticTimeZoneEnabled")
-                        .or_else(|| XpcDecoder::dictionary_get(r, b"TMValue"))
-                        .and_then(XpcDecoder::bool_val)
-                    {
+                    if let Some(v) = auto_tz_val.or(generic_bool_val) {
                         self.auto_tz_enabled.store(v, Ordering::Relaxed);
                     }
                 }
                 "TMSetManualTime" => {
-                    if let Some(target_cf_secs) = XpcDecoder::dictionary_get(r, b"TMCurrentTime")
-                        .and_then(XpcDecoder::double)
-                    {
+                    if let Some(target_cf_secs) = manual_time_val {
                         let host_cf_secs = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .map(|d| d.as_secs_f64() - APPLE_REFERENCE_EPOCH_OFFSET_SECS)
@@ -192,8 +280,7 @@ impl NativeTimedEngine {
                 b.put_int64(b"TMValue", 0)?;
             }
             Some("TMGetTimeZone") => {
-                let tz = Self::current_timezone_name();
-                b.put_string(b"TMTimeZone", tz.as_bytes())?;
+                self.cached_timezone_write(&mut b)?;
             }
             _ => {
                 // Unknown or setter command: return an empty success dictionary.

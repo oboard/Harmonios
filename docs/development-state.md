@@ -1,3 +1,39 @@
+### 2026-12-28 `iPhone Duo` (`iPhone19,4` / `24C69`) 展开 4+4 阔折叠内屏、半折与闭合全态真机验证
+
+- **根因定位（静态反编译真实 `iPhone19,4_27.3_24C69_Restore.ipsw` `dyld_shared_cache_arm64e_x1`）**：
+  1. `QuartzCore` `CA::WindowServer::AppleDisplay::update_display_limits`（`0x184486b88..0x184486bb8`）同时要求 **两个** FeatureFlag 才应用内屏 270° 旋转：`Multitouch/RotateTouches` **以及** `SpringBoard/RPRotateTouches`。此前仅开启前者，导致内屏一直停在竖屏 `669×951` 无法匹配 SpringBoardHome 的 D77（`951×669 @3x, subtype=2034`）。
+  2. `DisplayExtendedProperties` 由 `libMobileGestalt.dylib`（混淆键 `pR+R7mU9EhKaQ/yQNzP/9w`）从 DeviceTree `display0`/`display1` 的 `display-rotation` 生成，并由 `QuartzCore` 按 `IOMFB.primary`（`0`/`1`）索引。仅 `AppleInternalDisplay`（`disp0`）会应用该旋转。
+  3. 展开态时 `disp0` 切换为 `2007×2853 @ 270°`（`primary=true`、`display1=270`、双 FeatureFlag 开启），闭合态保持 `1398×2034 @ 0°`（`primary=false`、`display1=0`、双 FeatureFlag 关闭），同时保持 `ArtworkDeviceSubType=2034`。
+  4. `BackBoardHIDEventFoundation` 通过小驼峰 `"displayUUID"` 绑定触摸屏与显示屏；`inject_hid_touch` 统一路由到活跃主屏 `disp0`（`DisplayID=1`）；`ohos_swapchain.rs` 对 270° 旋转后的内屏纹理执行 `90°` 顺时针 UV 矫正（与 `load_probe.cpp` 触摸逆变换对齐），并在实时闭合且无独立外屏帧时无缝投射内屏右半屏（4×4 图标 + 右侧 Dock），消除黑屏。
+- **改动文件**：
+  - [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs)、[vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs)、[ohos_swapchain.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ohos_swapchain.rs)、[load_probe.cpp](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/load_probe.cpp)、[ios_system_prep.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/ios_system_prep.rs)（重新启用 `com.apple.linkd` 以解决小组件 `CHSIntentReference` 崩溃，需重做系统包后生效）。
+- **真机验证（`MRT-AL10` / `iPhone19,4` / `t19` / `harmonios payloadSha256: e12edd9d4e2b87...` / `hmruntime payloadSha256: d9b432e113cb5c...`）**：
+  - **闭合冷启动（`0°`）**：`BOOT_READY 34.2s`，`1398×2034`（`466×678 pt` D76），4×4 应用图标、正立右上角紧凑时钟+充电/Wi-Fi 环、右侧竖排 Dock，1:1 无变形。
+  - **展开冷启动（`180°`）**：`2853×2007`（`951×669 pt` D77），真实 4+4 阔折叠双半屏（左半屏小组件、右半屏 4×4 图标、右侧竖排 Dock），1:1 无黑边无拉伸。
+  - **半折（`90°`）**：3D 书本折痕自然分屏，左右半屏内容完整无裁切。
+  - **实时闭合（`180° -> 0°`）与再展开（`0° -> 180°`）**：零黑屏、零转圈，实时闭合无缝显示右半屏 4×4 图标与右侧 Dock，再次展开完整恢复双半屏。
+- **已知遗留项**：
+  - 壁纸仍为黑色、小组件空白（`com.apple.linkd` 补丁已合入 `ios_system_prep.rs`，需重做 `iossystm.hsp` 后验证；PosterBoard 黑壁纸待另行排查）。
+  - 展开态右侧状态栏仍为竖向旋转状态条，待后续配合真机双屏热切换进一步对齐紧凑圆环样式。
+
+### 2026-12-28 Rust 原生系统服务全量性能优化与本机 `--release` Benchmark 实测（含 OHOS 平台条件接入）
+
+- **改动范围**：
+  1. **通用 XPC 编解码基础层**（[decoder.rs](file:///Users/oboard/Development/Harmonios/runtime/src/xpc/decoder.rs)、[encoder.rs](file:///Users/oboard/Development/Harmonios/runtime/src/xpc/encoder.rs)）：新增单次遍历 `XpcDecoder::dictionary_for_each` 与 `parse_value_shallow`（避免在已校验的 `parse_root` 上重复线性扫描与递归重校验）；`XpcReplyBuilder::new_simple` / `new_complex_with_ports` 仅清零消息头而非整块调用方缓冲区（消除每次回复清零 32 KiB 缓冲的开销）。
+  2. **`cfprefsd`**（[cfprefsd.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/cfprefsd.rs)）：`CacheEntry` 直接缓存预编码 `bplist: Arc<[u8]>`（只读域加载后立即丢弃 `plist::Dictionary` AST，省 5–10× 缓存内存并彻底消除读命中时的整表深拷贝与 `to_writer_binary` 重序列化）、`RwLock` 替代 `Mutex`、单次解析全部 XPC 字段、`resolve_plist_path` 复用 `Metadata` 消除重复 `stat()`、快速跳过不存在的 `Managed Preferences` 目录、幂等写无变化跳过落盘、按平台限制缓存条数（OHOS 256 / 桌面 1024）。
+  3. **`containermanager`**（[containermanager.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/containermanager.rs)）：缓存已创建的容器目录集合（热查零 `create_dir_all`）、`cmd=39` 跳过未使用的 `ReplyContainersArray` 构建、栈上构造 `sandbox_token` 与单容器回复（消除每次调用 32 KiB + 16 KiB 堆分配与清零）、单次 XPC 请求解析。
+  4. **`notification_center`（`NativeNotifydEngine`）**（[notification_center.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/notification_center.rs)）：`parse_mig_cstring` 改为零分配 `Cow<'_, str>`、内联 `FxHasher` 替代 SipHash、将 `id_to_name` / `entries_by_id` / `subscribers_by_name` 合并为单张 `NameEntry` 表并预计算 `boot_bit`、单订阅者零堆分配 `SmallSubscribers`、`RwLock` 读锁加速 `GET_STATE*`/`CHECK` 未变化快速路径。
+  5. **`logd` / `timed` / `profile` / `bootstrap` / `core_animation` / `locationd` / `mobilegestalt` / `runningboard`**：
+     - [logd.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/logd.rs)：`truncate_clean` 纯 ASCII 快速路径、锁外释放淘汰项、零分配大小写无关搜索 + `limit > 0` 倒序早停、固定 64B XPC 回复模板；**OHOS 平台（`#[cfg(target_env = "ohos")]`）** 缩减内存环形缓冲至 `1024` 条（省 75% 日志内存）并按需 `dlsym` 动态接入 `libhilog_ndk.z.so` 的 `OH_LOG_Print` 转发 `Error`/`Fault` 日志。
+     - [timed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/timed.rs)：5s TTL 时区缓存与单次 XPC 解析；**OHOS 平台（`#[cfg(target_env = "ohos")]`）** 动态 `dlsym` 调用 `libbegetutil.z.so` 的 `GetParameter("persist.time.timezone")` 直读鸿蒙系统时区。
+     - [profile.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/profile.rs)：`resolve_mach_service` 静态 `match` 跳表 + `OnceLock` 缓存 `HM_NATIVE_*` 环境变量覆盖。
+     - [bootstrap.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/bootstrap.rs)：`Borrow<str>` 零分配查询 + `RwLock`。
+     - [core_animation.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/core_animation.rs)、[locationd.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/locationd.rs)、[mobilegestalt.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/mobilegestalt.rs)、[runningboard.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/runningboard.rs)：精简清零范围、长度/首字节预过滤、单次 XPC 字段解析。
+  6. **本机基准测试**（[services_bench.rs](file:///Users/oboard/Development/Harmonios/runtime/benches/services_bench.rs)）：新增覆盖全部服务的 `--release` benchmark（`cargo bench --manifest-path runtime/Cargo.toml --bench services_bench`）。
+- **本机验证证据（尚未部署真机复测，OHOS `dlsym` 分支待真机交叉编译实测）**：
+  - 单元测试：`cargo test --manifest-path runtime/Cargo.toml --lib services::` **27/27 passed**，`xpc::tests` **passed**。
+  - `--release` Benchmark 关键提升（macOS 本机）：`cfprefsd/read_hit_large_100k` `42,257.7 -> 9,323.8 ns`（**4.53×**）、`cfprefsd/batch_op5_10` `308.4 -> 78.0 µs`（**3.95×**）、`containermanager/cmd39_query_group` `1,970.8 -> 512.3 ns`（**3.85×**）、`notifyd/register_and_cancel` `536.1 -> 137.4 ns`（**3.90×**）、`notifyd/check_token` `113.6 -> 29.3 ns`（**3.88×**）、`logd/query_4096_filtered` `618.0 -> 6.5 µs`（**95.1×**）、`timed/get_timezone` `2,476.4 -> 135.3 ns`（**18.3×**）、`profile/resolve_mach_hit` `140.3 -> 4.7 ns`（**29.9×**）。
+
 ### 2026-12-27 `v1001574` `iPhone Duo` GPU 3D 外壳与 Xcode DeviceHub 级折展动画实机验证
 
 - **改动**：

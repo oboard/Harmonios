@@ -22,6 +22,10 @@ path = "src/bin/cache_info.rs"
 name = "hm-cache-plan"
 path = "src/bin/cache_plan.rs"
 
+[[bench]]
+name = "services_bench"
+harness = false
+
 [features]
 default = ["metal-renderer"]
 metal-renderer = ["dep:ash", "dep:metal2vulkan", "dep:metal2vulkan-runtime"]

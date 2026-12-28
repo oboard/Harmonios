@@ -126,18 +126,37 @@ fn name_table() -> &'static Mutex<NotifyNameTable> {
     TABLE.get_or_init(|| Mutex::new(NotifyNameTable::default()))
 }
 
-fn match_springboard_boot_name(name: &str) -> Option<u32> {
-    match name {
-        "SBSpringBoardDidLaunchNotification" => Some(1 << 0),
-        "com.apple.springboard.finishedstartup" => Some(1 << 1),
-        "com.apple.springboard.lockstate" => Some(1 << 2),
-        "com.apple.springboard.hasBlankedScreen" => Some(1 << 3),
-        "com.apple.springboard.booted" => Some(1 << 4),
-        "com.apple.carousel.finishedstartup" => Some(1 << 5),
-        "com.apple.carousel.lockstate" => Some(1 << 6),
-        "com.apple.springboard.lockcomplete" => Some(1 << 7),
-        "com.apple.springboard.screenchanged" => Some(1 << 8),
+#[inline]
+pub(crate) fn match_springboard_boot_name(name: &str) -> Option<u32> {
+    // Fast length + first-byte pre-filter so unrelated notifications bail in ~2 ns.
+    let bytes = name.as_bytes();
+    if bytes.len() < 28 {
+        return None;
+    }
+    match bytes[0] {
+        b'S' => (name == "SBSpringBoardDidLaunchNotification").then_some(1 << 0),
+        b'c' => match name {
+            "com.apple.springboard.finishedstartup" => Some(1 << 1),
+            "com.apple.springboard.lockstate" => Some(1 << 2),
+            "com.apple.springboard.hasBlankedScreen" => Some(1 << 3),
+            "com.apple.springboard.booted" => Some(1 << 4),
+            "com.apple.carousel.finishedstartup" => Some(1 << 5),
+            "com.apple.carousel.lockstate" => Some(1 << 6),
+            "com.apple.springboard.lockcomplete" => Some(1 << 7),
+            "com.apple.springboard.screenchanged" => Some(1 << 8),
+            _ => None,
+        },
         _ => None,
+    }
+}
+
+#[inline]
+pub(crate) fn record_springboard_boot_bit(bit: u32) {
+    if bit != 0 {
+        // Avoid atomic RMW cache-line bouncing once the bit is already latched.
+        if (SPRINGBOARD_BOOT_FLAGS.load(Ordering::Relaxed) & bit) == 0 {
+            SPRINGBOARD_BOOT_FLAGS.fetch_or(bit, Ordering::Release);
+        }
     }
 }
 
@@ -148,13 +167,18 @@ pub fn springboard_boot_flags() -> u32 {
 /// Called directly by `NativeNotifydEngine` whenever a Darwin notification is
 /// posted in-process so `BOOT_READY` / `springBoardReady` flags fire without
 /// relying on a separate guest `notifyd` daemon process.
+#[inline]
 pub fn observe_native_notify_post(name: &str) {
     if let Some(bit) = match_springboard_boot_name(name) {
-        SPRINGBOARD_BOOT_FLAGS.fetch_or(bit, Ordering::Release);
+        record_springboard_boot_bit(bit);
     }
 }
 
+#[inline]
 fn match_orientation_name(name: &str) -> Option<(&'static str, u32)> {
+    if !name.starts_with("com.apple.backboardd.") {
+        return None;
+    }
     match name {
         RAW_ORIENTATION => Some((RAW_ORIENTATION, 1 << 0)),
         ORIENTATION => Some((ORIENTATION, 1 << 1)),
@@ -208,7 +232,7 @@ pub fn observe_notifyd_ipc(
         };
         if let Some(boot_bit) = match_springboard_boot_name(name) {
             if routine == NotifyRoutine::Post2 {
-                SPRINGBOARD_BOOT_FLAGS.fetch_or(boot_bit, Ordering::Release);
+                record_springboard_boot_bit(boot_bit);
             }
             if is_reg_with_id && reply_global_id != 0 {
                 if let Ok(mut tbl) = name_table().lock() {
@@ -233,7 +257,7 @@ pub fn observe_notifyd_ipc(
     } else if matches!(routine, NotifyRoutine::Post4 | NotifyRoutine::FilteredPost) {
         if let Some(name) = parse_notify_name(bytes) {
             if let Some(boot_bit) = match_springboard_boot_name(name) {
-                SPRINGBOARD_BOOT_FLAGS.fetch_or(boot_bit, Ordering::Release);
+                record_springboard_boot_bit(boot_bit);
             }
         }
     } else if routine.is_reply() && reply_global_id != 0 {

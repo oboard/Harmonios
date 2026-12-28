@@ -6,10 +6,109 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::system_service::{SystemService, XpcMessage};
 use crate::darwin::Process;
-use crate::xpc::XpcReplyBuilder;
 
+#[cfg(target_env = "ohos")]
+const MAX_LOG_ENTRIES: usize = 1024;
+#[cfg(not(target_env = "ohos"))]
 const MAX_LOG_ENTRIES: usize = 4096;
 const MAX_MSG_LEN: usize = 512;
+
+/// On HarmonyOS (`target_env = "ohos"`), optionally forward Error/Fault logs to
+/// native `libhilog_ndk.z.so` (`OH_LOG_Print`) via dynamic lookup so callers can
+/// observe critical guest logs directly in `hilog` while keeping a smaller
+/// in-process ring buffer to save RAM.
+#[cfg(target_env = "ohos")]
+fn ohos_hilog_forward(level: LogLevel, process: &str, subsystem: &str, message: &str) {
+    if level < LogLevel::Error {
+        return;
+    }
+    type OhLogPrintFn = unsafe extern "C" fn(
+        i32,
+        i32,
+        u32,
+        *const c_char,
+        *const c_char,
+        ...
+    ) -> i32;
+    static OH_LOG_PRINT: OnceLock<Option<OhLogPrintFn>> = OnceLock::new();
+    let Some(print_fn) = *OH_LOG_PRINT.get_or_init(|| unsafe {
+        let handle = libc::dlopen(
+            b"libhilog_ndk.z.so\0".as_ptr() as *const c_char,
+            libc::RTLD_LAZY | libc::RTLD_LOCAL,
+        );
+        if handle.is_null() {
+            return None;
+        }
+        let sym = libc::dlsym(handle, b"OH_LOG_Print\0".as_ptr() as *const c_char);
+        if sym.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*mut libc::c_void, OhLogPrintFn>(sym))
+        }
+    }) else {
+        return;
+    };
+    let oh_level = match level {
+        LogLevel::Fault => 7, // LOG_FATAL
+        _ => 6,               // LOG_ERROR
+    };
+    let mut buf = [0u8; 640];
+    let mut pos = 0usize;
+    let push_bytes = |dst: &mut [u8], p: &mut usize, src: &[u8]| {
+        let avail = dst.len().saturating_sub(1).saturating_sub(*p);
+        let n = src.len().min(avail);
+        dst[*p..*p + n].copy_from_slice(&src[..n]);
+        *p += n;
+    };
+    push_bytes(&mut buf, &mut pos, b"[");
+    push_bytes(&mut buf, &mut pos, process.as_bytes());
+    if !subsystem.is_empty() {
+        push_bytes(&mut buf, &mut pos, b"/");
+        push_bytes(&mut buf, &mut pos, subsystem.as_bytes());
+    }
+    push_bytes(&mut buf, &mut pos, b"] ");
+    push_bytes(&mut buf, &mut pos, message.as_bytes());
+    buf[pos] = 0;
+    unsafe {
+        // LOG_APP = 0, domain = 0x484d ("HM")
+        print_fn(
+            0,
+            oh_level,
+            0x484d,
+            b"HarmoniosLogd\0".as_ptr() as *const c_char,
+            b"%{public}s\0".as_ptr() as *const c_char,
+            buf.as_ptr() as *const c_char,
+        );
+    }
+}
+
+#[inline]
+fn contains_ascii_ignore_case(haystack: &str, needle_lc: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lc.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first = n[0];
+    let end = h.len() - n.len();
+    let mut i = 0;
+    while i <= end {
+        if h[i].to_ascii_lowercase() == first {
+            let mut j = 1;
+            while j < n.len() && h[i + j].to_ascii_lowercase() == n[j] {
+                j += 1;
+            }
+            if j == n.len() {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
 
 /// Apple Unified Logging (`os_log_type_t`) severity levels.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -137,6 +236,14 @@ fn now_epoch_ms() -> u64 {
 
 fn truncate_clean(s: &str, max_len: usize) -> String {
     let trimmed = s.trim_end_matches(['\r', '\n']);
+    // Fast path: pure printable ASCII (plus '\t') within max_len -> single memcpy.
+    if trimmed.len() <= max_len
+        && trimmed
+            .bytes()
+            .all(|b| (0x20..0x7f).contains(&b) || b == b'\t')
+    {
+        return trimmed.to_string();
+    }
     let mut out = String::with_capacity(trimmed.len().min(max_len));
     for ch in trimmed.chars() {
         if out.len() + ch.len_utf8() > max_len {
@@ -164,6 +271,9 @@ pub fn record(pid: u32, level: LogLevel, process: &str, subsystem: &str, message
     } else {
         process.rsplit('/').next().unwrap_or(process).to_string()
     };
+    #[cfg(target_env = "ohos")]
+    ohos_hilog_forward(level, &proc_name, subsystem, &msg);
+
     let entry = LogEntry {
         seq,
         timestamp_ms: now_epoch_ms(),
@@ -173,20 +283,27 @@ pub fn record(pid: u32, level: LogLevel, process: &str, subsystem: &str, message
         subsystem: subsystem.to_string(),
         message: msg,
     };
-    let mut guard = store.inner.lock().unwrap_or_else(|e| e.into_inner());
-    guard.total_recorded += 1;
-    match level {
-        LogLevel::Debug => guard.debug_count += 1,
-        LogLevel::Info => guard.info_count += 1,
-        LogLevel::Default => guard.default_count += 1,
-        LogLevel::Error => guard.error_count += 1,
-        LogLevel::Fault => guard.fault_count += 1,
-    }
-    if guard.entries.len() >= MAX_LOG_ENTRIES {
-        guard.entries.pop_front();
-        guard.dropped += 1;
-    }
-    guard.entries.push_back(entry);
+    let evicted = {
+        let mut guard = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.total_recorded += 1;
+        match level {
+            LogLevel::Debug => guard.debug_count += 1,
+            LogLevel::Info => guard.info_count += 1,
+            LogLevel::Default => guard.default_count += 1,
+            LogLevel::Error => guard.error_count += 1,
+            LogLevel::Fault => guard.fault_count += 1,
+        }
+        let old = if guard.entries.len() >= MAX_LOG_ENTRIES {
+            guard.dropped += 1;
+            guard.entries.pop_front()
+        } else {
+            None
+        };
+        guard.entries.push_back(entry);
+        old
+    };
+    // Drop evicted Strings outside the global mutex.
+    drop(evicted);
 }
 
 /// Parse and record a raw RFC3164 syslog datagram (e.g. `<13>Dec 13 10:45:00 launchd[1]: msg`).
@@ -264,19 +381,19 @@ pub fn query(
         .inner
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut matched = Vec::new();
-    for entry in &guard.entries {
+
+    let matches_entry = |entry: &LogEntry| -> Option<LogEntry> {
         if entry.seq <= q.since_seq {
-            continue;
+            return None;
         }
         if let Some(cut) = cutoff_ms {
             if entry.timestamp_ms < cut {
-                continue;
+                return None;
             }
         }
         if let Some(min_lvl) = q.min_level {
             if entry.level < min_lvl {
-                continue;
+                return None;
             }
         }
         let resolved_proc = if entry.process.starts_with("pid") {
@@ -288,37 +405,57 @@ pub fn query(
             entry.process.as_str()
         };
         if let Some(ref p) = proc_lc {
-            let ep = resolved_proc.to_ascii_lowercase();
             let hit = if q.process_exact {
-                ep == *p
+                resolved_proc.eq_ignore_ascii_case(p)
             } else {
-                ep.contains(p.as_str())
+                contains_ascii_ignore_case(resolved_proc, p)
             };
             if !hit {
-                continue;
+                return None;
             }
         }
         if let Some(ref s) = sub_lc {
-            if !entry.subsystem.to_ascii_lowercase().contains(s.as_str()) {
-                continue;
+            if !contains_ascii_ignore_case(&entry.subsystem, s) {
+                return None;
             }
         }
         if let Some(ref m) = msg_lc {
-            if !entry.message.to_ascii_lowercase().contains(m.as_str())
-                && !resolved_proc.to_ascii_lowercase().contains(m.as_str())
-                && !entry.subsystem.to_ascii_lowercase().contains(m.as_str())
+            if !contains_ascii_ignore_case(&entry.message, m)
+                && !contains_ascii_ignore_case(resolved_proc, m)
+                && !contains_ascii_ignore_case(&entry.subsystem, m)
             {
-                continue;
+                return None;
             }
         }
         let mut cloned = entry.clone();
         if resolved_proc != cloned.process {
             cloned.process = resolved_proc.to_string();
         }
-        matched.push(cloned);
+        Some(cloned)
+    };
+
+    if q.limit > 0 {
+        let mut matched = Vec::with_capacity(q.limit.min(guard.entries.len()));
+        for entry in guard.entries.iter().rev() {
+            if entry.seq <= q.since_seq {
+                break;
+            }
+            if let Some(cloned) = matches_entry(entry) {
+                matched.push(cloned);
+                if matched.len() >= q.limit {
+                    break;
+                }
+            }
+        }
+        matched.reverse();
+        return matched;
     }
-    if q.limit > 0 && matched.len() > q.limit {
-        matched.drain(..matched.len() - q.limit);
+
+    let mut matched = Vec::new();
+    for entry in &guard.entries {
+        if let Some(cloned) = matches_entry(entry) {
+            matched.push(cloned);
+        }
     }
     matched
 }
@@ -519,13 +656,27 @@ impl NativeLogdEngine {
             self.sync_replies.fetch_add(1, Ordering::Relaxed);
             return Some(buf.to_vec());
         }
-        let mut buf = [0u8; 128];
-        let mut b = XpcReplyBuilder::new_simple(&mut buf, reply_port)?;
-        b.set_message_id(0x2000_0000);
-        b.put_int64(b"status", 0)?;
-        let len = b.finish()?;
+        // Pre-encoded 64-byte Mach+XPC reply `{ "status": 0i64 }` — only patch `reply_port` at 12..16.
+        const XPC_OK_TEMPLATE: [u8; 64] = [
+            0x00, 0x12, 0x00, 0x00, // msgh_bits = 0x1200
+            64, 0, 0, 0, // msgh_size = 64
+            0, 0, 0, 0, // remote_port = 0
+            0, 0, 0, 0, // local_port (patched below)
+            0, 0, 0, 0, // voucher_port = 0
+            0x00, 0x00, 0x00, 0x20, // msgh_id = 0x2000_0000
+            0x43, 0x50, 0x58, 0x40, // XPC_MAGIC ("CPX@")
+            0x05, 0x00, 0x00, 0x00, // XPC_VERSION (5)
+            0x00, 0xf0, 0x00, 0x00, // XPC_TYPE_DICTIONARY (0xf000)
+            24, 0, 0, 0, // dict body size = 4 (count) + 8 ("status\0\0") + 12 (INT64) = 24
+            1, 0, 0, 0, // entry count = 1
+            b's', b't', b'a', b't', b'u', b's', 0, 0, // key "status\0" padded to 8
+            0x00, 0x30, 0x00, 0x00, // XPC_TYPE_INT64 (0x3000)
+            0, 0, 0, 0, 0, 0, 0, 0, // value = 0i64
+        ];
+        let mut buf = XPC_OK_TEMPLATE;
+        buf[12..16].copy_from_slice(&reply_port.to_le_bytes());
         self.sync_replies.fetch_add(1, Ordering::Relaxed);
-        Some(buf[..len].to_vec())
+        Some(buf.to_vec())
     }
 }
 
@@ -618,5 +769,30 @@ mod tests {
             .expect("mig reply 2");
         assert_eq!(u64::from_le_bytes(reply2[36..44].try_into().unwrap()), 2);
         assert_eq!(u64::from_le_bytes(reply2[44..52].try_into().unwrap()), 2);
+    }
+
+    #[test]
+    fn query_case_insensitive_and_limit_preserves_chronological_order() {
+        clear();
+        for i in 0..10 {
+            record(
+                42,
+                LogLevel::Info,
+                "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+                "com.apple.SpringBoard",
+                &format!("Frame render #{i} OK"),
+            );
+        }
+        let q = LogQuery {
+            process: Some("springboard"),
+            contains: Some("frame render"),
+            limit: 3,
+            ..Default::default()
+        };
+        let res = query(&q, None);
+        assert_eq!(res.len(), 3);
+        assert!(res[0].message.contains("#7"));
+        assert!(res[1].message.contains("#8"));
+        assert!(res[2].message.contains("#9"));
     }
 }

@@ -19,12 +19,13 @@ impl MobileGestaltService {
         let Some(root) = XpcDecoder::parse_root(payload) else {
             return false;
         };
-        for key in [b"keys".as_ref(), b"Questions".as_ref(), b"MsgType".as_ref()] {
-            if XpcDecoder::dictionary_get(root, key).is_some() {
-                return true;
+        let mut matched = false;
+        XpcDecoder::dictionary_for_each(root, |k, _| {
+            if matches!(k, b"keys" | b"Questions" | b"MsgType") {
+                matched = true;
             }
-        }
-        false
+        });
+        matched
     }
 }
 

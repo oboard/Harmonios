@@ -16,11 +16,17 @@ impl RunningBoardService {
     /// Inspect an XPC message payload for RunningBoard selectors.
     pub fn parse_message(bytes: &[u8]) -> Option<(RbsRequestKind, Option<Value<'_>>)> {
         let root = XpcDecoder::parse_root(bytes)?;
-        let selector = XpcDecoder::dictionary_get(root, b"rbs_selector")?;
+        let mut selector: Option<Value<'_>> = None;
+        let mut arg0: Option<Value<'_>> = None;
+        XpcDecoder::dictionary_for_each(root, |k, v| match k {
+            b"rbs_selector" => selector = Some(v),
+            b"rbs_argument_0" => arg0 = Some(v),
+            _ => {}
+        });
+        let selector = selector?;
         if selector.kind != XPC_TYPE_STRING {
             return None;
         }
-        let arg0 = XpcDecoder::dictionary_get(root, b"rbs_argument_0");
         let kind = if selector.body.starts_with(b"handshakeWithRequest:")
             || selector.body.starts_with(b"handshake")
         {

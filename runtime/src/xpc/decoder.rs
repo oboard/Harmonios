@@ -137,6 +137,98 @@ impl XpcDecoder {
         Some(root)
     }
 
+    /// Parse a single XPC value at `*cursor` without recursively re-walking
+    /// nested arrays/dictionaries (the outer `parse_root` has already validated
+    /// the entire tree, and bounds checks on `size`/`count` are still enforced).
+    #[inline]
+    pub fn parse_value_shallow<'a>(bytes: &'a [u8], cursor: &mut usize) -> Option<Value<'a>> {
+        let kind = Self::word(bytes, *cursor)?;
+        *cursor += 4;
+        let mut count = 0;
+        let start = *cursor;
+        let body = match kind {
+            XPC_TYPE_NULL
+            | XPC_TYPE_MACH_SEND
+            | XPC_TYPE_FD
+            | XPC_TYPE_ERROR
+            | XPC_TYPE_CONNECTION
+            | XPC_TYPE_ENDPOINT
+            | XPC_TYPE_SERIALIZER
+            | XPC_TYPE_PIPE
+            | XPC_TYPE_MACH_RECV
+            | XPC_TYPE_FILE_TRANSFER => &bytes[start..start],
+            XPC_TYPE_BOOL | XPC_TYPE_SHMEM => {
+                *cursor += 4;
+                bytes.get(start..*cursor)?
+            }
+            XPC_TYPE_INT64
+            | XPC_TYPE_UINT64
+            | XPC_TYPE_DOUBLE
+            | XPC_TYPE_POINTER
+            | XPC_TYPE_DATE
+            | XPC_TYPE_ACTIVITY => {
+                *cursor += 8;
+                bytes.get(start..*cursor)?
+            }
+            XPC_TYPE_DATA => {
+                let size = Self::word(bytes, start)? as usize;
+                let content = start.checked_add(4)?;
+                let end = content.checked_add(size)?;
+                let data = bytes.get(content..end)?;
+                *cursor = content.checked_add(Self::padded(size)?)?;
+                bytes.get(end..*cursor)?;
+                data
+            }
+            XPC_TYPE_UUID => {
+                *cursor += 16;
+                bytes.get(start..*cursor)?
+            }
+            XPC_TYPE_STRING => {
+                let size = Self::word(bytes, start)? as usize;
+                let content = start.checked_add(4)?;
+                let end = content.checked_add(size)?;
+                let text = bytes.get(content..end)?;
+                *cursor = content.checked_add(Self::padded(size)?)?;
+                bytes.get(end..*cursor)?;
+                text
+            }
+            XPC_TYPE_ARRAY | XPC_TYPE_DICTIONARY => {
+                let size = Self::word(bytes, start)? as usize;
+                let end = start.checked_add(4)?.checked_add(size)?;
+                count = Self::word(bytes, start + 4)?;
+                let content = start + 8;
+                let body = bytes.get(content..end)?;
+                *cursor = end;
+                body
+            }
+            _ => return None,
+        };
+        Some(Value { kind, body, count })
+    }
+
+    /// Single-pass iterator over all `(key, value)` pairs in an already-validated
+    /// XPC dictionary (such as one returned by `parse_root`).
+    #[inline]
+    pub fn dictionary_for_each<'a, F>(dictionary: Value<'a>, mut f: F) -> bool
+    where
+        F: FnMut(&'a [u8], Value<'a>),
+    {
+        if dictionary.kind != XPC_TYPE_DICTIONARY {
+            return false;
+        }
+        let mut cursor = 0;
+        for _ in 0..dictionary.count {
+            let Some(field) = Self::key(dictionary.body, &mut cursor) else {
+                return false;
+            };
+            let Some(entry) = Self::parse_value_shallow(dictionary.body, &mut cursor) else {
+                return false;
+            };
+            f(field, entry);
+        }
+        true
+    }
+
     pub fn dictionary_get<'a>(dictionary: Value<'a>, name: &[u8]) -> Option<Value<'a>> {
         if dictionary.kind != XPC_TYPE_DICTIONARY {
             return None;

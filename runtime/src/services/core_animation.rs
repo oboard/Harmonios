@@ -74,6 +74,7 @@ impl CoreAnimationRenderService {
             return None;
         }
         let reply = reply.get_mut(..DISPLAY_INFO_REPLY_SIZE)?;
+        reply.fill(0);
         Self::put(reply, 0, 0x8000_0000 | reply_bits);
         Self::put(reply, 4, DISPLAY_INFO_REPLY_SIZE as u32);
         Self::put(reply, 24, 6);
@@ -213,18 +214,15 @@ impl SystemService for CoreAnimationRenderService {
             return Some(MachServiceResult::Accepted);
         }
 
-        reply_buf.fill(0);
         let bits = Self::word(request, 0)?;
         let reply_bits = match (bits >> 8) & 0xff {
             18 | 21 => 18 << 8, // MOVE_SEND_ONCE or MAKE_SEND_ONCE delivers PORT_SEND_ONCE
             _ => 17 << 8,
         };
-        Self::put(reply_buf, 0, reply_bits);
-        Self::put(reply_buf, 12, reply_port);
-        Self::put(reply_buf, 20, id.wrapping_add(100));
 
         let status = if id == CAS_REGISTER_CLIENT {
             if reply_buf.len() >= CAS_REGISTER_CLIENT_REPLY_SIZE {
+                reply_buf[..CAS_REGISTER_CLIENT_REPLY_SIZE].fill(0);
                 let server_port = self.port.load(Ordering::Acquire);
                 let aux_port = process.ports.construct(0x10).unwrap_or(server_port);
                 if server_port != 0 {
@@ -271,8 +269,11 @@ impl SystemService for CoreAnimationRenderService {
                     } else {
                         EMPTY_DISPLAY_LIST
                     };
+                    reply_buf[..CAS_DISPLAY_REPLY_SIZE].fill(0);
                     Self::put(reply_buf, 0, 0x8000_0000 | reply_bits);
                     Self::put(reply_buf, 4, CAS_DISPLAY_REPLY_SIZE as u32);
+                    Self::put(reply_buf, 12, reply_port);
+                    Self::put(reply_buf, 20, id.wrapping_add(100));
                     Self::put(reply_buf, 24, 1);
                     reply_buf[36] = 1; // deallocate
                     reply_buf[37] = 1; // MACH_MSG_VIRTUAL_COPY
@@ -298,6 +299,8 @@ impl SystemService for CoreAnimationRenderService {
                     if let Some((length, mode, rates)) =
                         Self::display_info(reply_buf, process, reply_bits)
                     {
+                        Self::put(reply_buf, 12, reply_port);
+                        Self::put(reply_buf, 20, id.wrapping_add(100));
                         self.display_info_replies.fetch_add(1, Ordering::AcqRel);
                         crate::darwin::xpc::console_line(process, format_args!(
                             "CoreAnimation DisplayInfo id={display_id} {}x{} scale={} hz={} size={length}",
@@ -340,7 +343,11 @@ impl SystemService for CoreAnimationRenderService {
                 }
             }
         }
+        reply_buf[..36].fill(0);
+        Self::put(reply_buf, 0, reply_bits);
         Self::put(reply_buf, 4, 36);
+        Self::put(reply_buf, 12, reply_port);
+        Self::put(reply_buf, 20, id.wrapping_add(100));
         reply_buf[24..32].copy_from_slice(&NDR);
         Self::put(reply_buf, 32, status as u32);
         Some(MachServiceResult::Reply(36))

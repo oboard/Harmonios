@@ -13,18 +13,129 @@ use crate::xpc::{
     XpcArrayValueBuilder, XpcDecoder, XpcDictValueBuilder, XpcReplyBuilder, XPC_TYPE_ARRAY,
     XPC_TYPE_STRING,
 };
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::RwLock;
 
 const XPC_PIPE_REQUEST: u32 = 0x4000_0000;
 const XPC_PIPE_REPLY: u32 = 0x2000_0000;
 const XPC_CONN_REPLY: u32 = 0x3000_0000;
+const MAX_ENSURED_DIRS: usize = 1024;
 
 #[derive(Debug, Default)]
 pub struct ContainerManagerService {
     port: AtomicU32,
+    ensured_dirs: RwLock<HashSet<Box<[u8]>>>,
+}
+
+struct ParsedContainerRequest<'a> {
+    cmd: u64,
+    class: u64,
+    raw_id: &'a [u8],
+    persona: &'a [u8],
 }
 
 impl ContainerManagerService {
+    fn parse_request<'a>(root: crate::xpc::Value<'a>) -> ParsedContainerRequest<'a> {
+        let mut cmd: u64 = 0;
+        let mut class: u64 = 7;
+        let mut id_direct: Option<&'a [u8]> = None;
+        let mut id_arr: Option<crate::xpc::Value<'a>> = None;
+        let mut group_arr: Option<crate::xpc::Value<'a>> = None;
+        let mut persona_direct: Option<&'a [u8]> = None;
+        let mut persona_arr: Option<crate::xpc::Value<'a>> = None;
+        let mut query_dict: Option<crate::xpc::Value<'a>> = None;
+
+        XpcDecoder::dictionary_for_each(root, |k, v| match k {
+            b"Command" => {
+                if let Some(n) = XpcDecoder::integer(v) {
+                    cmd = n;
+                }
+            }
+            b"ContainerClass" => {
+                if let Some(n) = XpcDecoder::integer(v) {
+                    class = n;
+                }
+            }
+            b"Identifier" if v.kind == XPC_TYPE_STRING => {
+                id_direct = Some(v.body.strip_suffix(b"\0").unwrap_or(v.body));
+            }
+            b"IdentifiersArray" if v.kind == XPC_TYPE_ARRAY => {
+                id_arr = Some(v);
+            }
+            b"GroupIdentifiers" if v.kind == XPC_TYPE_ARRAY => {
+                group_arr = Some(v);
+            }
+            b"PersonaUniqueString" | b"Persona" if v.kind == XPC_TYPE_STRING => {
+                if persona_direct.is_none() {
+                    persona_direct = Some(v.body.strip_suffix(b"\0").unwrap_or(v.body));
+                }
+            }
+            b"PersonaUniqueStrings" if v.kind == XPC_TYPE_ARRAY => {
+                persona_arr = Some(v);
+            }
+            b"Query" if v.kind == crate::xpc::XPC_TYPE_DICTIONARY => {
+                query_dict = Some(v);
+            }
+            _ => {}
+        });
+
+        let first_str_in_arr = |arr: crate::xpc::Value<'a>| -> Option<&'a [u8]> {
+            if arr.count == 0 {
+                return None;
+            }
+            let mut cursor = 0;
+            let first = XpcDecoder::parse_value_shallow(arr.body, &mut cursor)?;
+            (first.kind == XPC_TYPE_STRING)
+                .then(|| first.body.strip_suffix(b"\0").unwrap_or(first.body))
+        };
+
+        let raw_id = id_direct
+            .or_else(|| id_arr.and_then(first_str_in_arr))
+            .or_else(|| group_arr.and_then(first_str_in_arr))
+            .or_else(|| {
+                query_dict.and_then(|q| {
+                    let nested = Self::extract_identifier_depth(q, 1);
+                    (nested != b"default").then_some(nested)
+                })
+            })
+            .unwrap_or(b"default");
+
+        let persona = persona_direct
+            .or_else(|| persona_arr.and_then(first_str_in_arr))
+            .or_else(|| query_dict.and_then(|q| Self::extract_persona_depth(q, 1)))
+            .filter(|&p| !p.is_empty() && p != b"com.apple.containermanager.all-personas")
+            .unwrap_or_else(|| {
+                if matches!(class, 1 | 2 | 4 | 7) {
+                    b"FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5"
+                } else {
+                    b""
+                }
+            });
+
+        ParsedContainerRequest {
+            cmd,
+            class,
+            raw_id,
+            persona,
+        }
+    }
+
+    fn ensure_container_dirs_cached(&self, process: &Process, base_dir: &[u8], full_path: &[u8]) {
+        {
+            let guard = self.ensured_dirs.read().unwrap_or_else(|e| e.into_inner());
+            if guard.contains(full_path) {
+                return;
+            }
+        }
+        Self::ensure_container_dirs(process, base_dir, full_path);
+        let mut guard = self.ensured_dirs.write().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_ENSURED_DIRS {
+            guard.clear();
+        }
+        guard.insert(Box::from(full_path));
+    }
+
     /// Handle an XPC request in-process from `MachHub` (slotless Rust mode)
     /// and return the serialized Mach reply message bytes.
     pub fn handle_in_process_xpc(
@@ -38,34 +149,42 @@ impl ContainerManagerService {
             return None;
         }
         let root = XpcDecoder::parse_root(payload)?;
-        let cmd = XpcDecoder::dictionary_get(root, b"Command")
-            .and_then(XpcDecoder::integer)
-            .unwrap_or(0);
-        let class = XpcDecoder::dictionary_get(root, b"ContainerClass")
-            .and_then(XpcDecoder::integer)
-            .unwrap_or(7);
-        let raw_id = Self::extract_identifier(root);
-        let persona = Self::extract_persona(root, class);
+        let parsed = Self::parse_request(root);
         let mut safe_buf = [0u8; 128];
-        let safe_len = Self::sanitize_identifier(raw_id, &mut safe_buf);
+        let safe_len = Self::sanitize_identifier(parsed.raw_id, &mut safe_buf);
         let safe_id = &safe_buf[..safe_len];
 
         let mut path_buf = [0u8; 224];
-        let (base_dir, full_path) = Self::container_path(class, safe_id, &mut path_buf);
-        if !matches!(class, 1 | 14) {
-            Self::ensure_container_dirs(process, base_dir, full_path);
+        let (base_dir, full_path) = Self::container_path(parsed.class, safe_id, &mut path_buf);
+        if !matches!(parsed.class, 1 | 14) {
+            self.ensure_container_dirs_cached(process, base_dir, full_path);
         }
 
         let is_pipe = msg_id == XPC_PIPE_REQUEST;
+        if parsed.class != 1 {
+            let mut stack_buf = [0u8; 4096];
+            if let Some(len) = Self::build_reply(
+                &mut stack_buf,
+                reply_port,
+                is_pipe,
+                parsed.cmd,
+                parsed.class,
+                parsed.raw_id,
+                parsed.persona,
+                full_path,
+            ) {
+                return Some(stack_buf[..len].to_vec());
+            }
+        }
         let mut reply_buf = vec![0u8; 32768];
         let len = Self::build_reply(
             &mut reply_buf,
             reply_port,
             is_pipe,
-            cmd,
-            class,
-            raw_id,
-            persona,
+            parsed.cmd,
+            parsed.class,
+            parsed.raw_id,
+            parsed.persona,
             full_path,
         )?;
         reply_buf.truncate(len);
@@ -250,22 +369,6 @@ impl ContainerManagerService {
         path_buf[..prefix.len()].copy_from_slice(prefix);
         path_buf[prefix.len()..prefix.len() + copy_len].copy_from_slice(&safe_id[..copy_len]);
         (base_dir, &path_buf[..prefix.len() + copy_len])
-    }
-
-    fn extract_persona<'a>(root: crate::xpc::Value<'a>, class: u64) -> &'a [u8] {
-        if let Some(p) = Self::extract_persona_depth(root, 0) {
-            if !p.is_empty() && p != b"com.apple.containermanager.all-personas" {
-                return p;
-            }
-        }
-        // User/app container classes use the standard iOS personal persona UUID
-        // (`FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5`) when the caller omits it;
-        // system/daemon classes use an empty persona string.
-        if matches!(class, 1 | 2 | 4 | 7) {
-            b"FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5"
-        } else {
-            b""
-        }
     }
 
     fn extract_persona_depth<'a>(root: crate::xpc::Value<'a>, depth: usize) -> Option<&'a [u8]> {
@@ -548,55 +651,13 @@ impl ContainerManagerService {
         Some(strings_data_off + str_cursor)
     }
 
-    fn format_sandbox_token(path: &[u8]) -> Vec<u8> {
+    fn format_sandbox_token_into<'a>(path: &[u8], buf: &'a mut [u8; 512]) -> &'a [u8] {
         const PREFIX: &[u8] = b"0000000000000000000000000000000000000000000000000000000000000000;00;00000000;00000000;00000000;000000000000001a;com.apple.app-sandbox.read-write;01;0;";
-        let mut out = Vec::with_capacity(PREFIX.len() + path.len());
-        out.extend_from_slice(PREFIX);
-        out.extend_from_slice(path);
-        out
-    }
-
-    fn build_container_set_data(
-        out: &mut [u8],
-        class: u64,
-        identifier: &[u8],
-        persona: &[u8],
-        path: &[u8],
-        uuid: &[u8; 16],
-        uuid_str: &[u8; 36],
-        out_paths: &mut Vec<Vec<u8>>,
-    ) -> Option<usize> {
-        if class == 1 {
-            // User app bundle containers: enumerate real UUID bundles under
-            // `/private/var/containers/Bundle/Application` instead of fabricating
-            // empty `/HarmoniosData/Containers/<id>` dirs.
-            let found = Self::scan_user_bundle_containers(identifier);
-            let refs: Vec<(&[u8], &[u8], [u8; 16], &[u8], &[u8])> = found
-                .iter()
-                .map(|(id, p, u, ustr, gpath)| {
-                    (
-                        id.as_bytes(),
-                        p.as_bytes(),
-                        *u,
-                        ustr.as_bytes(),
-                        gpath.as_bytes(),
-                    )
-                })
-                .collect();
-            for (_, _, _, _, gpath) in &found {
-                out_paths.push(gpath.as_bytes().to_vec());
-            }
-            return Self::build_container_set_entries(out, class, &refs);
-        }
-        if class == 14 {
-            return Self::build_container_set_entries(out, class, &[]);
-        }
-        out_paths.push(path.to_vec());
-        Self::build_container_set_entries(
-            out,
-            class,
-            &[(identifier, persona, *uuid, uuid_str.as_slice(), path)],
-        )
+        let p_len = PREFIX.len();
+        let copy_len = path.len().min(buf.len() - p_len);
+        buf[..p_len].copy_from_slice(PREFIX);
+        buf[p_len..p_len + copy_len].copy_from_slice(&path[..copy_len]);
+        &buf[..p_len + copy_len]
     }
 
     pub fn build_reply(
@@ -612,34 +673,8 @@ impl ContainerManagerService {
         let uuid = Self::deterministic_uuid(class, identifier);
         let mut uuid_str = [0u8; 36];
         Self::format_uuid_component(&uuid, &mut uuid_str);
-        let sandbox_token = Self::format_sandbox_token(path);
-
-        let mut meta_dict_buf = [0u8; 1024];
-        let mut mdict = XpcDictValueBuilder::new(&mut meta_dict_buf)?;
-        mdict.put_string(b"ContainerMetadataPath", path)?;
-        mdict.put_bool(b"ContainerMetadataExisted", true)?;
-        mdict.put_bool(b"ContainerMetadataTransient", false)?;
-        mdict.put_string(b"ContainerMetadataSandboxToken", &sandbox_token)?;
-        let mdict_len = mdict.finish();
-
-        let mut container_dict_buf = [0u8; 2560];
-        let mut cdict = XpcDictValueBuilder::new(&mut container_dict_buf)?;
-        cdict.put_uint64(b"ContainerClass", class)?;
-        cdict.put_string(b"ContainerIdentifier", identifier)?;
-        cdict.put_uuid(b"ContainerUUID", &uuid)?;
-        cdict.put_string(b"ContainerUniquePathComponent", &uuid_str)?;
-        cdict.put_uint64(b"ContainerUID", 501)?;
-        cdict.put_string(b"ContainerMetadataPath", path)?;
-        cdict.put_bool(b"ContainerMetadataExisted", true)?;
-        cdict.put_bool(b"ContainerMetadataTransient", false)?;
-        cdict.put_string(b"ContainerMetadataSandboxToken", &sandbox_token)?;
-        cdict.put_raw_value(b"ContainerMetadata", &meta_dict_buf[..mdict_len])?;
-        let cdict_len = cdict.finish();
-
-        let mut arr_buf = [0u8; 2688];
-        let mut arr = XpcArrayValueBuilder::new(&mut arr_buf)?;
-        arr.push_raw_value(&container_dict_buf[..cdict_len])?;
-        let arr_len = arr.finish();
+        let mut token_buf = [0u8; 512];
+        let sandbox_token = Self::format_sandbox_token_into(path, &mut token_buf);
 
         let mut builder = XpcReplyBuilder::new_simple(reply_buf, reply_port)?;
         builder.set_message_id(if is_pipe {
@@ -651,40 +686,95 @@ impl ContainerManagerService {
         builder.put_bool(b"ReplyExisted", true)?;
         builder.put_string(b"ReplyPath", path)?;
         builder.put_uuid(b"UUID", &uuid)?;
-        builder.put_string(b"ReplySandboxToken", &sandbox_token)?;
+        builder.put_string(b"ReplySandboxToken", sandbox_token)?;
         if cmd == 39 {
             // container_query_execute (Command 39) reads ReplyContainerSet as a
             // packed binary `xpc_data` (`container_object_set_t`), plus
             // ReplyContainerTokens (array of sandbox extension strings, one per
             // container entry), ReplyFlags, and ReplyGeneration.
-            // Without ReplyContainerTokens, `container_copy_sandbox_token()`
-            // returns NULL and callers like `SafariCore` (`kbd` / `MobileSafari`)
-            // crash in `sandbox_extension_consume(NULL) -> strcmp(NULL)`.
-            let mut set_buf = [0u8; 6144];
-            let mut entry_paths: Vec<Vec<u8>> = Vec::new();
-            let set_len = Self::build_container_set_data(
-                &mut set_buf,
-                class,
-                identifier,
-                persona,
-                path,
-                &uuid,
-                &uuid_str,
-                &mut entry_paths,
-            )?;
-            let mut tokens_buf = vec![0u8; 16384];
-            let mut tokens_arr = XpcArrayValueBuilder::new(&mut tokens_buf)?;
-            for ep in &entry_paths {
-                let tok = Self::format_sandbox_token(ep);
-                tokens_arr.push_string(&tok)?;
+            if class == 1 {
+                let mut set_buf = [0u8; 6144];
+                let found = Self::scan_user_bundle_containers(identifier);
+                let refs: Vec<(&[u8], &[u8], [u8; 16], &[u8], &[u8])> = found
+                    .iter()
+                    .map(|(id, p, u, ustr, gpath)| {
+                        (
+                            id.as_bytes(),
+                            p.as_bytes(),
+                            *u,
+                            ustr.as_bytes(),
+                            gpath.as_bytes(),
+                        )
+                    })
+                    .collect();
+                let set_len = Self::build_container_set_entries(&mut set_buf, class, &refs)?;
+                let mut tokens_buf = vec![0u8; 16384];
+                let mut tokens_arr = XpcArrayValueBuilder::new(&mut tokens_buf)?;
+                let mut tok_scratch = [0u8; 512];
+                for (_, _, _, _, gpath) in &found {
+                    let tok = Self::format_sandbox_token_into(gpath.as_bytes(), &mut tok_scratch);
+                    tokens_arr.push_string(tok)?;
+                }
+                let tokens_len = tokens_arr.finish();
+                builder.put_uint64(b"ReplyGeneration", 1)?;
+                builder.put_uint64(b"ReplyFlags", 0)?;
+                builder.put_data(b"ReplyContainerSet", &set_buf[..set_len])?;
+                builder.put_raw_value(b"ReplyContainerTokens", &tokens_buf[..tokens_len])?;
+            } else if class == 14 {
+                let mut set_buf = [0u8; 128];
+                let set_len = Self::build_container_set_entries(&mut set_buf, class, &[])?;
+                let mut tokens_buf = [0u8; 32];
+                let tokens_arr = XpcArrayValueBuilder::new(&mut tokens_buf)?;
+                let tokens_len = tokens_arr.finish();
+                builder.put_uint64(b"ReplyGeneration", 1)?;
+                builder.put_uint64(b"ReplyFlags", 0)?;
+                builder.put_data(b"ReplyContainerSet", &set_buf[..set_len])?;
+                builder.put_raw_value(b"ReplyContainerTokens", &tokens_buf[..tokens_len])?;
+            } else {
+                // Fast zero-heap path for single container entry (App, AppGroup, System, etc.).
+                let mut set_buf = [0u8; 1024];
+                let set_len = Self::build_container_set_entries(
+                    &mut set_buf,
+                    class,
+                    &[(identifier, persona, uuid, uuid_str.as_slice(), path)],
+                )?;
+                let mut tokens_buf = [0u8; 640];
+                let mut tokens_arr = XpcArrayValueBuilder::new(&mut tokens_buf)?;
+                tokens_arr.push_string(sandbox_token)?;
+                let tokens_len = tokens_arr.finish();
+                builder.put_uint64(b"ReplyGeneration", 1)?;
+                builder.put_uint64(b"ReplyFlags", 0)?;
+                builder.put_data(b"ReplyContainerSet", &set_buf[..set_len])?;
+                builder.put_raw_value(b"ReplyContainerTokens", &tokens_buf[..tokens_len])?;
             }
-            let tokens_len = tokens_arr.finish();
-
-            builder.put_uint64(b"ReplyGeneration", 1)?;
-            builder.put_uint64(b"ReplyFlags", 0)?;
-            builder.put_data(b"ReplyContainerSet", &set_buf[..set_len])?;
-            builder.put_raw_value(b"ReplyContainerTokens", &tokens_buf[..tokens_len])?;
         } else {
+            let mut meta_dict_buf = [0u8; 1024];
+            let mut mdict = XpcDictValueBuilder::new(&mut meta_dict_buf)?;
+            mdict.put_string(b"ContainerMetadataPath", path)?;
+            mdict.put_bool(b"ContainerMetadataExisted", true)?;
+            mdict.put_bool(b"ContainerMetadataTransient", false)?;
+            mdict.put_string(b"ContainerMetadataSandboxToken", sandbox_token)?;
+            let mdict_len = mdict.finish();
+
+            let mut container_dict_buf = [0u8; 2560];
+            let mut cdict = XpcDictValueBuilder::new(&mut container_dict_buf)?;
+            cdict.put_uint64(b"ContainerClass", class)?;
+            cdict.put_string(b"ContainerIdentifier", identifier)?;
+            cdict.put_uuid(b"ContainerUUID", &uuid)?;
+            cdict.put_string(b"ContainerUniquePathComponent", &uuid_str)?;
+            cdict.put_uint64(b"ContainerUID", 501)?;
+            cdict.put_string(b"ContainerMetadataPath", path)?;
+            cdict.put_bool(b"ContainerMetadataExisted", true)?;
+            cdict.put_bool(b"ContainerMetadataTransient", false)?;
+            cdict.put_string(b"ContainerMetadataSandboxToken", sandbox_token)?;
+            cdict.put_raw_value(b"ContainerMetadata", &meta_dict_buf[..mdict_len])?;
+            let cdict_len = cdict.finish();
+
+            let mut arr_buf = [0u8; 2688];
+            let mut arr = XpcArrayValueBuilder::new(&mut arr_buf)?;
+            arr.push_raw_value(&container_dict_buf[..cdict_len])?;
+            let arr_len = arr.finish();
+
             builder.put_raw_value(b"ReplyContainersArray", &arr_buf[..arr_len])?;
         }
         builder.finish()
@@ -752,38 +842,39 @@ impl SystemService for ContainerManagerService {
         }
         let payload = Self::xpc_payload(request)?;
         let root = XpcDecoder::parse_root(payload)?;
-
-        let cmd = XpcDecoder::dictionary_get(root, b"Command")
-            .and_then(XpcDecoder::integer)
-            .unwrap_or(0);
-        let class = XpcDecoder::dictionary_get(root, b"ContainerClass")
-            .and_then(XpcDecoder::integer)
-            .unwrap_or(7);
-        let raw_id = Self::extract_identifier(root);
-        let persona = Self::extract_persona(root, class);
+        let parsed = Self::parse_request(root);
         let mut safe_buf = [0u8; 128];
-        let safe_len = Self::sanitize_identifier(raw_id, &mut safe_buf);
+        let safe_len = Self::sanitize_identifier(parsed.raw_id, &mut safe_buf);
         let safe_id = &safe_buf[..safe_len];
 
         let mut path_buf = [0u8; 224];
-        let (base_dir, full_path) = Self::container_path(class, safe_id, &mut path_buf);
-        if !matches!(class, 1 | 14) {
-            Self::ensure_container_dirs(process, base_dir, full_path);
+        let (base_dir, full_path) = Self::container_path(parsed.class, safe_id, &mut path_buf);
+        if !matches!(parsed.class, 1 | 14) {
+            self.ensure_container_dirs_cached(process, base_dir, full_path);
         }
 
         console_line(
             process,
             format_args!(
                 "[containermanagerd] cmd={} class={} id={} -> {}",
-                cmd,
-                class,
+                parsed.cmd,
+                parsed.class,
                 std::str::from_utf8(safe_id).unwrap_or("?"),
                 std::str::from_utf8(full_path).unwrap_or("?"),
             ),
         );
 
         let is_pipe = id == XPC_PIPE_REQUEST;
-        let len = Self::build_reply(reply_buf, reply_port, is_pipe, cmd, class, raw_id, persona, full_path)?;
+        let len = Self::build_reply(
+            reply_buf,
+            reply_port,
+            is_pipe,
+            parsed.cmd,
+            parsed.class,
+            parsed.raw_id,
+            parsed.persona,
+            full_path,
+        )?;
         Some(MachServiceResult::Reply(len))
     }
 
@@ -803,12 +894,18 @@ impl SystemService for ContainerManagerService {
         let Some(root) = XpcDecoder::parse_root(payload) else {
             return false;
         };
-        XpcDecoder::dictionary_get(root, b"Command").is_some()
-            && (XpcDecoder::dictionary_get(root, b"ContainerClass").is_some()
-                || XpcDecoder::dictionary_get(root, b"Identifier").is_some()
-                || XpcDecoder::dictionary_get(root, b"IdentifiersArray").is_some()
-                || XpcDecoder::dictionary_get(root, b"GroupIdentifiers").is_some()
-                || XpcDecoder::dictionary_get(root, b"Query").is_some())
+        let mut has_cmd = false;
+        let mut has_meta = false;
+        XpcDecoder::dictionary_for_each(root, |k, _| match k {
+            b"Command" => has_cmd = true,
+            b"ContainerClass"
+            | b"Identifier"
+            | b"IdentifiersArray"
+            | b"GroupIdentifiers"
+            | b"Query" => has_meta = true,
+            _ => {}
+        });
+        has_cmd && has_meta
     }
 
     fn handle_xpc(
@@ -820,36 +917,38 @@ impl SystemService for ContainerManagerService {
         reply_buf: &mut [u8],
     ) -> Option<usize> {
         let root = XpcDecoder::parse_root(payload)?;
-        let cmd = XpcDecoder::dictionary_get(root, b"Command")
-            .and_then(XpcDecoder::integer)
-            .unwrap_or(0);
-        let class = XpcDecoder::dictionary_get(root, b"ContainerClass")
-            .and_then(XpcDecoder::integer)
-            .unwrap_or(7);
-        let raw_id = Self::extract_identifier(root);
-        let persona = Self::extract_persona(root, class);
+        let parsed = Self::parse_request(root);
         let mut safe_buf = [0u8; 128];
-        let safe_len = Self::sanitize_identifier(raw_id, &mut safe_buf);
+        let safe_len = Self::sanitize_identifier(parsed.raw_id, &mut safe_buf);
         let safe_id = &safe_buf[..safe_len];
 
         let mut path_buf = [0u8; 224];
-        let (base_dir, full_path) = Self::container_path(class, safe_id, &mut path_buf);
-        if !matches!(class, 1 | 14) {
-            Self::ensure_container_dirs(process, base_dir, full_path);
+        let (base_dir, full_path) = Self::container_path(parsed.class, safe_id, &mut path_buf);
+        if !matches!(parsed.class, 1 | 14) {
+            self.ensure_container_dirs_cached(process, base_dir, full_path);
         }
 
         console_line(
             process,
             format_args!(
                 "[containermanagerd] xpc cmd={} class={} id={} -> {}",
-                cmd,
-                class,
+                parsed.cmd,
+                parsed.class,
                 std::str::from_utf8(safe_id).unwrap_or("?"),
                 std::str::from_utf8(full_path).unwrap_or("?"),
             ),
         );
 
-        Self::build_reply(reply_buf, reply_port, false, cmd, class, raw_id, persona, full_path)
+        Self::build_reply(
+            reply_buf,
+            reply_port,
+            false,
+            parsed.cmd,
+            parsed.class,
+            parsed.raw_id,
+            parsed.persona,
+            full_path,
+        )
     }
 }
 

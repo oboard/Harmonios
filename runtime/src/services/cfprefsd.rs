@@ -1,12 +1,16 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_XPC_ARRAY_PREALLOC: usize = 4096;
 const MAX_BATCH_ITEMS: u32 = 1024;
 const MAX_BATCH_RECURSION_DEPTH: u32 = 8;
+#[cfg(target_env = "ohos")]
+const MAX_CACHE_ENTRIES: usize = 256;
+#[cfg(not(target_env = "ohos"))]
+const MAX_CACHE_ENTRIES: usize = 1024;
 
 use super::system_service::{SystemService, XpcMessage};
 use crate::darwin::Process;
@@ -18,9 +22,35 @@ use crate::xpc::{
 
 #[derive(Debug, Clone)]
 struct CacheEntry {
-    dict: Arc<plist::Dictionary>,
+    /// Pre-encoded binary plist payload ready to memcpy into XPC replies.
+    bplist: Arc<[u8]>,
+    /// Lazily populated parsed dictionary (only retained when mutated or merged
+    /// with Managed Preferences) to keep read-only domains compact in RAM.
+    dict: Option<Arc<plist::Dictionary>>,
     modified: Option<SystemTime>,
     len: u64,
+}
+
+fn empty_bplist() -> &'static [u8] {
+    static EMPTY: OnceLock<Box<[u8]>> = OnceLock::new();
+    EMPTY.get_or_init(|| {
+        let mut buf = Vec::with_capacity(64);
+        let _ = plist::to_writer_binary(&mut buf, &plist::Value::Dictionary(plist::Dictionary::new()));
+        buf.into_boxed_slice()
+    })
+}
+
+fn encode_dict_to_bplist(dict: &plist::Dictionary) -> Arc<[u8]> {
+    if dict.is_empty() {
+        return Arc::from(empty_bplist());
+    }
+    let mut buf = Vec::with_capacity(128 + dict.len() * 32);
+    // Serialize directly without cloning the Dictionary via `plist::to_writer_binary`.
+    if plist::to_writer_binary(&mut buf, dict).is_ok() && !buf.is_empty() {
+        Arc::from(buf)
+    } else {
+        Arc::from(empty_bplist())
+    }
 }
 
 /// Native in-process replacement for iOS `cfprefsd`
@@ -36,7 +66,7 @@ pub struct NativeCfprefsdEngine {
     /// Optional explicit root override (primarily for unit tests); when `None`,
     /// resolves dynamically from `crate::darwin::vpm_proc::ios_root()`.
     root_override: Option<PathBuf>,
-    cache: Mutex<HashMap<PathBuf, CacheEntry>>,
+    cache: RwLock<HashMap<PathBuf, CacheEntry>>,
 }
 
 impl NativeCfprefsdEngine {
@@ -47,7 +77,7 @@ impl NativeCfprefsdEngine {
     pub fn with_root(root: PathBuf) -> Self {
         Self {
             root_override: Some(root),
-            cache: Mutex::new(HashMap::new()),
+            cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -64,13 +94,13 @@ impl NativeCfprefsdEngine {
         }
     }
 
-    fn sanitize_domain(domain: &str) -> Option<String> {
+    fn sanitize_domain(domain: &str) -> Option<&str> {
         let trimmed = domain.trim().trim_end_matches('\0');
         if trimmed.is_empty() {
             return None;
         }
         if trimmed == "kCFPreferencesAnyApplication" || trimmed == ".GlobalPreferences" {
-            return Some(".GlobalPreferences".to_string());
+            return Some(".GlobalPreferences");
         }
         if trimmed.contains('/') || trimmed.contains("..") || trimmed.contains('\0') {
             return None;
@@ -79,7 +109,7 @@ impl NativeCfprefsdEngine {
         if stem.is_empty() {
             return None;
         }
-        Some(stem.to_string())
+        Some(stem)
     }
 
     fn normalize_host(host: Option<&str>) -> Option<&str> {
@@ -98,7 +128,7 @@ impl NativeCfprefsdEngine {
         prefs_dir: &Path,
         clean_domain: &str,
         host: Option<&str>,
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, std::fs::Metadata)> {
         let byhost_dir = prefs_dir.join("ByHost");
         if !byhost_dir.is_dir() {
             return None;
@@ -106,8 +136,10 @@ impl NativeCfprefsdEngine {
         if let Some(h) = host {
             if h != "kCFPreferencesCurrentHost" && Self::is_safe_path_component(h) {
                 let exact = byhost_dir.join(format!("{clean_domain}.{h}.plist"));
-                if exact.is_file() {
-                    return Some(exact);
+                if let Ok(meta) = std::fs::metadata(&exact) {
+                    if meta.is_file() {
+                        return Some((exact, meta));
+                    }
                 }
             }
         }
@@ -128,28 +160,31 @@ impl NativeCfprefsdEngine {
             })
             .collect();
         matches.sort();
-        matches.into_iter().next()
+        for path in matches {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                if meta.is_file() {
+                    return Some((path, meta));
+                }
+            }
+        }
+        None
     }
 
     fn preference_dirs(
-        &self,
+        root: &Path,
         user: Option<&str>,
         container: Option<&str>,
-    ) -> Option<Vec<PathBuf>> {
-        let root = self.ios_root()?;
-
+    ) -> ([PathBuf; 2], usize) {
         // Explicit container path (sandboxed app or group container).
         if let Some(c) = container.map(|s| s.trim().trim_end_matches('\0')) {
             if !c.is_empty() && !c.contains("..") {
                 let rel = c.trim_start_matches('/');
                 let direct = root.join(rel).join("Library/Preferences");
-                let mut dirs = Vec::with_capacity(2);
                 if rel.starts_with("var/") && !direct.is_dir() {
                     let private = root.join("private").join(rel).join("Library/Preferences");
-                    dirs.push(private);
+                    return ([private, direct], 2);
                 }
-                dirs.push(direct);
-                return Some(dirs);
+                return ([direct, PathBuf::new()], 1);
             }
         }
 
@@ -160,94 +195,227 @@ impl NativeCfprefsdEngine {
         let sys_dir = root.join("Library/Preferences");
         let mobile_dir = root.join("private/var/mobile/Library/Preferences");
         if is_system_user {
-            Some(vec![sys_dir, mobile_dir])
+            ([sys_dir, mobile_dir], 2)
         } else {
-            Some(vec![mobile_dir, sys_dir])
+            ([mobile_dir, sys_dir], 2)
         }
     }
 
     fn resolve_plist_path(
-        &self,
+        root: &Path,
         domain: &str,
         user: Option<&str>,
         host: Option<&str>,
         container: Option<&str>,
         for_write: bool,
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, Option<std::fs::Metadata>)> {
         let clean_domain = Self::sanitize_domain(domain)?;
-        let filename = format!("{clean_domain}.plist");
-        let prefs_dirs = self.preference_dirs(user, container)?;
+        let (dirs_arr, dir_count) = Self::preference_dirs(root, user, container);
+        let prefs_dirs = &dirs_arr[..dir_count];
         let active_host = Self::normalize_host(host);
 
         if let Some(h) = active_host {
-            for dir in &prefs_dirs {
-                if let Some(byhost) = Self::find_byhost_plist(dir, &clean_domain, Some(h)) {
-                    return Some(byhost);
+            for dir in prefs_dirs {
+                if let Some((byhost, meta)) = Self::find_byhost_plist(dir, clean_domain, Some(h)) {
+                    return Some((byhost, Some(meta)));
                 }
             }
             if for_write && h != "kCFPreferencesCurrentHost" && Self::is_safe_path_component(h) {
-                return Some(
+                return Some((
                     prefs_dirs[0]
                         .join("ByHost")
                         .join(format!("{clean_domain}.{h}.plist")),
-                );
+                    None,
+                ));
             }
         }
 
-        for dir in &prefs_dirs {
-            let candidate = dir.join(&filename);
-            if candidate.is_file() {
-                return Some(candidate);
+        let mut candidate = PathBuf::with_capacity(
+            prefs_dirs[0].as_os_str().len() + clean_domain.len() + 8,
+        );
+        for dir in prefs_dirs {
+            candidate.clear();
+            candidate.push(dir);
+            candidate.push(clean_domain);
+            let mut os = candidate.into_os_string();
+            os.push(".plist");
+            candidate = PathBuf::from(os);
+            if let Ok(meta) = std::fs::metadata(&candidate) {
+                if meta.is_file() {
+                    return Some((candidate, Some(meta)));
+                }
             }
         }
-        Some(prefs_dirs[0].join(&filename))
+        candidate.clear();
+        candidate.push(&prefs_dirs[0]);
+        candidate.push(clean_domain);
+        let mut os = candidate.into_os_string();
+        os.push(".plist");
+        Some((PathBuf::from(os), None))
     }
 
-    fn resolve_managed_path(&self, domain: &str, user: Option<&str>) -> Option<PathBuf> {
-        let root = self.ios_root()?;
+    fn resolve_managed_path(
+        root: &Path,
+        domain: &str,
+        user: Option<&str>,
+    ) -> Option<(PathBuf, std::fs::Metadata)> {
         let clean_domain = Self::sanitize_domain(domain)?;
-        let filename = format!("{clean_domain}.plist");
         let is_system_user = matches!(
             user.map(|s| s.trim_end_matches('\0')),
             Some("kCFPreferencesAnyUser" | "root")
         );
-        let candidates = if is_system_user {
-            [
-                root.join("private/var/Managed Preferences").join(&filename),
-                root.join("Library/Managed Preferences").join(&filename),
-                root.join("private/var/Managed Preferences/mobile")
-                    .join(&filename),
-                root.join("Library/Managed Preferences/mobile")
-                    .join(&filename),
-            ]
+        let roots: [&str; 2] = if is_system_user {
+            ["private/var/Managed Preferences", "Library/Managed Preferences"]
         } else {
-            [
-                root.join("private/var/Managed Preferences/mobile")
-                    .join(&filename),
-                root.join("Library/Managed Preferences/mobile")
-                    .join(&filename),
-                root.join("private/var/Managed Preferences").join(&filename),
-                root.join("Library/Managed Preferences").join(&filename),
-            ]
+            ["private/var/Managed Preferences", "Library/Managed Preferences"]
         };
-        candidates.into_iter().find(|p| p.is_file())
+        let mut buf = PathBuf::with_capacity(root.as_os_str().len() + clean_domain.len() + 48);
+        // Fast check: if neither Managed Preferences directory exists, bail out
+        // with only 2 stat calls and zero extra PathBuf allocations.
+        let mut dir_exists = [false; 2];
+        for (i, base) in roots.iter().enumerate() {
+            buf.clear();
+            buf.push(root);
+            buf.push(base);
+            dir_exists[i] = buf.is_dir();
+        }
+        if !dir_exists[0] && !dir_exists[1] {
+            return None;
+        }
+        let mut check_dir = |base: &str, sub: Option<&str>| -> Option<(PathBuf, std::fs::Metadata)> {
+            buf.clear();
+            buf.push(root);
+            buf.push(base);
+            if let Some(s) = sub {
+                buf.push(s);
+            }
+            buf.push(clean_domain);
+            buf.as_mut_os_string().push(".plist");
+            if let Ok(meta) = std::fs::metadata(&buf) {
+                if meta.is_file() {
+                    return Some((buf.clone(), meta));
+                }
+            }
+            None
+        };
+        if is_system_user {
+            for (i, base) in roots.iter().enumerate() {
+                if dir_exists[i] {
+                    if let Some(hit) = check_dir(base, None) {
+                        return Some(hit);
+                    }
+                }
+            }
+            for (i, base) in roots.iter().enumerate() {
+                if dir_exists[i] {
+                    if let Some(hit) = check_dir(base, Some("mobile")) {
+                        return Some(hit);
+                    }
+                }
+            }
+        } else {
+            for (i, base) in roots.iter().enumerate() {
+                if dir_exists[i] {
+                    if let Some(hit) = check_dir(base, Some("mobile")) {
+                        return Some(hit);
+                    }
+                }
+            }
+            for (i, base) in roots.iter().enumerate() {
+                if dir_exists[i] {
+                    if let Some(hit) = check_dir(base, None) {
+                        return Some(hit);
+                    }
+                }
+            }
+        }
+        None
     }
 
-    fn read_dict_from_disk(path: &Path) -> Option<plist::Dictionary> {
-        plist::Value::from_file(path)
+    fn read_bplist_and_dict_from_disk(
+        path: &Path,
+        keep_dict: bool,
+    ) -> Option<(Arc<[u8]>, Option<Arc<plist::Dictionary>>)> {
+        let raw = std::fs::read(path).ok()?;
+        let dict = plist::from_bytes::<plist::Value>(&raw)
             .ok()
-            .and_then(|v| v.into_dictionary())
+            .and_then(|v| v.into_dictionary())?;
+        let bplist = if raw.starts_with(b"bplist00") {
+            Arc::from(raw)
+        } else {
+            encode_dict_to_bplist(&dict)
+        };
+        let kept = keep_dict.then(|| Arc::new(dict));
+        Some((bplist, kept))
     }
 
-    fn get_or_load_dict(&self, path: &Path) -> Arc<plist::Dictionary> {
-        let meta = match std::fs::metadata(path) {
-            Ok(m) if m.is_file() => m,
+    fn get_or_load_bplist(
+        &self,
+        path: &Path,
+        pre_meta: Option<std::fs::Metadata>,
+    ) -> Option<Arc<[u8]>> {
+        let meta = match pre_meta.or_else(|| std::fs::metadata(path).ok()) {
+            Some(m) if m.is_file() => m,
             _ => {
                 // Never negative-cache missing files so plists created later by
-                // `vpm_seed` or other processes are picked up immediately. Also
-                // evict any stale entry if the file was removed from disk.
-                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                cache.remove(path);
+                // `vpm_seed` or other processes are picked up immediately.
+                let needs_remove = {
+                    let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+                    cache.contains_key(path)
+                };
+                if needs_remove {
+                    let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+                    cache.remove(path);
+                }
+                return None;
+            }
+        };
+        let modified = meta.modified().ok();
+        let len = meta.len();
+
+        {
+            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = cache.get(path) {
+                if existing.modified == modified && existing.len == len {
+                    return Some(Arc::clone(&existing.bplist));
+                }
+            }
+        }
+
+        // Perform synchronous disk read outside the global cache lock.
+        let (bplist, dict) = Self::read_bplist_and_dict_from_disk(path, false)?;
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= MAX_CACHE_ENTRIES && !cache.contains_key(path) {
+            cache.clear();
+        }
+        cache.insert(
+            path.to_path_buf(),
+            CacheEntry {
+                bplist: Arc::clone(&bplist),
+                dict,
+                modified,
+                len,
+            },
+        );
+        Some(bplist)
+    }
+
+    fn get_or_load_dict(
+        &self,
+        path: &Path,
+        pre_meta: Option<std::fs::Metadata>,
+    ) -> Arc<plist::Dictionary> {
+        let meta = match pre_meta.or_else(|| std::fs::metadata(path).ok()) {
+            Some(m) if m.is_file() => m,
+            _ => {
+                let needs_remove = {
+                    let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+                    cache.contains_key(path)
+                };
+                if needs_remove {
+                    let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+                    cache.remove(path);
+                }
                 return Arc::new(plist::Dictionary::new());
             }
         };
@@ -255,25 +423,34 @@ impl NativeCfprefsdEngine {
         let len = meta.len();
 
         {
-            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = cache.get(path) {
                 if existing.modified == modified && existing.len == len {
-                    return Arc::clone(&existing.dict);
+                    if let Some(ref d) = existing.dict {
+                        return Arc::clone(d);
+                    }
+                    // Decode from cached bplist in memory without re-reading disk.
+                    if let Ok(plist::Value::Dictionary(d)) =
+                        plist::from_bytes::<plist::Value>(&existing.bplist)
+                    {
+                        return Arc::new(d);
+                    }
                 }
             }
         }
 
-        // Perform synchronous disk read outside the global cache lock.
-        let Some(dict) = Self::read_dict_from_disk(path) else {
-            // Do not poison the cache on transient parse/read errors.
+        let Some((bplist, Some(loaded))) = Self::read_bplist_and_dict_from_disk(path, true) else {
             return Arc::new(plist::Dictionary::new());
         };
-        let loaded = Arc::new(dict);
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= MAX_CACHE_ENTRIES && !cache.contains_key(path) {
+            cache.clear();
+        }
         cache.insert(
             path.to_path_buf(),
             CacheEntry {
-                dict: Arc::clone(&loaded),
+                bplist,
+                dict: Some(Arc::clone(&loaded)),
                 modified,
                 len,
             },
@@ -281,57 +458,71 @@ impl NativeCfprefsdEngine {
         loaded
     }
 
-    fn load_read_dict(
+    fn load_read_bplist(
         &self,
+        root: &Path,
         domain: &str,
         user: Option<&str>,
         host: Option<&str>,
         container: Option<&str>,
         is_managed: bool,
-        base_override: Option<Arc<plist::Dictionary>>,
-    ) -> Arc<plist::Dictionary> {
+        base_override: Option<(Arc<[u8]>, Arc<plist::Dictionary>)>,
+    ) -> Option<Arc<[u8]>> {
         if is_managed {
-            return self
-                .resolve_managed_path(domain, user)
-                .map(|p| self.get_or_load_dict(&p))
-                .unwrap_or_else(|| Arc::new(plist::Dictionary::new()));
+            return Self::resolve_managed_path(root, domain, user)
+                .and_then(|(p, meta)| self.get_or_load_bplist(&p, Some(meta)));
         }
-
-        let base = base_override.unwrap_or_else(|| {
-            self.resolve_plist_path(domain, user, host, container, false)
-                .map(|p| self.get_or_load_dict(&p))
-                .unwrap_or_else(|| Arc::new(plist::Dictionary::new()))
-        });
 
         let active_host = Self::normalize_host(host);
         let allow_managed_overlay = container.is_none()
             && matches!(active_host, None | Some("kCFPreferencesCurrentHost"));
-        if allow_managed_overlay {
-            if let Some(managed_path) = self.resolve_managed_path(domain, user) {
-                let managed = self.get_or_load_dict(&managed_path);
-                if !managed.is_empty() {
-                    if base.is_empty() {
-                        return managed;
-                    }
-                    let mut merged = (*base).clone();
-                    for (k, v) in managed.iter() {
-                        merged.insert(k.clone(), v.clone());
-                    }
-                    return Arc::new(merged);
-                }
+        let managed_hit = if allow_managed_overlay {
+            Self::resolve_managed_path(root, domain, user)
+        } else {
+            None
+        };
+
+        // Fast path (99.9% of reads): no managed overlay -> return pre-encoded bplist directly!
+        if managed_hit.is_none() {
+            if let Some((bplist, _)) = base_override {
+                return Some(bplist);
             }
+            let (path, meta) =
+                Self::resolve_plist_path(root, domain, user, host, container, false)?;
+            return self.get_or_load_bplist(&path, meta);
         }
-        base
+
+        let (managed_path, managed_meta) = managed_hit.unwrap();
+        let managed = self.get_or_load_dict(&managed_path, Some(managed_meta));
+        let base = match base_override {
+            Some((_, d)) => d,
+            None => Self::resolve_plist_path(root, domain, user, host, container, false)
+                .map(|(p, meta)| self.get_or_load_dict(&p, meta))
+                .unwrap_or_else(|| Arc::new(plist::Dictionary::new())),
+        };
+        if managed.is_empty() {
+            return Some(encode_dict_to_bplist(&base));
+        }
+        if base.is_empty() {
+            return Some(encode_dict_to_bplist(&managed));
+        }
+        let mut merged = (*base).clone();
+        for (k, v) in managed.iter() {
+            merged.insert(k.clone(), v.clone());
+        }
+        Some(encode_dict_to_bplist(&merged))
     }
 
-    fn persist_dict(path: &Path, dict: &plist::Dictionary) -> Option<(Option<SystemTime>, u64)> {
+    fn persist_bplist(path: &Path, bplist: &[u8]) -> Option<(Option<SystemTime>, u64)> {
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            if !parent.exists() {
+                let _ = std::fs::create_dir_all(parent);
+            }
         }
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!("plist.{seq}.tmp"));
-        if plist::to_file_binary(&tmp, dict).is_ok() {
+        if std::fs::write(&tmp, bplist).is_ok() {
             if std::fs::rename(&tmp, path).is_ok() {
                 if let Ok(meta) = std::fs::metadata(path) {
                     return Some((meta.modified().ok(), meta.len()));
@@ -513,9 +704,8 @@ impl NativeCfprefsdEngine {
         Self::push_u32(out, 0); // entry count = 0
     }
 
-    fn encode_read_reply_dict(out: &mut Vec<u8>, values: &plist::Dictionary) {
-        let mut bplist = Vec::new();
-        let _ = plist::to_writer_binary(&mut bplist, &plist::Value::Dictionary(values.clone()));
+    fn encode_read_reply_bplist(out: &mut Vec<u8>, bplist: &[u8]) {
+        out.reserve(56 + bplist.len());
         Self::push_u32(out, XPC_TYPE_DICTIONARY);
         let len_pos = out.len();
         Self::push_u32(out, 0);
@@ -527,7 +717,7 @@ impl NativeCfprefsdEngine {
             Self::push_key(out, b"CFPreferencesPropertyList");
             Self::push_u32(out, XPC_TYPE_DATA);
             Self::push_u32(out, bplist.len() as u32);
-            out.extend_from_slice(&bplist);
+            out.extend_from_slice(bplist);
             while !out.len().is_multiple_of(4) {
                 out.push(0);
             }
@@ -536,30 +726,29 @@ impl NativeCfprefsdEngine {
         out[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
     }
 
-    fn parse_mutations(req: Value<'_>) -> Vec<(String, Option<plist::Value>)> {
+    fn parse_mutations_from_fields(
+        single_key: Option<&str>,
+        single_val: Option<Value<'_>>,
+        keys_val: Option<Value<'_>>,
+        vals_val: Option<Value<'_>>,
+    ) -> Vec<(String, Option<plist::Value>)> {
         let mut mutations = Vec::new();
 
         // Single key/value write (`CFPreferencesKey` + optional `CFPreferencesValue`).
-        if let Some(key_str) = XpcDecoder::dictionary_get(req, b"CFPreferencesKey")
-            .and_then(XpcDecoder::string)
-            .map(|s| s.trim_end_matches('\0').to_string())
-        {
-            if let Some(val) = XpcDecoder::dictionary_get(req, b"CFPreferencesValue") {
-                if val.kind == XPC_TYPE_NULL {
-                    mutations.push((key_str, None));
-                } else if let Some(pv) = Self::xpc_to_plist(val, 0) {
-                    mutations.push((key_str, Some(pv)));
-                }
+        if let (Some(key_str), Some(val)) = (single_key, single_val) {
+            let key_owned = key_str.trim_end_matches('\0').to_string();
+            if val.kind == XPC_TYPE_NULL {
+                mutations.push((key_owned, None));
+            } else if let Some(pv) = Self::xpc_to_plist(val, 0) {
+                mutations.push((key_owned, Some(pv)));
             }
         }
 
         // Multi-key write (`CFPreferencesKeys` + `CFPreferencesValues`).
-        if let (Some(keys_val), Some(vals_val)) = (
-            XpcDecoder::dictionary_get(req, b"CFPreferencesKeys"),
-            XpcDecoder::dictionary_get(req, b"CFPreferencesValues"),
-        ) {
+        if let (Some(keys_val), Some(vals_val)) = (keys_val, vals_val) {
             if keys_val.kind == XPC_TYPE_ARRAY && vals_val.kind == XPC_TYPE_ARRAY {
                 let n = keys_val.count.min(vals_val.count).min(MAX_BATCH_ITEMS);
+                mutations.reserve(n as usize);
                 let mut kc = 0usize;
                 let mut vc = 0usize;
                 let mut kb = 512u32;
@@ -588,49 +777,82 @@ impl NativeCfprefsdEngine {
         mutations
     }
 
-    fn apply_mutations(&self, req: Value<'_>, path: &Path) -> Option<Arc<plist::Dictionary>> {
-        let mutations = Self::parse_mutations(req);
+    fn apply_mutations(
+        &self,
+        mutations: Vec<(String, Option<plist::Value>)>,
+        path: &Path,
+        pre_meta: Option<std::fs::Metadata>,
+    ) -> Option<(Arc<[u8]>, Arc<plist::Dictionary>)> {
         if mutations.is_empty() {
             return None;
         }
+        let existed_on_disk = pre_meta.is_some();
         // Load base dictionary outside the global lock on cache miss.
-        let base = self.get_or_load_dict(path);
-        let snapshot = {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let base = self.get_or_load_dict(path, pre_meta);
+        let (snapshot_bplist, snapshot_dict, changed) = {
+            let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
             let entry = cache
                 .entry(path.to_path_buf())
                 .or_insert_with(|| CacheEntry {
-                    dict: Arc::clone(&base),
+                    bplist: encode_dict_to_bplist(&base),
+                    dict: Some(Arc::clone(&base)),
                     modified: None,
                     len: 0,
                 });
-            let dict = Arc::make_mut(&mut entry.dict);
-            for (k, v) in mutations {
+            let dict_arc = entry.dict.get_or_insert_with(|| Arc::clone(&base));
+            let mut changed = !existed_on_disk;
+            for (k, v) in &mutations {
                 match v {
                     Some(pv) => {
-                        dict.insert(k, pv);
+                        if dict_arc.get(k) != Some(pv) {
+                            changed = true;
+                            break;
+                        }
                     }
                     None => {
-                        dict.remove(&k);
+                        if dict_arc.contains_key(k) {
+                            changed = true;
+                            break;
+                        }
                     }
                 }
             }
-            Arc::clone(&entry.dict)
+            if changed {
+                let dict = Arc::make_mut(dict_arc);
+                for (k, v) in mutations {
+                    match v {
+                        Some(pv) => {
+                            dict.insert(k, pv);
+                        }
+                        None => {
+                            dict.remove(&k);
+                        }
+                    }
+                }
+                entry.bplist = encode_dict_to_bplist(dict);
+            }
+            (
+                Arc::clone(&entry.bplist),
+                Arc::clone(entry.dict.as_ref().unwrap()),
+                changed,
+            )
         };
-        // Persist serialized plist to disk outside the global lock.
-        if let Some((modified, len)) = Self::persist_dict(path, &snapshot) {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = cache.get_mut(path) {
-                if Arc::ptr_eq(&entry.dict, &snapshot) {
-                    entry.modified = modified;
-                    entry.len = len;
+        // Persist serialized plist to disk outside the global lock only when content changed.
+        if changed {
+            if let Some((modified, len)) = Self::persist_bplist(path, &snapshot_bplist) {
+                let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = cache.get_mut(path) {
+                    if Arc::ptr_eq(&entry.bplist, &snapshot_bplist) {
+                        entry.modified = modified;
+                        entry.len = len;
+                    }
                 }
             }
         }
-        Some(snapshot)
+        Some((snapshot_bplist, snapshot_dict))
     }
 
-    fn execute_single_op(&self, req: Value<'_>, out: &mut Vec<u8>, depth: u32) {
+    fn execute_single_op(&self, root_dir: Option<&Path>, req: Value<'_>, out: &mut Vec<u8>, depth: u32) {
         if depth > MAX_BATCH_RECURSION_DEPTH {
             Self::encode_empty_xpc_dict(out);
             return;
@@ -643,49 +865,94 @@ impl NativeCfprefsdEngine {
             Self::encode_empty_xpc_dict(out);
             return;
         }
-        let op = XpcDecoder::dictionary_get(req, b"CFPreferencesOperation")
-            .and_then(XpcDecoder::integer)
-            .unwrap_or(0);
-        let domain = XpcDecoder::dictionary_get(req, b"CFPreferencesDomain")
-            .and_then(XpcDecoder::string);
-        let user = XpcDecoder::dictionary_get(req, b"CFPreferencesUser")
-            .and_then(XpcDecoder::string);
-        let host = XpcDecoder::dictionary_get(req, b"CFPreferencesHostName")
-            .and_then(XpcDecoder::string);
-        let container = XpcDecoder::dictionary_get(req, b"CFPreferencesContainer")
-            .and_then(XpcDecoder::string);
-        let is_managed = XpcDecoder::dictionary_get(req, b"CFPreferencesIsManaged")
-            .and_then(XpcDecoder::bool_val)
-            .unwrap_or(false);
+
+        // Single-pass extraction of all CFPreferences fields.
+        let mut op: u64 = 0;
+        let mut domain: Option<&str> = None;
+        let mut user: Option<&str> = None;
+        let mut host: Option<&str> = None;
+        let mut container: Option<&str> = None;
+        let mut is_managed = false;
+        let mut single_key: Option<&str> = None;
+        let mut single_val: Option<Value<'_>> = None;
+        let mut keys_val: Option<Value<'_>> = None;
+        let mut vals_val: Option<Value<'_>> = None;
+        let mut batch_val: Option<Value<'_>> = None;
+
+        XpcDecoder::dictionary_for_each(req, |k, v| match k {
+            b"CFPreferencesOperation" => {
+                if let Some(n) = XpcDecoder::integer(v) {
+                    op = n;
+                }
+            }
+            b"CFPreferencesDomain" => domain = XpcDecoder::string(v),
+            b"CFPreferencesUser" => user = XpcDecoder::string(v),
+            b"CFPreferencesHostName" => host = XpcDecoder::string(v),
+            b"CFPreferencesContainer" => container = XpcDecoder::string(v),
+            b"CFPreferencesIsManaged" => {
+                if let Some(b) = XpcDecoder::bool_val(v) {
+                    is_managed = b;
+                }
+            }
+            b"CFPreferencesKey" => single_key = XpcDecoder::string(v),
+            b"CFPreferencesValue" => single_val = Some(v),
+            b"CFPreferencesKeys" => keys_val = Some(v),
+            b"CFPreferencesValues" => vals_val = Some(v),
+            b"CFPreferencesMessages" => batch_val = Some(v),
+            _ => {}
+        });
+
+        let has_mutation_fields =
+            (single_key.is_some() && single_val.is_some()) || (keys_val.is_some() && vals_val.is_some());
 
         match op {
             1 | 7 => {
-                if let Some(d) = domain {
-                    let mutated = if !is_managed {
-                        self.resolve_plist_path(d, user, host, container, true)
-                            .and_then(|p| self.apply_mutations(req, &p))
+                if let (Some(root), Some(d)) = (root_dir, domain) {
+                    let mutated = if !is_managed && has_mutation_fields {
+                        let mutations = Self::parse_mutations_from_fields(
+                            single_key, single_val, keys_val, vals_val,
+                        );
+                        if !mutations.is_empty() {
+                            Self::resolve_plist_path(root, d, user, host, container, true)
+                                .and_then(|(p, meta)| self.apply_mutations(mutations, &p, meta))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
-                    let dict = self.load_read_dict(d, user, host, container, is_managed, mutated);
-                    Self::encode_read_reply_dict(out, &dict);
+                    if let Some(bplist) =
+                        self.load_read_bplist(root, d, user, host, container, is_managed, mutated)
+                    {
+                        Self::encode_read_reply_bplist(out, &bplist);
+                    } else {
+                        Self::encode_read_reply_bplist(out, empty_bplist());
+                    }
                 } else {
-                    let empty = plist::Dictionary::new();
-                    Self::encode_read_reply_dict(out, &empty);
+                    Self::encode_read_reply_bplist(out, empty_bplist());
                 }
             }
             2 => {
-                if let Some(path) =
-                    domain.and_then(|d| self.resolve_plist_path(d, user, host, container, true))
-                {
-                    let _ = self.apply_mutations(req, &path);
+                if has_mutation_fields {
+                    if let (Some(root), Some(d)) = (root_dir, domain) {
+                        let mutations = Self::parse_mutations_from_fields(
+                            single_key, single_val, keys_val, vals_val,
+                        );
+                        if !mutations.is_empty() {
+                            if let Some((path, meta)) =
+                                Self::resolve_plist_path(root, d, user, host, container, true)
+                            {
+                                let _ = self.apply_mutations(mutations, &path, meta);
+                            }
+                        }
+                    }
                 }
                 Self::encode_empty_xpc_dict(out);
             }
             4 => {
                 // List domains in mobile Preferences directory.
                 let mut domains: Vec<String> = Vec::new();
-                if let Some(root) = self.ios_root() {
+                if let Some(root) = root_dir {
                     let prefs_dir = root.join("private/var/mobile/Library/Preferences");
                     if let Ok(rd) = std::fs::read_dir(prefs_dir) {
                         for entry in rd.flatten() {
@@ -713,9 +980,10 @@ impl NativeCfprefsdEngine {
             5 => {
                 // Batch of sub-requests in `CFPreferencesMessages`.
                 if depth < MAX_BATCH_RECURSION_DEPTH {
-                    if let Some(batch) = XpcDecoder::dictionary_get(req, b"CFPreferencesMessages") {
+                    if let Some(batch) = batch_val {
                         if batch.kind == XPC_TYPE_ARRAY {
                             let count = batch.count.min(MAX_BATCH_ITEMS);
+                            out.reserve(64 + (count as usize) * 256);
                             Self::push_u32(out, XPC_TYPE_DICTIONARY);
                             let outer_len_pos = out.len();
                             Self::push_u32(out, 0);
@@ -730,12 +998,11 @@ impl NativeCfprefsdEngine {
                             Self::push_u32(out, count);
 
                             let mut cursor = 0usize;
-                            let mut budget = 1024u32;
                             for _ in 0..count {
                                 if let Some(sub) =
-                                    XpcDecoder::parse_value(batch.body, &mut cursor, 0, &mut budget)
+                                    XpcDecoder::parse_value_shallow(batch.body, &mut cursor)
                                 {
-                                    self.execute_single_op(sub, out, depth + 1);
+                                    self.execute_single_op(root_dir, sub, out, depth + 1);
                                 } else {
                                     Self::push_u32(out, XPC_TYPE_NULL);
                                 }
@@ -762,11 +1029,12 @@ impl NativeCfprefsdEngine {
     /// buffer when `reply_port != 0`.
     pub fn handle_message(&self, payload: Option<&[u8]>, reply_port: u32) -> Option<Vec<u8>> {
         let root = payload.and_then(XpcDecoder::parse_root);
+        let root_dir = self.ios_root();
         if reply_port == 0 {
             // Even fire-and-forget writes should be applied to the cache/disk.
             if let Some(r) = root {
                 let mut discard = Vec::new();
-                self.execute_single_op(r, &mut discard, 0);
+                self.execute_single_op(root_dir.as_deref(), r, &mut discard, 0);
             }
             return None;
         }
@@ -784,7 +1052,7 @@ impl NativeCfprefsdEngine {
         Self::push_u32(&mut msg, XPC_VERSION);
 
         if let Some(r) = root {
-            self.execute_single_op(r, &mut msg, 0);
+            self.execute_single_op(root_dir.as_deref(), r, &mut msg, 0);
         } else {
             Self::encode_empty_xpc_dict(&mut msg);
         }
