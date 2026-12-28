@@ -1,4 +1,5 @@
 import { curves } from '@kit.ArkUI';
+import { FpsOverlayHud } from './FpsOverlayHud';
 
 @Component
 export struct AssistiveTouchOverlay {
@@ -12,6 +13,8 @@ export struct AssistiveTouchOverlay {
   onDispatchButtonState: (usagePage: number, usage: number, down: boolean) => void = () => {};
   onOpenInstaller: () => void = () => {};
   onHaptic: (strong: boolean) => void = () => {};
+  onSamplePerf: () => string = () => '';
+  onSampleStatus: () => string = () => '';
 
   @State private menuOpen: boolean = false;
   @State private ballIdle: boolean = true;
@@ -19,6 +22,7 @@ export struct AssistiveTouchOverlay {
   @State private ballX: number = -1;
   @State private ballY: number = 420;
   @State private muted: boolean = false;
+  @State private fpsHudEnabled: boolean = false;
 
   private dragStartX: number = 0;
   private dragStartY: number = 0;
@@ -173,16 +177,16 @@ export struct AssistiveTouchOverlay {
   }
 
   @Builder
-  private menuCell(symbolRes: Resource, label: string, onTap: () => void, autoClose: boolean = true) {
+  private menuCell(symbolRes: Resource, label: string, onTap: () => void, autoClose: boolean = true, active: boolean = false) {
     Column({ space: 7 }) {
       SymbolGlyph(symbolRes)
         .fontSize(31)
-        .fontColor(['#F2F2F7'])
+        .fontColor([active ? '#34D399' : '#F2F2F7'])
         .fontWeight(FontWeight.Regular)
       Text(label)
         .fontSize(12.5)
         .lineHeight(16)
-        .fontColor('#EBEBF0')
+        .fontColor(active ? '#6EE7B7' : '#EBEBF0')
         .textAlign(TextAlign.Center)
         .maxLines(2)
     }
@@ -207,6 +211,15 @@ export struct AssistiveTouchOverlay {
 
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
+      if (this.fpsHudEnabled) {
+        FpsOverlayHud({
+          hostViewportW: this.hostViewportW,
+          hostViewportH: this.hostViewportH,
+          onSamplePerf: () => this.onSamplePerf(),
+          onSampleStatus: () => this.onSampleStatus(),
+        })
+      }
+
       // Transparent full-screen dismiss layer when expanded (keeps wallpaper vivid)
       if (this.menuOpen) {
         Column()
@@ -244,16 +257,16 @@ export struct AssistiveTouchOverlay {
         .opacity(this.menuOpen ? 0 : 1)
         .hitTestBehavior(this.menuOpen ? HitTestMode.None : HitTestMode.Default)
 
-        // Expanded 7-item symmetric perimeter menu (empty center, no Lock Screen)
+        // Expanded 8-item symmetric perimeter menu (empty center)
         Column({ space: 10 }) {
-          // Top row: 通知中心 · (empty) · 控制中心
+          // Top row: 通知中心 · 帧率显示 · 控制中心
           Row() {
             this.menuCell($r('sys.symbol.bell_fill'), '通知\n中心', () => {
               this.onDispatchSwipe(0.28, 0.02, 0.28, 0.68, 200);
             })
-            Column()
-              .layoutWeight(1)
-              .height(78)
+            this.menuCell($r('sys.symbol.average_speed'), this.fpsHudEnabled ? '关闭\n帧率' : '帧率\n显示', () => {
+              this.fpsHudEnabled = !this.fpsHudEnabled;
+            }, true, this.fpsHudEnabled)
             this.menuCell($r('sys.symbol.slider_horizontal_2'), '控制\n中心', () => {
               if (this.isWatchMode) {
                 this.onDispatchButtonTap(0x0C, 0x30, 60);

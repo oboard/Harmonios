@@ -109,6 +109,7 @@ export interface RuntimeExports {
   dispatchIosSimulatorOrientation?: (orientation: number, timeNs?: number) => boolean;
   dispatchIosSimulatorMotion?: (ax: number, ay: number, az: number, gx: number, gy: number, gz: number, timeNs?: number) => boolean;
   getIosSimulatorStatus?: () => string;
+  getIosSimulatorPerfSnapshot?: () => string;
   attachIosSimulatorAppWindow?: (pid: number, sessionHandle: number, bundleId?: string) => boolean;
   detachIosSimulatorAppWindow?: (pid: number) => boolean;
   createProjectedWindow?: (id: string, width: number, height: number, pixelRatio: number) => number;

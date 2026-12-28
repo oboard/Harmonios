@@ -2044,6 +2044,20 @@ struct SimulatorRunner {
           onHaptic: (strong: boolean) => {
             this.triggerHaptic(strong);
           },
+          onSamplePerf: () => {
+            try {
+              return this.runtime?.getIosSimulatorPerfSnapshot?.() ?? '';
+            } catch (_) {
+              return '';
+            }
+          },
+          onSampleStatus: () => {
+            try {
+              return this.runtime?.getIosSimulatorStatus?.() ?? '';
+            } catch (_) {
+              return '';
+            }
+          },
         })
       }
 

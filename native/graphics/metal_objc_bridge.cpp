@@ -94,6 +94,11 @@ static std::atomic<uint64_t> g_bbEndUs {0};
 static std::atomic<uint64_t> g_bbCommitUs {0};
 static std::atomic<uint64_t> g_bbSetUs {0};
 static std::atomic<uint64_t> g_bbResUs {0};
+// Monotonic non-destructive GPU totals for the live FPS/Perf HUD overlay.
+static std::atomic<uint64_t> g_hudGpuCommits {0};
+static std::atomic<uint64_t> g_hudGpuPasses {0};
+static std::atomic<uint64_t> g_hudGpuDraws {0};
+static std::atomic<uint64_t> g_hudGpuWorkUs {0};
 
 struct ScopedBbTimer {
     std::atomic<uint64_t> *target = nullptr;
@@ -111,6 +116,7 @@ struct ScopedBbTimer {
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - t0).count());
             target->fetch_add(us, std::memory_order_relaxed);
+            g_hudGpuWorkUs.fetch_add(us, std::memory_order_relaxed);
         }
     }
 };
@@ -2252,15 +2258,19 @@ GpuPidSlot *SlotForGpuPid(uint32_t pid) {
 }
 
 void RecordGpuPidCommit(uint32_t pid) {
+    g_hudGpuCommits.fetch_add(1, std::memory_order_relaxed);
     if (auto *s = SlotForGpuPid(pid)) s->commits.fetch_add(1, std::memory_order_relaxed);
 }
 void RecordGpuPidPass(uint32_t pid) {
+    g_hudGpuPasses.fetch_add(1, std::memory_order_relaxed);
     if (auto *s = SlotForGpuPid(pid)) s->passes.fetch_add(1, std::memory_order_relaxed);
 }
 void RecordGpuPidDraw(uint32_t pid) {
+    g_hudGpuDraws.fetch_add(1, std::memory_order_relaxed);
     if (auto *s = SlotForGpuPid(pid)) s->draws.fetch_add(1, std::memory_order_relaxed);
 }
 void RecordGpuPidWaitUs(uint32_t pid, uint64_t us) {
+    g_hudGpuWorkUs.fetch_add(us, std::memory_order_relaxed);
     if (auto *s = SlotForGpuPid(pid)) s->waitUs.fetch_add(us, std::memory_order_relaxed);
 }
 
@@ -3767,6 +3777,15 @@ int hm_ca_renderer_readback_texture_strided(void *tex, uint8_t *out, size_t outL
 }
 void hm_ca_renderer_release_texture(void *tex) {
     if (tex) MsgVoid(tex, "release");
+}
+
+extern "C" void hm_metal_objc_gpu_hud_totals(
+    uint64_t *outCommits, uint64_t *outPasses, uint64_t *outDraws, uint64_t *outWorkUs)
+{
+    if (outCommits) *outCommits = g_hudGpuCommits.load(std::memory_order_relaxed);
+    if (outPasses) *outPasses = g_hudGpuPasses.load(std::memory_order_relaxed);
+    if (outDraws) *outDraws = g_hudGpuDraws.load(std::memory_order_relaxed);
+    if (outWorkUs) *outWorkUs = g_hudGpuWorkUs.load(std::memory_order_relaxed);
 }
 
 void hm_metal_objc_gpu_pid_stats_delta(char *buf, size_t cap) {

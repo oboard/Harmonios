@@ -24,8 +24,8 @@
 - **排坑记录**：
   - 在 `FpsOverlayHud.ets` 中引入 `@kit.PerformanceAnalysisKit` 的 `hidebug` 会触发 HarmonyOS `NativeModuleManager` 模块名冲突（`[NMM:1466] app module: Name mismatch: default/harmonios != hidebug`），导致 `loadRuntime()` 丢失 `attachRenderSurface`。改由原生 C++ 后台线程 `dlopen("libohhidebug.so")` 调用 `OH_HiDebug_*` 后彻底避免冲突。
   - ArkUI `@Builder` 按值传入原始类型参数不会随 `@State` 更新重绘、`ForEach` 仅用索引做 key 也不会重绘变化的元素，导致 `CPU/GPU` 冻结在首次 `0%` 且柱图不更新；将三列指标内联到 `build()` 并将 `ForEach` key 改为 `` `${idx}_${sample}` `` 后恢复实时刷新。
-- **真机验证（`MRT-AL10` / `iPhone19,4` / `harmonios payloadSha256: 1c2224fa6d7e5c60` / `hmruntime payloadSha256: 178d75865511ef23`）**：
-  - 冷启 `BOOT_READY 36.6s`，开启浮窗后右上角紧凑显示 `66/120`、`P95 18.0MS`、实时柱图、`TEMP 32.0C`、`CPU 80%`（`2.0/1.2` GHz）、`GPU 90%`（`507M`）、`MEM 83%`（`9.4G`），体积紧凑且全部指标实时跳动。
+- **真机验证（`MRT-AL10` / `iPhone19,4` / `harmonios payloadSha256: 9f00c6141fea8da2` / `hmruntime payloadSha256: 339f0192ea67986b`）**：
+  - 冷启 `BOOT_READY 23.2s`（`frames=42`），开启浮窗后右上角紧凑显示 `27/120`、`P95 73.0MS`、`VK P50 31.9 · 125D`、实时柱图、`TEMP 29.0C`、`CPU 94%`（`2.0/1.2` GHz）、`GPU 62%`（`1008M`）、`MEM 93%` 双段运存条（左侧亮青色 `2.3G` 果易通 `PSS` 占用 + 底层红色至 `93%` 的整机 `10.5G` 总占用），全部指标实时跳动。
 
 ### 2026-12-28 `iPhone Duo` (`iPhone19,4` / `24C69`) 状态栏圆环、搜索按钮、90° 展开旋转与短边控制器真机验证
 

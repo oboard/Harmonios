@@ -1652,6 +1652,11 @@ napi_value GetIosSimulatorStatus(napi_env env, napi_callback_info)
     return Text(env, hm_ios_simulator_status_json());
 }
 
+napi_value GetIosSimulatorPerfSnapshot(napi_env env, napi_callback_info)
+{
+    return Text(env, hm_ios_simulator_perf_json());
+}
+
 napi_value GetIosSimulatorBrightness(napi_env env, napi_callback_info)
 {
     uint64_t seq = 0;
@@ -2130,6 +2135,7 @@ napi_value Init(napi_env env, napi_value exports)
         {"dispatchIosSimulatorOrientation",nullptr,DispatchIosSimulatorOrientation,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"dispatchIosSimulatorMotion",nullptr,DispatchIosSimulatorMotion,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"getIosSimulatorStatus",nullptr,GetIosSimulatorStatus,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"getIosSimulatorPerfSnapshot",nullptr,GetIosSimulatorPerfSnapshot,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"getIosSimulatorBrightness",nullptr,GetIosSimulatorBrightness,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"setIosSimulatorMicPermission",nullptr,SetIosSimulatorMicPermission,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"setIosSimulatorCameraPermission",nullptr,SetIosSimulatorCameraPermission,nullptr,nullptr,nullptr,napi_default,nullptr},
