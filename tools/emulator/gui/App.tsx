@@ -396,7 +396,7 @@ function InspectorRow(props: {
         gap: 10,
       }}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
         {props.icon && <Icon name={props.icon} size={14} tint={colors.muted} />}
         <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.text }}>
           {props.label}
@@ -2308,12 +2308,17 @@ export function App() {
       {/* CREATE SIMULATOR DIALOG (nsh/base Dialog + GInput + GSelect + GButton) */}
       <Dialog
         open={showCreateDialog()}
-        onClose={() => showCreateDialog.set(false)}
+        animation="fade"
+        onCancel={() => showCreateDialog.set(false)}
+        onOpenChange={(e) => {
+          if (!e.open) showCreateDialog.set(false);
+        }}
+        backdropStyle={{ backgroundColor: colors.scrim }}
+        style={{ margin: "auto", width: 500, maxWidth: "90%" }}
         accessibilityLabel="New Simulator"
       >
         <View
           style={{
-            width: 420,
             backgroundColor: colors.surface,
             borderRadius: 16,
             borderCurve: "continuous",
@@ -2392,12 +2397,17 @@ export function App() {
       {/* RENAME DIALOG */}
       <Dialog
         open={showRenameDialog()}
-        onClose={() => showRenameDialog.set(false)}
+        animation="fade"
+        onCancel={() => showRenameDialog.set(false)}
+        onOpenChange={(e) => {
+          if (!e.open) showRenameDialog.set(false);
+        }}
+        backdropStyle={{ backgroundColor: colors.scrim }}
+        style={{ margin: "auto", width: 360, maxWidth: "90%" }}
         accessibilityLabel="Rename Simulator"
       >
         <View
           style={{
-            width: 340,
             backgroundColor: colors.surface,
             borderRadius: 16,
             borderCurve: "continuous",
@@ -2435,13 +2445,18 @@ export function App() {
       {/* RESET ALERT DIALOG */}
       <Dialog
         open={showResetDialog()}
-        onClose={() => showResetDialog.set(false)}
+        animation="fade"
+        onCancel={() => showResetDialog.set(false)}
+        onOpenChange={(e) => {
+          if (!e.open) showResetDialog.set(false);
+        }}
+        backdropStyle={{ backgroundColor: colors.scrim }}
+        style={{ margin: "auto", width: 380, maxWidth: "90%" }}
         role="alertdialog"
         accessibilityLabel="Reset Content and Settings"
       >
         <View
           style={{
-            width: 360,
             backgroundColor: colors.surface,
             borderRadius: 16,
             borderCurve: "continuous",
@@ -2477,13 +2492,18 @@ export function App() {
       {/* REMOVE ALERT DIALOG */}
       <Dialog
         open={showRemoveDialog()}
-        onClose={() => showRemoveDialog.set(false)}
+        animation="fade"
+        onCancel={() => showRemoveDialog.set(false)}
+        onOpenChange={(e) => {
+          if (!e.open) showRemoveDialog.set(false);
+        }}
+        backdropStyle={{ backgroundColor: colors.scrim }}
+        style={{ margin: "auto", width: 360, maxWidth: "90%" }}
         role="alertdialog"
         accessibilityLabel="Remove Simulator"
       >
         <View
           style={{
-            width: 340,
             backgroundColor: colors.surface,
             borderRadius: 16,
             borderCurve: "continuous",
@@ -2519,7 +2539,13 @@ export function App() {
       {/* IPSW RUNTIME INSTALLER DIALOG */}
       <Dialog
         open={showRuntimeDialog()}
-        onClose={() => showRuntimeDialog.set(false)}
+        animation="fade"
+        onCancel={() => showRuntimeDialog.set(false)}
+        onOpenChange={(e) => {
+          if (!e.open) showRuntimeDialog.set(false);
+        }}
+        backdropStyle={{ backgroundColor: colors.scrim }}
+        style={{ margin: "auto", width: 540, maxWidth: "92%" }}
         accessibilityLabel="IPSW Runtime Installer"
       >
         {() => {
@@ -2528,7 +2554,6 @@ export function App() {
           return (
             <View
               style={{
-                width: 520,
                 backgroundColor: colors.surface,
                 borderRadius: 16,
                 borderCurve: "continuous",
