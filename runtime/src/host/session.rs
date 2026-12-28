@@ -322,7 +322,6 @@ impl EmulatorSession {
             inner.last_touch = Some((x2, y2));
         }
         self.append_log(format!("HID swipe ({x1},{y1})->({x2},{y2}) {duration_ms}ms"));
-        self.render_frame();
     }
 
     pub fn handle_key(&self, key: &str) {
@@ -330,7 +329,6 @@ impl EmulatorSession {
             inner.last_event = format!("Key: {key}");
         }
         self.append_log(format!("HID key: {key}"));
-        self.render_frame();
     }
 
     pub fn handle_text(&self, text: &str) {
@@ -338,7 +336,6 @@ impl EmulatorSession {
             inner.last_event = format!("Text: {text}");
         }
         self.append_log(format!("HID text: {text}"));
-        self.render_frame();
     }
 
     fn record_touch(&self, kind: &str, x: i32, y: i32) {
@@ -347,7 +344,6 @@ impl EmulatorSession {
             inner.last_touch = Some((x, y));
         }
         self.append_log(format!("HID {kind} ({x},{y})"));
-        self.render_frame();
     }
 
     pub fn snapshot(&self) -> SessionSnapshot {
@@ -418,6 +414,14 @@ impl EmulatorSession {
 
     pub fn render_frame(&self) {
         let Ok(inner) = self.inner.lock() else { return };
+        // Never overwrite real live guest frames (or active boot) with the
+        // synthetic placeholder framebuffer.
+        if inner.booting
+            || inner.status.eq_ignore_ascii_case("presenting")
+            || inner.status.to_ascii_lowercase().contains("live")
+        {
+            return;
+        }
         let Ok(mut fb) = self.mirror.frame().lock() else { return };
         let (lw, lh) = inner.profile.logical_dimensions_with_posture(inner.duo_unfolded);
         let w = fb.width as i32;
