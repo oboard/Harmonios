@@ -418,6 +418,7 @@ fn run_inproc(options: &Options) -> Result<bool, String> {
     harmonios_runtime::iosurface::set_shared_fd_dir(&surfaces_dir.to_string_lossy());
     if let Some(writable_root) = options.rootfs.first() {
         harmonios_runtime::darwin::vpm_proc::seed_simulator_boot_preferences(writable_root);
+        seed_mobileactivation_data_ark(writable_root);
     }
     let sys_root = options
         .rootfs
@@ -657,6 +658,7 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
     let _ = std::fs::remove_file(&hub_sock);
     if let Some(writable_root) = options.rootfs.first() {
         harmonios_runtime::darwin::vpm_proc::seed_simulator_boot_preferences(writable_root);
+        seed_mobileactivation_data_ark(writable_root);
     }
     let sys_root = options
         .rootfs
@@ -710,11 +712,15 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
     if let Some(var_root) = options.rootfs.first() {
         let xpc_dir = var_root.join("System/Library/xpc");
         let dst_plist = xpc_dir.join("launchd.plist");
-        if !dst_plist.is_file() {
-            if let Some(src_plist) = find_in_overlays("/System/Library/xpc/launchd.plist") {
-                let _ = std::fs::create_dir_all(&xpc_dir);
-                let _ = std::fs::copy(&src_plist, &dst_plist);
-            }
+        if let Some(src_plist) = options
+            .rootfs
+            .iter()
+            .skip(1)
+            .map(|r| r.join("System/Library/xpc/launchd.plist"))
+            .find(|p| p.is_file())
+        {
+            let _ = std::fs::create_dir_all(&xpc_dir);
+            let _ = std::fs::copy(&src_plist, &dst_plist);
         }
         let caches_dir = var_root.join("System/Library/Caches/harmonios");
         let _ = std::fs::create_dir_all(&caches_dir);
@@ -744,6 +750,8 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                 {"guestPath": "/System/Library/PrivateFrameworks/UserNotificationsCore.framework/Support/usernotificationsd"},
                 {"guestPath": "/usr/libexec/profiled"},
                 {"guestPath": "/usr/libexec/MobileGestaltHelper"},
+                {"guestPath": "/usr/libexec/mobileactivationd"},
+                {"guestPath": "/usr/libexec/splashboardd"},
                 {"guestPath": "/usr/libexec/backboardd"},
                 {"guestPath": "/System/Library/CoreServices/SpringBoard.app/SpringBoard"},
             ]
@@ -1048,6 +1056,30 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
             Some("com.apple.mobilegestalt.xpc.exec"),
         ),
         (
+            "mobileactivationd",
+            "/usr/libexec/mobileactivationd",
+            928u32,
+            Some("com.apple.mobileactivationd"),
+        ),
+        (
+            "mobileactivationd-exec",
+            "/usr/libexec/mobileactivationd",
+            929u32,
+            Some("com.apple.mobileactivationd.exec"),
+        ),
+        (
+            "splashboardd",
+            "/usr/libexec/splashboardd",
+            930u32,
+            Some("com.apple.splashboard"),
+        ),
+        (
+            "splashboardd-exec",
+            "/usr/libexec/splashboardd",
+            931u32,
+            Some("com.apple.splashboard.exec"),
+        ),
+        (
             "backboardd",
             "/usr/libexec/backboardd",
             2u32,
@@ -1309,7 +1341,8 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
                     && (run_guest_path == "/usr/libexec/lsd"
                         || run_guest_path.contains("SpringBoard")
                         || run_guest_path.contains("backboardd")
-                        || run_guest_path.contains("containermanagerd"))
+                        || run_guest_path.contains("containermanagerd")
+                        || run_guest_path.contains("mobileactivationd"))
                 {
                     if !run_envp.iter().any(|e| e.starts_with("OS_ACTIVITY_DT_MODE=")) {
                         run_envp.push("OS_ACTIVITY_DT_MODE=1".to_string());
@@ -1538,6 +1571,50 @@ fn print_human(outcome: &Outcome, image: &Image, backend: &Backend) {
     }
 }
 
+fn seed_mobileactivation_data_ark(var_root: &std::path::Path) {
+    let sys_dir = var_root.join("private/var/containers/Data/System");
+    let Ok(entries) = std::fs::read_dir(&sys_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let meta = dir.join(".com.apple.mobile_container_manager.metadata.plist");
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&meta) else {
+            continue;
+        };
+        if !bytes
+            .windows(b"com.apple.mobileactivationd".len())
+            .any(|w| w == b"com.apple.mobileactivationd")
+        {
+            continue;
+        }
+        let ark = dir.join("Library/internal/data_ark.plist");
+        let _ = std::fs::create_dir_all(ark.parent().unwrap());
+        for (key, typ, val) in [
+            ("-PreSydroDataMigrationCompleted", "bool", "true"),
+            ("-DataMigrationCompleted", "bool", "true"),
+            ("-ActivationState", "string", "Activated"),
+        ] {
+            let _ = std::process::Command::new("/usr/libexec/PlistBuddy")
+                .args(["-c", &format!("Delete :{key}")])
+                .arg(&ark)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let _ = std::process::Command::new("/usr/libexec/PlistBuddy")
+                .args(["-c", &format!("Add :{key} {typ} {val}")])
+                .arg(&ark)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        eprintln!("[vpm] seeded mobileactivationd data_ark.plist at {}", ark.display());
+    }
+}
+
 fn read_identity_panel(root: &std::path::Path) -> Option<(u32, u32, u32)> {
     let text = std::fs::read_to_string(root.join("System/Library/Caches/harmonios/identity")).ok()?;
     let mut w = 0u32;
@@ -1670,9 +1747,19 @@ fn run_vpm_worker(worker_name: &str, options: &Options) -> Result<bool, String> 
     if !is_backboardd {
         let ws_wait = std::time::Instant::now();
         while ws_wait.elapsed() < std::time::Duration::from_secs(60) {
-            if let Ok(Some(_)) = client.lookup_service("svc_owner:com.apple.backboard.watchdog") {
+            let bb_ok = client
+                .lookup_service("svc_owner:com.apple.backboard.watchdog")
+                .ok()
+                .flatten()
+                .is_some();
+            let rb_ok = client
+                .lookup_service("svc_owner:com.apple.runningboard")
+                .ok()
+                .flatten()
+                .is_some();
+            if bb_ok && rb_ok {
                 eprintln!(
-                    "[exec {worker_name}] backboard.watchdog ready after {}ms",
+                    "[exec {worker_name}] backboard.watchdog + runningboard ready after {}ms",
                     ws_wait.elapsed().as_millis()
                 );
                 std::thread::sleep(std::time::Duration::from_millis(200));

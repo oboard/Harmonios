@@ -242,6 +242,14 @@ impl Backend {
                             "com.apple.mobilegestalt.xpc",
                             "/usr/libexec/MobileGestaltHelper",
                         ),
+                        (
+                            "com.apple.mobileactivationd",
+                            "/usr/libexec/mobileactivationd",
+                        ),
+                        (
+                            "com.apple.splashboard",
+                            "/usr/libexec/splashboardd",
+                        ),
                         ("com.apple.backboardd", "/usr/libexec/backboardd"),
                         (
                             "com.apple.SpringBoard",

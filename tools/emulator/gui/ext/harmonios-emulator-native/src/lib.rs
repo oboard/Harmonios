@@ -2024,8 +2024,6 @@ end try"#;
         .env("HM_HUB_SOCK", ipc_dir.join("hub.sock"))
         .env("HM_NATIVE_TIER1", "1")
         .env("HM_NATIVE_CONTAINERMANAGERD", "0")
-        .env("HM_NATIVE_MOBILEGESTALT", "1")
-        .env("HM_TEST_REARM_MP", "1")
         .env("HM_PROBE_4CC664", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
