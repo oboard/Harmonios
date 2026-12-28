@@ -1002,7 +1002,15 @@ impl<T: Clone> SurfaceTextures<T> {
         if size != extent {
             return None;
         }
-        let xr = matches!(format, PixelFormat::RGB10A82PXR10 | PixelFormat::BGR10XR);
+        let xr = matches!(
+            format,
+            PixelFormat::RGB10A82PXR10
+                | PixelFormat::RGB10A82PXR10SRGB
+                | PixelFormat::BGRA10XR
+                | PixelFormat::BGRA10XRSRGB
+                | PixelFormat::BGR10XR
+                | PixelFormat::BGR10XRSRGB
+        );
         let slot = Arc::downgrade(self.scanout.get_or_insert_with(Default::default));
         let next = xr.then(|| target.clone());
         Some(move || {
@@ -1286,7 +1294,7 @@ pub(crate) fn sync_gpu_iosurface_to_cpu(
     if need == 0 || need > alloc_size {
         return false;
     }
-    let Some(texture) = lookup_iosurface_texture(surface_id) else {
+    let Some(texture) = scanout_texture(surface_id) else {
         return false;
     };
     let queue = {
@@ -2023,13 +2031,13 @@ pub unsafe extern "C" fn hm_metal_objc_iosurface_ensure_texture(
             // Use the raw VkImage as canonical identifier; `IOSURFACE_TEXTURES` owns the Texture lifetime.
             (raw_vk_image, old)
         };
-        if replaced_old.is_some() {
+        if let Some(prev) = replaced_old {
             iosurface_cpu_seeds()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&surface_id);
+            drop(prev);
         }
-        drop(replaced_old);
 
         let vk_format = match pf {
             PixelFormat::BGRA8Unorm => vk::Format::B8G8R8A8_UNORM.as_raw() as u32,

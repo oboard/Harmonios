@@ -1,3 +1,32 @@
+### 2026-12-28 冷启动大幅提速：`iPhone Duo`（`iPhone19,4` / `24C69`）全量 `FEAT_CSSC` AOT 重写 + 启动期去抖动（`BOOT_READY 17.67s`）
+
+- **根因定位**：
+  1. **`FEAT_CSSC` 百万级 `SIGILL` 陷阱风暴**：`iOS 27.3` `iPhone19,4` `dyld_shared_cache` 全库启用了 ARMv8.9 `FEAT_CSSC`（`umin`/`umax`/`smin`/`smax`/`ctz`/`cnt`/`abs`），而 [cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs) 此前仅对 24 个硬编码 dylib 白名单重写且漏掉 `CNT`/`ABS`，导致 `libsystem_pthread`（`_qos_class_self`）、`CoreUI`（`_CSIRenditionBlockData`/`_NSBitSetFindNext`）、`libsystem_trace`、`UIKitCore`、`libswiftObservation`、`libcorecrypto` 等在 60s 内触发 **2,500,001+ 次 `SIGILL_HOT`**（~50,000 次/秒），主线程白白消耗 26s+ 内核陷入开销。
+  2. **启动期内存回收抖动与阻塞**：[data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp) 原 12s 启动静默窗口过短，在 `t=13..18s` 触发 5 次 `BgReclaim p=2`（换出 3.8 GB、`mmap_lock` 停顿 1.67s）；[rootfs_pack.cpp](file:///Users/oboard/Development/Harmonios/native/platform/rootfs_pack.cpp) 每次 EROFS 路径查询争抢全局 `gMountMutex` 并做无缓存 `pread`；[vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs) `FORCE_RUN_AT_LOAD_LABELS` 启动期拉起 23 个守护进程争抢 CPU；[vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs) 保留的 `CalculatorWidget`/`WorldClockWidget`/`LauncherControlExtension` 在启动期循环崩溃。
+- **改动**：
+  1. [cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs)：移除 24-dylib 白名单，对整个 `dyld_shared_cache` 所有代码段全量 AOT 重写 `FEAT_CSSC`（补齐 `CNT`（保留完整 `q0` 与 `NZCV`）与 `ABS`（`cmp`+`cneg` 保留 `NZCV`），允许 `reg` 形态使用 `XZR`/`WZR`）；扩展 stub 页尺寸至 `2MiB/1MiB/256KiB/64KiB/16KiB` 并将 `STUB_PAGE_HEADROOM` 提至 `80`、`cssc_reserve` 提至 `64`。实测 `iPhone19,4` 重写 **704,591 处 CSSC**（仅占 `40/166` 页，覆盖率 **99.86%**）。
+  2. [data_pager.cpp](file:///Users/oboard/Development/Harmonios/native/platform/data_pager.cpp)：启动静默期延长至 `45s`（仅当 `VmRSS >= 4500 MB` 才提前唤醒），上调 `pressure=1/2` 与 `rssEmergency` 阈值避免启动期误换出。
+  3. [rootfs_pack.cpp](file:///Users/oboard/Development/Harmonios/native/platform/rootfs_pack.cpp)：加入无锁 `thread_local` mount 缓存、`metaMap` 零系统调用 `memcpy`、栈上目录缓冲与 16 分片 `shared_mutex` 路径缓存（正/负结果均缓存）。
+  4. [vpm_proc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_proc.rs)、[vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs)、[metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs)、[apps.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/apps.rs)：精简 `FORCE_RUN_AT_LOAD_LABELS` 至 8 个启动必需进程；过滤启动期循环崩溃插件（含 `LauncherControlExtension.appex`）；抑制 `WidgetRenderer_Default`/`PosterBoard` 启动期 `0x8badf00d` 看门狗；修复 `harmonios factory-reset` 读取 `active_vm.json` 动态定位活跃 VM 目录；完善 `SurfaceTextures` 全部 6 种 XR 格式匹配与 `displayed()` 回读。
+- **真机验证（`MRT-AL10` / `iPhone19,4` / `t38_boot_opt` / `hmruntime payloadSha256: b82c0b0c4ea7cb32` / `hmc_0cbc: 9de0e0fc6fca6438` / `hm2_0cbc: c6d32eaf5adda0c6`）**：
+  - **`BOOT_READY`**：`36.6s`（优化前）/ `24.0s`（仅 pager/EROFS）→ **`17.67s`**（`elapsedMs=17674`，首帧 Vulkan zero-copy `+6.39s`）。
+  - **`SIGILL_HOT`**：`2,500,001+` 次 → **`1` 次**（缓存内 `SIGILL` 彻底归零）。
+  - **`SpringBoard` `CFRunLoopRun` 就绪**：`+58.7s` → **`+32.4s`**（**-45%**）；全启动期 **`0` 次 `VPM fault`**，前 `45s` **`0` 次 `BgReclaim`**（`+45.8s` 仅轻度 `p=1` 合计 `55ms`，`PSS=2224 MB`）。
+- **已知遗留项**：
+  - `chronod`、`WidgetRenderer_Default`、`WeatherWidget`、`CalendarWidgetExtension` 与 `PosterBoard` 均已存活，`chronod` 已写出 `CAAR` 归档（`private/var/mobile/Library/Caches/com.apple.chrono/snapshot-cache`），但桌面外屏 `Weather`/`Calendar` 仍为白卡、`PosterBoard` 未自动初始化 `PRBPosterExtensionDataStore`（壁纸黑底），待下一步排查。
+
+### 2026-12-28 AssistiveTouch 悬浮球新增实时性能/帧率浮窗（`FpsOverlayHud` + `getIosSimulatorPerfSnapshot`）
+
+- **改动**：
+  1. [vpm_simulator.h](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.h)、[vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp)、[metal_objc_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/metal_objc_bridge.cpp)、[napi_init.cpp](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/napi_init.cpp)、[Index.d.ts](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/types/libhm_load_probe/Index.d.ts)：在 `OnSimulatorPresentSurfaceGpu`/`OnSimulatorPresentSurface` 中挂接零堆分配环形采样器 `PerfHudTracker`，在 `metal_objc_bridge.cpp` 增加非破坏性单调总计（`hm_metal_objc_gpu_hud_totals`），并通过后台低频线程 `dlopen("libohhidebug.so")` 异步采样 `OH_HiDebug_GetSystemCpuUsage()` 与 `OH_HiDebug_GetGraphicsMemory()`，新增 NAPI 接口 `getIosSimulatorPerfSnapshot()` 实时聚合 `FPS`、目标 `VSync Hz`、`P50/P95`、24 桶历史帧率柱图、`CPU%` + 大小核频率、`GPU%` + 显存、`MEM%` + 已用内存与温度。
+  2. [FpsOverlayHud.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/components/FpsOverlayHud.ets)：实现紧凑型（`176×72 vp`）深色半透明等宽字体性能浮窗（左上 `FPS`/`P95`/大号帧率与 `/targetHz`/渲染器状态，右上 24 柱分级配色历史帧率图与 `TEMP`，底部 `CPU`/`GPU`/`MEM` 三列进度条及数值，支持自由拖拽定位；仅开启时按 500ms 轮询，关闭零开销）。
+  3. [AssistiveTouchOverlay.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/components/AssistiveTouchOverlay.ets) & [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets)：在悬浮球展开菜单顶部中格新增「帧率显示 / 关闭帧率」开关（`sys.symbol.average_speed`，开启态青绿色高亮）并透传原生采样回调。
+- **排坑记录**：
+  - 在 `FpsOverlayHud.ets` 中引入 `@kit.PerformanceAnalysisKit` 的 `hidebug` 会触发 HarmonyOS `NativeModuleManager` 模块名冲突（`[NMM:1466] app module: Name mismatch: default/harmonios != hidebug`），导致 `loadRuntime()` 丢失 `attachRenderSurface`。改由原生 C++ 后台线程 `dlopen("libohhidebug.so")` 调用 `OH_HiDebug_*` 后彻底避免冲突。
+  - ArkUI `@Builder` 按值传入原始类型参数不会随 `@State` 更新重绘、`ForEach` 仅用索引做 key 也不会重绘变化的元素，导致 `CPU/GPU` 冻结在首次 `0%` 且柱图不更新；将三列指标内联到 `build()` 并将 `ForEach` key 改为 `` `${idx}_${sample}` `` 后恢复实时刷新。
+- **真机验证（`MRT-AL10` / `iPhone19,4` / `harmonios payloadSha256: 1c2224fa6d7e5c60` / `hmruntime payloadSha256: 178d75865511ef23`）**：
+  - 冷启 `BOOT_READY 36.6s`，开启浮窗后右上角紧凑显示 `66/120`、`P95 18.0MS`、实时柱图、`TEMP 32.0C`、`CPU 80%`（`2.0/1.2` GHz）、`GPU 90%`（`507M`）、`MEM 83%`（`9.4G`），体积紧凑且全部指标实时跳动。
+
 ### 2026-12-28 `iPhone Duo` (`iPhone19,4` / `24C69`) 状态栏圆环、搜索按钮、90° 展开旋转与短边控制器真机验证
 
 - **根因定位与修复（`t21` / `t24`）**：

@@ -1,12 +1,14 @@
 #include "rootfs_pack.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -114,6 +116,21 @@ struct MountedErofs {
     size_t metaMapLen = 0;
     uint64_t metaMapFileOff = 0;
 
+    // 16-shard read-only path cache (positive + negative ENOENT). EROFS is
+    // immutable once mounted, so cached entries never go stale.
+    struct PathCacheEntry {
+        uint32_t err = 2;
+        ParsedInode inode {};
+        std::string canonical;
+    };
+    struct PathCacheShard {
+        mutable std::shared_mutex mu;
+        std::unordered_map<std::string, PathCacheEntry> map;
+    };
+    static constexpr size_t kPathCacheShards = 16;
+    static constexpr size_t kMaxEntriesPerShard = 2048;
+    mutable std::array<PathCacheShard, kPathCacheShards> pathCache;
+
     ~MountedErofs() {
         if (metaMap && metaMap != MAP_FAILED) {
             munmap(metaMap, metaMapLen);
@@ -175,6 +192,15 @@ struct MountedErofs {
         return true;
     }
 
+    ssize_t ReadRawAt(uint64_t fileOff, uint8_t *dst, size_t len) const {
+        if (metaMap && fileOff >= metaMapFileOff &&
+            fileOff + len <= metaMapFileOff + metaMapLen) {
+            std::memcpy(dst, static_cast<const uint8_t *>(metaMap) + (fileOff - metaMapFileOff), len);
+            return static_cast<ssize_t>(len);
+        }
+        return pread(fd, dst, len, static_cast<off_t>(fileOff));
+    }
+
     ssize_t ReadInodeBytes(const ParsedInode &inode, uint64_t offset, uint8_t *dst, size_t len) const {
         if (offset >= inode.size || len == 0) return 0;
         const size_t total = static_cast<size_t>(std::min<uint64_t>(len, inode.size - offset));
@@ -183,7 +209,7 @@ struct MountedErofs {
         size_t done = 0;
         if (offset < fullSize) {
             const size_t part = static_cast<size_t>(std::min<uint64_t>(total, fullSize - offset));
-            const ssize_t n = pread(fd, dst, part, static_cast<off_t>(inode.dataOff + offset));
+            const ssize_t n = ReadRawAt(inode.dataOff + offset, dst, part);
             if (n < 0) return -1;
             done += static_cast<size_t>(n);
             if (done < part) return static_cast<ssize_t>(done);
@@ -191,7 +217,7 @@ struct MountedErofs {
         if (done < total && inode.isFlatInline) {
             const uint64_t tailOff = (offset + done) - fullSize;
             const size_t part = total - done;
-            const ssize_t n = pread(fd, dst + done, part, static_cast<off_t>(inode.inlineOff + tailOff));
+            const ssize_t n = ReadRawAt(inode.inlineOff + tailOff, dst + done, part);
             if (n < 0) return done > 0 ? static_cast<ssize_t>(done) : -1;
             done += static_cast<size_t>(n);
         }
@@ -202,12 +228,18 @@ struct MountedErofs {
     bool LookupInDir(const ParsedInode &dirInode, std::string_view name, uint64_t &outNid) const {
         if (!S_ISDIR(dirInode.mode) || dirInode.size < kErofsDirentSize) return false;
         const uint64_t numBlocks = (dirInode.size + blkSize - 1) / blkSize;
-        std::vector<uint8_t> blk(blkSize);
+        uint8_t stackBlk[4096];
+        std::vector<uint8_t> heapBlk;
+        uint8_t *blkData = stackBlk;
+        if (blkSize > sizeof(stackBlk)) {
+            heapBlk.resize(blkSize);
+            blkData = heapBlk.data();
+        }
 
         auto readDirBlock = [&](uint64_t blkIdx, size_t &validLen) -> bool {
             const uint64_t off = blkIdx * blkSize;
             const size_t want = static_cast<size_t>(std::min<uint64_t>(blkSize, dirInode.size - off));
-            const ssize_t n = ReadInodeBytes(dirInode, off, blk.data(), want);
+            const ssize_t n = ReadInodeBytes(dirInode, off, blkData, want);
             if (n < static_cast<ssize_t>(kErofsDirentSize)) return false;
             validLen = static_cast<size_t>(n);
             return true;
@@ -215,17 +247,17 @@ struct MountedErofs {
 
         auto entryNameInBlock = [&](size_t validLen, size_t count, size_t idx) -> std::string_view {
             ErofsDirent cur {};
-            std::memcpy(&cur, blk.data() + idx * kErofsDirentSize, sizeof(cur));
+            std::memcpy(&cur, blkData + idx * kErofsDirentSize, sizeof(cur));
             size_t start = cur.nameoff;
             size_t end = validLen;
             if (idx + 1 < count) {
                 ErofsDirent nxt {};
-                std::memcpy(&nxt, blk.data() + (idx + 1) * kErofsDirentSize, sizeof(nxt));
+                std::memcpy(&nxt, blkData + (idx + 1) * kErofsDirentSize, sizeof(nxt));
                 end = std::min<size_t>(validLen, nxt.nameoff);
             }
             if (start >= end) return {};
-            while (end > start && blk[end - 1] == 0) --end;
-            return std::string_view(reinterpret_cast<const char *>(blk.data() + start), end - start);
+            while (end > start && blkData[end - 1] == 0) --end;
+            return std::string_view(reinterpret_cast<const char *>(blkData + start), end - start);
         };
 
         // Binary search across directory blocks first, then binary search within target block.
@@ -238,7 +270,7 @@ struct MountedErofs {
                 size_t validLen = 0;
                 if (!readDirBlock(mid, validLen)) return false;
                 uint16_t nameoff0 = 0;
-                std::memcpy(&nameoff0, blk.data() + 8, 2);
+                std::memcpy(&nameoff0, blkData + 8, 2);
                 const size_t count = nameoff0 / kErofsDirentSize;
                 if (count == 0) return false;
                 const std::string_view first = entryNameInBlock(validLen, count, 0);
@@ -254,7 +286,7 @@ struct MountedErofs {
         size_t validLen = 0;
         if (!readDirBlock(targetBlk, validLen)) return false;
         uint16_t nameoff0 = 0;
-        std::memcpy(&nameoff0, blk.data() + 8, 2);
+        std::memcpy(&nameoff0, blkData + 8, 2);
         const size_t count = nameoff0 / kErofsDirentSize;
         if (count == 0 || static_cast<size_t>(nameoff0) > validLen) return false;
 
@@ -266,7 +298,7 @@ struct MountedErofs {
             const int cmp = curName.compare(name);
             if (cmp == 0) {
                 ErofsDirent d {};
-                std::memcpy(&d, blk.data() + mid * kErofsDirentSize, sizeof(d));
+                std::memcpy(&d, blkData + mid * kErofsDirentSize, sizeof(d));
                 outNid = d.nid;
                 return true;
             }
@@ -304,13 +336,31 @@ int32_t gNextPackFd = kHmRootfsPackFdBase;
 
 std::shared_ptr<MountedErofs> GetMountedErofs(const char *iosRoot) {
     if (!iosRoot || !iosRoot[0]) return nullptr;
+
+    thread_local std::string tlLastRoot;
+    thread_local std::shared_ptr<MountedErofs> tlLastMounted;
+    thread_local bool tlLastMissing = false;
+    if (!tlLastRoot.empty() && std::strcmp(iosRoot, tlLastRoot.c_str()) == 0) {
+        return tlLastMissing ? nullptr : tlLastMounted;
+    }
+
     std::string root(iosRoot);
     while (root.size() > 1 && root.back() == '/') root.pop_back();
 
     std::lock_guard<std::mutex> lock(gMountMutex);
     auto it = gMounted.find(root);
-    if (it != gMounted.end()) return it->second;
-    if (gMissingRoots.count(root)) return nullptr;
+    if (it != gMounted.end()) {
+        tlLastRoot = iosRoot;
+        tlLastMounted = it->second;
+        tlLastMissing = false;
+        return it->second;
+    }
+    if (gMissingRoots.count(root)) {
+        tlLastRoot = iosRoot;
+        tlLastMounted.reset();
+        tlLastMissing = true;
+        return nullptr;
+    }
 
     const std::string erofsPath = root + "/rootfs.erofs";
     const int fd = open(erofsPath.c_str(), O_RDONLY | O_CLOEXEC);
@@ -406,7 +456,7 @@ std::string NormalizePath(std::string_view raw) {
     return out;
 }
 
-uint32_t ResolveInErofs(
+uint32_t ResolveInErofsUncached(
     const MountedErofs &fs,
     std::string_view guestPath,
     bool followFinal,
@@ -470,6 +520,52 @@ uint32_t ResolveInErofs(
         if (!restarted) break;
     }
     return 62; // Darwin ELOOP
+}
+
+uint32_t ResolveInErofs(
+    const MountedErofs &fs,
+    std::string_view guestPath,
+    bool followFinal,
+    ParsedInode &outInode,
+    std::string &outCanonical)
+{
+    std::string key;
+    key.reserve(guestPath.size() + 2);
+    key.push_back(followFinal ? 'F' : 'L');
+    key.append(guestPath.data(), guestPath.size());
+    const size_t shardIdx = std::hash<std::string>{}(key) & (MountedErofs::kPathCacheShards - 1);
+    auto &shard = fs.pathCache[shardIdx];
+    {
+        std::shared_lock<std::shared_mutex> rlock(shard.mu);
+        auto it = shard.map.find(key);
+        if (it != shard.map.end()) {
+            if (it->second.err == 0) {
+                outInode = it->second.inode;
+                outCanonical = it->second.canonical;
+            }
+            return it->second.err;
+        }
+    }
+    ParsedInode resolved {};
+    std::string canon;
+    const uint32_t err = ResolveInErofsUncached(fs, guestPath, followFinal, resolved, canon);
+    if (err == 0 || err == 2) {
+        std::unique_lock<std::shared_mutex> wlock(shard.mu);
+        if (shard.map.size() < MountedErofs::kMaxEntriesPerShard) {
+            MountedErofs::PathCacheEntry entry;
+            entry.err = err;
+            if (err == 0) {
+                entry.inode = resolved;
+                entry.canonical = canon;
+            }
+            shard.map.emplace(std::move(key), std::move(entry));
+        }
+    }
+    if (err == 0) {
+        outInode = resolved;
+        outCanonical = std::move(canon);
+    }
+    return err;
 }
 
 void FillStatFromInode(const ParsedInode &in, struct stat &st) {

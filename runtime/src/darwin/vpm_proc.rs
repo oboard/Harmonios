@@ -2242,7 +2242,55 @@ pub fn dispatch_terminate_with_payload(
 ) -> bool {
     if !is_abort {
         let target_pid = frame.arguments[0] as u32;
+        let ns = frame.arguments[1];
+        let code = frame.arguments[2];
+        let str_ptr = frame.arguments[5];
+        let mut reason = String::new();
+        if str_ptr != 0 {
+            if let Some(read) = process.copy_in {
+                let mut buf = [0u8; 256];
+                if unsafe { read(process.host_context, str_ptr, buf.as_mut_ptr(), buf.len()) } == 0
+                {
+                    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                    reason = String::from_utf8_lossy(&buf[..end]).into_owned();
+                }
+            }
+        }
         if target_pid != 0 && target_pid != process.pid {
+            let target_exe = {
+                let t = kernel()
+                    .proc_table
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                t.procs
+                    .get(&target_pid)
+                    .map(|e| e.executable.clone())
+                    .unwrap_or_default()
+            };
+            let is_boot_ui_helper = target_exe.contains("WidgetRenderer")
+                || target_exe.contains("PosterBoard")
+                || target_exe.contains("MercuryPoster")
+                || target_exe.contains("CollectionsPoster")
+                || target_exe.contains("DockFolderViewService")
+                || target_exe.contains("Spotlight");
+            let is_watchdog = code == 0x8bad_f00d || reason.contains("scene-create") || reason.contains("watchdog");
+            if is_boot_ui_helper && is_watchdog {
+                super::xpc::console_line(
+                    process,
+                    format_args!(
+                        "SimTerminateWithPayload SUPPRESSED: caller={} target={}({}) ns=0x{ns:x} code=0x{code:x} reason={reason:?}",
+                        process.pid, target_pid, target_exe
+                    ),
+                );
+                return process.complete_bsd_ok(frame, 0);
+            }
+            super::xpc::console_line(
+                process,
+                format_args!(
+                    "SimTerminateWithPayload: caller={} target={}({}) ns=0x{ns:x} code=0x{code:x} reason={reason:?}",
+                    process.pid, target_pid, target_exe
+                ),
+            );
             notify_c_kill(target_pid, 9);
             mark_process_exited(target_pid, 9); // SIGKILL
             return process.complete_bsd_ok(frame, 0);
@@ -3329,7 +3377,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         native_profile.push_str(";watch_nfc=off");
     }
     let stamp_expected = format!(
-        "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};native={}\n",
+        "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=1;native={}\n",
         targets_arr.len(),
         cur_cache_len,
         u8::from(pkd_daemon_ready),
@@ -3620,30 +3668,19 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.donotdisturbd",
         "com.apple.chronod",
     ];
+    // Keep only guaranteed zero-delay SpringBoard/backboardd boot dependencies
+    // in RunAtLoad so launchd does not flood t=0..5s with 29 concurrent spawns
+    // (on-demand daemons like chronod, PosterBoard, kbd, securityd, tccd, and
+    // profiled remain in launchd.plist and spawn lazily when first contacted).
     const FORCE_RUN_AT_LOAD_LABELS: &[&str] = &[
-        "com.apple.cfprefsd.xpc.daemon",
-        "com.apple.cfprefsd.xpc.agent",
-        "com.apple.containermanagerd.system",
-        "com.apple.managedconfiguration.profiled",
-        "com.apple.nehelper",
         "com.apple.lsd",
         "com.apple.iconservices.iconservicesagent",
-        "com.apple.pluginkit.pkd",
-        "com.apple.PosterBoard",
         "com.apple.distnoted.xpc.daemon",
-        "com.apple.powerd",
-        "com.apple.configd",
         "com.apple.mobilegestalt.xpc",
         "com.apple.localizationswitcherd",
         "com.apple.systemstatusd",
-        "com.apple.mobileactivationd",
-        "com.apple.tccd",
-        "com.apple.securityd",
         "com.apple.coreservicesd",
         "com.apple.splashboard",
-        "com.apple.TextInput.kbd",
-        "com.apple.donotdisturbd",
-        "com.apple.chronod",
     ];
     let mut removed = 0u32;
     for section in ["LaunchDaemons", "LaunchAgents", "XPCServices"] {
@@ -4008,7 +4045,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     {
         let new_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
         let stamp_final = format!(
-            "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};native={}\n",
+            "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=1;native={}\n",
             targets_arr.len(),
             new_cache_len,
             u8::from(pkd_daemon_ready),

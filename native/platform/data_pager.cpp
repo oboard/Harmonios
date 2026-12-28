@@ -1129,10 +1129,11 @@ void HmDataPager::StartReclaimThread() {
         if (getrusage(RUSAGE_SELF, &ruInit) == 0) {
             prevMajFlt = ruInit.ru_majflt;
         }
-        // Let early boot finish without contending on mmap_lock / fdatasync,
-        // unless VmRSS is already approaching HarmonyOS's ~5GB RSS_THRESHOLD_KILLER.
-        for (int i = 0; i < 60 && !gReclaimStop.load(std::memory_order_acquire); ++i) {
-            if (i >= 15 && (i % 5) == 0 && HmDataPager::CurrentVmRssMb() >= 3800) break;
+        // Let boot finish (including SpringBoard post-launch asset init) without
+        // contending on mmap_lock / zRAM swap, unless VmRSS approaches HarmonyOS's
+        // ~5GB RSS_THRESHOLD_KILLER.
+        for (int i = 0; i < 225 && !gReclaimStop.load(std::memory_order_acquire); ++i) {
+            if (i >= 15 && (i % 5) == 0 && HmDataPager::CurrentVmRssMb() >= 4500) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }
         while (!gReclaimStop.load(std::memory_order_acquire)) {
@@ -1177,7 +1178,7 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
     const HmPagerGlobalConfig cfg = HmDataPager::GetGlobalConfig();
     if (cfg.reclaimMode == HmPagerReclaimMode::None) return;
     const uint64_t vmRssMb = ParseProcKb("/proc/self/status", "VmRSS:") / 1024;
-    const bool rssEmergency = (vmRssMb >= 3400);
+    const bool rssEmergency = (vmRssMb >= 4100);
     if (!rssEmergency && MonotonicMs() < gReclaimQuietUntilMs.load(std::memory_order_relaxed)) return;
 
     const uint64_t nowSec = MonotonicSec();
@@ -1225,13 +1226,13 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
         if (!rssEmergency && vmRssMb < 2400 && effectivePssMb < 1500 && memAvailMb > 1000) {
             return;
         }
-        if (rssEmergency || vmRssMb >= 3400 || effectivePssMb >= 2000 ||
-            (memAvailMb <= 800 && vmRssMb >= 2200)) {
+        if (rssEmergency || vmRssMb >= 4000 || effectivePssMb >= 2800 ||
+            (memAvailMb <= 800 && vmRssMb >= 2600)) {
             pressure = 2;
             budgetMb = rssEmergency ? 768 : std::max<uint64_t>(cfg.reclaimBudgetMb * 2, 256);
             idleThreshold = rssEmergency ? 1 : 2;
-        } else if (vmRssMb >= 2800 || effectivePssMb >= 1650 ||
-                   (memAvailMb <= 1300 && vmRssMb >= 2000)) {
+        } else if (vmRssMb >= 3200 || effectivePssMb >= 2200 ||
+                   (memAvailMb <= 1300 && vmRssMb >= 2400)) {
             pressure = 1;
             budgetMb = std::max<uint64_t>(cfg.reclaimBudgetMb, 96);
             idleThreshold = cfg.coldIdleSec;

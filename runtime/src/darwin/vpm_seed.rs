@@ -634,13 +634,77 @@ fn heal_stale_launchservices_csstore(
 }
 
 /// Heal a broken/accumulated PosterBoard `PRBPosterExtensionDataStore`.
+fn has_non_black_poster_home_snapshot(prb_store: &Path) -> bool {
+    let Ok(ver_dirs) = std::fs::read_dir(prb_store) else {
+        return false;
+    };
+    for ver in ver_dirs.flatten() {
+        let ext_dir = ver.path().join("Extensions");
+        let Ok(exts) = std::fs::read_dir(&ext_dir) else {
+            continue;
+        };
+        for ext in exts.flatten() {
+            let cfgs_dir = ext.path().join("configurations");
+            let Ok(cfgs) = std::fs::read_dir(&cfgs_dir) else {
+                continue;
+            };
+            for cfg in cfgs.flatten() {
+                let versions_dir = cfg.path().join("versions");
+                let Ok(vers) = std::fs::read_dir(&versions_dir) else {
+                    continue;
+                };
+                for v in vers.flatten() {
+                    let vpath = v.path();
+                    let Ok(files) = std::fs::read_dir(&vpath) else {
+                        continue;
+                    };
+                    let mut has_atx = false;
+                    let mut has_nonzero_color = false;
+                    let mut saw_meta = false;
+                    for f in files.flatten() {
+                        let fname = f.file_name().to_string_lossy().into_owned();
+                        if fname.starts_with("RuntimeSnapshot-") && fname.ends_with("-home.atx") {
+                            if f.metadata().map(|m| m.len() > 4096).unwrap_or(false) {
+                                has_atx = true;
+                            }
+                        } else if fname.starts_with("RuntimeSnapshotColorStatisticsMetadata-")
+                            && fname.ends_with("-home.plist")
+                        {
+                            saw_meta = true;
+                            if let Ok(plist::Value::Dictionary(root)) = plist::Value::from_file(f.path()) {
+                                if let Some(plist::Value::Array(objs)) = root.get("$objects") {
+                                    for obj in objs {
+                                        if let plist::Value::Dictionary(d) = obj {
+                                            let contrast = d.get("averageContrast").and_then(plist::Value::as_real).unwrap_or(0.0);
+                                            let sat = d.get("averageSaturation").and_then(plist::Value::as_real).unwrap_or(0.0);
+                                            if contrast > 0.001 || sat > 0.001 {
+                                                has_nonzero_color = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if has_atx && (!saw_meta || has_nonzero_color) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn heal_poster_extension_data_store(ios_root: &Path, var_dir: &Path, has_poster_appex_on_disk: bool) {
-    let has_exkit_service = [
-        "System/Library/Frameworks/ExtensionFoundation.framework/XPCServices/extensionkitservice.xpc/extensionkitservice",
-        "System/Cryptexes/OS/System/Library/Frameworks/ExtensionFoundation.framework/XPCServices/extensionkitservice.xpc/extensionkitservice",
-    ]
-    .iter()
-    .any(|rel| ios_root.join(rel).exists());
+    let has_erofs = ios_root.join("rootfs.erofs").is_file();
+    let has_exkit_service = has_erofs
+        || [
+            "System/Library/Frameworks/ExtensionFoundation.framework/XPCServices/extensionkitservice.xpc/extensionkitservice",
+            "System/Cryptexes/OS/System/Library/Frameworks/ExtensionFoundation.framework/XPCServices/extensionkitservice.xpc/extensionkitservice",
+        ]
+        .iter()
+        .any(|rel| ios_root.join(rel).exists());
     if !has_poster_appex_on_disk || !has_exkit_service {
         return;
     }
@@ -648,6 +712,14 @@ fn heal_poster_extension_data_store(ios_root: &Path, var_dir: &Path, has_poster_
     if !prb_store.is_dir() {
         return;
     }
+
+    let wallpaper_enabled = std::fs::read_to_string(
+        ios_root.join("System/Library/Caches/harmonios/features.json"),
+    )
+    .ok()
+    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    .and_then(|v| v.get("wallpaperEnabled").and_then(|b| b.as_bool()))
+    .unwrap_or(false);
 
     let mut has_system_poster_ext = false;
     let mut has_committed_config = false;
@@ -696,15 +768,26 @@ fn heal_poster_extension_data_store(ios_root: &Path, var_dir: &Path, has_poster_
             }
         }
     }
+    let black_heal_marker = var_dir.join("mobile/Library/Application Support/.poster_black_heal_v1");
+    let stale_black_snapshot = wallpaper_enabled
+        && !black_heal_marker.is_file()
+        && !has_non_black_poster_home_snapshot(&prb_store);
     if !has_system_poster_ext
         || !has_committed_config
         || !has_sqlite_db
         || mercury_config_count > 32
+        || stale_black_snapshot
     {
         let _ = std::fs::remove_dir_all(&prb_store);
         let _ = std::fs::remove_file(
+            var_dir.join("mobile/Library/Application Support/DataStoreReadyMarker"),
+        );
+        let _ = std::fs::remove_file(
             var_dir.join("mobile/Library/Preferences/com.apple.PosterBoard.unprotectedUserDefaults.plist"),
         );
+        if stale_black_snapshot {
+            let _ = std::fs::write(&black_heal_marker, b"1\n");
+        }
     }
 }
 
@@ -1673,18 +1756,24 @@ systemusers:*:299:mobile\n",
     let guest_apps_changed = sync_installed_guest_apps(ios_root, &var_dir);
 
     // 6. Heal stale/empty LaunchServices `.csstore` databases (single-pass streaming scan).
+    let targets_json = std::fs::read_to_string(
+        ios_root.join("System/Library/Caches/harmonios/ios-system-targets.json"),
+    )
+    .unwrap_or_default();
     let has_collections_poster = [
         "System/Library/ExtensionKit/Extensions/CollectionsPoster.appex",
         "System/Cryptexes/OS/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex",
     ]
     .iter()
-    .any(|rel| ios_root.join(rel).exists());
+    .any(|rel| ios_root.join(rel).exists())
+        || targets_json.contains("CollectionsPoster");
     let has_mercury_poster = [
         "System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex",
         "System/Cryptexes/OS/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex",
     ]
     .iter()
-    .any(|rel| ios_root.join(rel).exists());
+    .any(|rel| ios_root.join(rel).exists())
+        || targets_json.contains("MercuryPosterExtension");
     let has_poster_appex_on_disk = has_collections_poster || has_mercury_poster;
     heal_stale_launchservices_csstore(
         &var_dir,
@@ -1782,9 +1871,6 @@ systemusers:*:299:mobile\n",
     const KEPT_APP_PLUGINS: &[&str] = &[
         "WeatherWidget.appex",
         "CalendarWidgetExtension.appex",
-        "CalculatorWidget.appex",
-        "WorldClockWidget.appex",
-        "LauncherControlExtension.appex",
         "BarcodeScannerWidgetExtension.appex",
     ];
     for app_root in [apps_dir.clone(), ios_root.join("System/Applications")] {
@@ -1808,13 +1894,16 @@ systemusers:*:299:mobile\n",
                 }
                 if KEPT_APP_PLUGINS.iter().any(|k| *k == p_name)
                     || p_name.contains("Poster")
-                    || (p_name.contains("Control") && !p_name.contains("AdaptiveMusic"))
+                    || (p_name.contains("Control")
+                        && !p_name.contains("AdaptiveMusic")
+                        && !p_name.contains("LauncherControl"))
                     || p_name.contains("Toggle")
                 {
                     continue;
                 }
                 let lower = p_name.to_ascii_lowercase();
                 let is_bg_widget = lower.contains("widget")
+                    || lower.contains("launchercontrol")
                     || lower.contains("tipsswift")
                     || lower.contains("newstag")
                     || lower.contains("newstoday")

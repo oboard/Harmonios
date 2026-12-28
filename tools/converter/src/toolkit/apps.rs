@@ -16,11 +16,18 @@ const INSTALLER_ABILITY: &str = "InstallerAbility";
 /// iOS user data, installed user app containers, preferences, launchd/lsd caches,
 /// and runtime scratch/Vulkan caches while preserving `sysroot/` and read-only OS trees.
 pub const FACTORY_RESET_SANDBOX_SCRIPT: &str = r#"F=data/storage/el2/base/files
-if [ ! -d "$F/ios-root" ]; then
+R=ios-root
+if [ -f "$F/active_vm.json" ]; then
+  RD=$(sed -n 's/.*"rootDir"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$F/active_vm.json" | head -n 1)
+  if [ -n "$RD" ] && [ -d "$F/$RD" ]; then
+    R="$RD"
+  fi
+fi
+if [ ! -d "$F/$R" ]; then
   echo FACTORY_RESET_NO_IOS_ROOT
   exit 1
 fi
-V=$F/ios-root/private/var
+V=$F/$R/private/var
 for p in \
   $V/mobile \
   $V/containers/Data \
@@ -40,8 +47,8 @@ for p in \
   $V/db/launchd.db \
   $V/db/com.apple.xpc.launchd \
   $V/db/lsd \
-  $F/ios-root/HarmoniosData \
-  $F/ios-root/private/preboot/DiagnosticsSupport \
+  $F/$R/HarmoniosData \
+  $F/$R/private/preboot/DiagnosticsSupport \
   $F/guest-data \
   $F/guest-icons \
   $F/crash-logs \
