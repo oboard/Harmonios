@@ -19,6 +19,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[serde(rename_all = "camelCase")]
 struct DeviceRecord {
     id: String,
+    #[serde(default)]
+    udid: String,
     name: String,
     model: String,
     profile: String,
@@ -28,6 +30,25 @@ struct DeviceRecord {
     available: bool,
     data_dir: String,
     created_at: u64,
+}
+
+fn make_udid(seed: &str, ts: u64) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ ts;
+    let mut h2: u64 = 0x1000_0000_01b3 ^ (ts.rotate_left(17));
+    for &b in seed.as_bytes() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 ^= (b as u64).rotate_left(5);
+        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    format!(
+        "{:08X}-{:04X}-4{:03X}-{:04X}-{:012X}",
+        (h1 >> 32) as u32,
+        (h1 >> 16) as u16,
+        (h1 as u16) & 0x0fff,
+        (((h2 >> 48) as u16) & 0x3fff) | 0x8000,
+        h2 & 0x0000_ffff_ffff_ffff
+    )
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -65,6 +86,7 @@ fn default_device_store() -> DeviceStoreData {
         devices: vec![
             DeviceRecord {
                 id: "sim-iphone-duo-273".into(),
+                udid: make_udid("sim-iphone-duo-273", 1),
                 name: "iPhone Duo".into(),
                 model: "Simulator".into(),
                 profile: "duo".into(),
@@ -77,8 +99,9 @@ fn default_device_store() -> DeviceStoreData {
             },
             DeviceRecord {
                 id: "sim-iphone-16-pro-273".into(),
-                name: "iPhone".into(),
-                model: "iPhone 16 Pro".into(),
+                udid: make_udid("sim-iphone-16-pro-273", 2),
+                name: "iPhone 18 Pro".into(),
+                model: "iPhone 18 Pro".into(),
                 profile: "iphone".into(),
                 os_version: "27.3".into(),
                 os_name: "iOS".into(),
@@ -89,6 +112,7 @@ fn default_device_store() -> DeviceStoreData {
             },
             DeviceRecord {
                 id: "sim-apple-watch-273".into(),
+                udid: make_udid("sim-apple-watch-273", 3),
                 name: "Apple Watch".into(),
                 model: "Apple Watch Series 10".into(),
                 profile: "watch".into(),
@@ -128,11 +152,19 @@ fn load_device_store() -> DeviceStoreData {
             save_device_store(&seeded);
             seeded
         });
-    // Refresh live availability for iOS 27.3 devices from host boot assets.
+    // Refresh live availability and backfill UDID if missing from older devices.json.
+    let mut dirty = false;
     for dev in &mut store.devices {
-        if dev.os_version.starts_with("27.3") {
-            dev.available = has_273;
+        if dev.udid.is_empty() {
+            dev.udid = make_udid(&dev.id, dev.created_at);
+            dirty = true;
         }
+        if dev.os_version.starts_with("27.3") && !has_273 {
+            dev.available = false;
+        }
+    }
+    if dirty {
+        save_device_store(&store);
     }
     if !store.devices.iter().any(|d| d.id == store.selected_id) {
         if let Some(first) = store.devices.first() {
@@ -588,6 +620,7 @@ impl EmulatorNative {
         let available = clean_ver.starts_with("27.3") && detect_ios273_boot_assets().is_some();
         let record = DeviceRecord {
             id: id.clone(),
+            udid: make_udid(&id, now),
             name: final_name,
             model: clean_model,
             profile: norm_profile.to_string(),
@@ -644,6 +677,45 @@ impl EmulatorNative {
                     save_device_store(&store);
                 }
                 return serde_json::to_string(&*store).unwrap_or_else(|_| "{}".into());
+            }
+        }
+        Self::list_devices()
+    }
+
+    /// Toggle whether a persisted device appears under Available vs Unavailable.
+    pub fn set_device_available(id: String, available: bool) -> String {
+        if let Ok(mut store) = device_store().lock() {
+            if let Some(dev) = store.devices.iter_mut().find(|d| d.id == id) {
+                dev.available = available;
+                save_device_store(&store);
+            }
+            return serde_json::to_string(&*store).unwrap_or_else(|_| "{}".into());
+        }
+        Self::list_devices()
+    }
+
+    /// Reveal the device's persistent `dataDir` in macOS Finder.
+    pub fn show_in_finder(id: String) -> String {
+        if let Ok(store) = device_store().lock() {
+            if let Some(dev) = store.devices.iter().find(|d| d.id == id) {
+                let dir = PathBuf::from(&dev.data_dir);
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = Command::new("open").arg(&dir).spawn();
+                session().append_log(format!("Opened {} in Finder", dir.display()));
+            }
+        }
+        Self::list_devices()
+    }
+
+    /// Reset a simulator's persistent content and settings (`dataDir`).
+    pub fn reset_device(id: String) -> String {
+        stop_live_vm_inner(true);
+        if let Ok(store) = device_store().lock() {
+            if let Some(dev) = store.devices.iter().find(|d| d.id == id) {
+                let dir = PathBuf::from(&dev.data_dir);
+                let _ = std::fs::remove_dir_all(&dir);
+                let _ = std::fs::create_dir_all(&dir);
+                session().append_log(format!("Reset content & settings for {}", dev.name));
             }
         }
         Self::list_devices()

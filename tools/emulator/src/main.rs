@@ -412,6 +412,7 @@ fn run_inproc(options: &Options) -> Result<bool, String> {
         .clone()
         .unwrap_or_else(|| PathBuf::from("/tmp/hm_ios273_ipc"));
     let _ = std::fs::create_dir_all(&ipc_dir);
+    let _ = std::fs::remove_dir_all(ipc_dir.join("mem_entries"));
     let surfaces_dir = ipc_dir.join("surfaces");
     let _ = std::fs::create_dir_all(&surfaces_dir);
     harmonios_runtime::iosurface::set_shared_fd_dir(&surfaces_dir.to_string_lossy());
@@ -647,6 +648,7 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
         .clone()
         .unwrap_or_else(|| PathBuf::from("/tmp/hm_ios273_ipc"));
     let _ = std::fs::create_dir_all(&ipc_dir);
+    let _ = std::fs::remove_dir_all(ipc_dir.join("mem_entries"));
     let surfaces_dir = ipc_dir.join("surfaces");
     let _ = std::fs::create_dir_all(&surfaces_dir);
     let hub_sock = ipc_dir.join("hub.sock");

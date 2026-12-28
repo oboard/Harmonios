@@ -3,7 +3,7 @@
   "id": "org.harmonios.emulator",
   "version": "0.1.0",
   "build": 1,
-  "appearance": "dark",
+  "appearance": "system",
   "window": {
     "title": "Harmonios Emulator",
     "titleBar": {
