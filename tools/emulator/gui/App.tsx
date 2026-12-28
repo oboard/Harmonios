@@ -1,6 +1,5 @@
 import type { GestureResponderEvent, ViewStyle } from "nsh";
 import {
-  Canvas,
   Image,
   Scroll,
   Text,
@@ -275,7 +274,7 @@ function PillIconButton(props: {
   );
 }
 
-function AppleBootSplash(props: {
+function BootScreen(props: {
   progress: number;
   stageText: string;
   booting: boolean;
@@ -290,34 +289,6 @@ function AppleBootSplash(props: {
         padding: 24,
       }}
     >
-      <Canvas
-        style={{ width: 68, height: 80, marginBottom: 24 }}
-        draw={(ctx, sz) => {
-          const w = sz.width;
-          const h = sz.height;
-          ctx.clearRect(0, 0, w, h);
-          ctx.fillStyle = "#FFFFFF";
-          ctx.beginPath();
-          ctx.ellipse(w * 0.56, h * 0.14, w * 0.11, h * 0.08, -0.65, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.beginPath();
-          ctx.ellipse(w * 0.38, h * 0.56, w * 0.25, h * 0.3, -0.14, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.beginPath();
-          ctx.ellipse(w * 0.62, h * 0.56, w * 0.25, h * 0.3, 0.14, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.fillStyle = "#000000";
-          ctx.beginPath();
-          ctx.arc(w * 0.5, h * 0.25, w * 0.1, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.beginPath();
-          ctx.arc(w * 0.5, h * 0.88, w * 0.09, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.beginPath();
-          ctx.arc(w * 0.86, h * 0.5, w * 0.17, 0, Math.PI * 2);
-          ctx.fill();
-        }}
-      />
       {props.booting ? (
         <View style={{ alignItems: "center", width: 176, gap: 10 }}>
           <GProgress value={Math.round(props.progress * 100)} />
@@ -331,17 +302,7 @@ function AppleBootSplash(props: {
             {props.stageText || "Booting iOS 27.3..."}
           </Text>
         </View>
-      ) : (
-        <Text
-          style={{
-            fontSize: 12,
-            color: "rgba(255,255,255,0.45)",
-            textAlign: "center",
-          }}
-        >
-          Press Play to boot simulator
-        </Text>
-      )}
+      ) : null}
     </View>
   );
 }
@@ -1287,7 +1248,7 @@ export function App() {
                         style={{ width: "100%", height: "100%" }}
                       />
                     ) : (
-                      <AppleBootSplash
+                      <BootScreen
                         progress={bootProgress()}
                         stageText={st.status}
                         booting={st.booting}
