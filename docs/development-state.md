@@ -1,3 +1,19 @@
+### 2026-12-28 `iPhone Duo` (`iPhone19,4` / `24C69`) 状态栏圆环、搜索按钮、90° 展开旋转与短边控制器真机验证
+
+- **根因定位与修复（`t21` / `t24`）**：
+  1. **展开态右上角正置状态栏（`AxisAlignableSplit2007`）**：`SystemStatusUI` 选择 `STUIStatusBarVisualProvider_AxisAlignableSplit2007`（横排正置时间 + 圆形 Wi-Fi/信号环）要求 `screen._exclusionArea.rect.size == (37, 37) pt`，但 `SpringBoard` `+[UISDisplaySingleRectShape sb_displayShapeForScreenType:]` 对 `screenType 32`（D77 内屏）返回 `(125.33, 36.67) pt`（仅对 `31` 返回 `(37, 37) pt`）。在 [scene_guard.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_guard.cpp) 新增 `InstallDuoInnerDisplayShapeGuard`，在 `iPhone19,4` 上将 `screenType 32 -> 31` 映射，原生激活 `AxisAlignableSplit2007`。
+  2. **右下角圆形搜索按钮（`SBHSearchButton`）**：`-[SBHomeScreenController iconManager:willUseRootFolderControllerConfiguration:]` 在 `_isHomeScreenSearchButtonEnabled`（31/32 均为 YES）之后还校验 `SBHomeScreenDefaults.showsHomeScreenSearchAffordance`。在 [vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs) 的托管 `com.apple.springboard.plist` 中为 `iPhone19,4` 写入 `SBHomeScreenShowsSearchButton=true` 与 `SBHomeScreenShowsSearchAffordance=true`。
+  3. **展开 90° 平滑旋转、屏幕跟随手机与真实传感器透传**：
+     - [iokit_sim.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit_sim.rs) 与 [vpm_seed.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/vpm_seed.rs)：移除 `panel_orientation` 强行将 `1 -> 3` 的旧覆盖，并统一 `DisplayRotation=0` 与双 FeatureFlag 关闭，使 `SBHomeScreen` 与 `UIStatusBarWindow` 共享原生坐标系（竖屏握持呈竖屏 `669×951`，横屏旋转由真实手机加速度计传感器驱动 iOS 同步横屏）。
+     - [ohos_swapchain.rs](file:///Users/oboard/Development/Harmonios/runtime/src/ohos_swapchain.rs)：在 `DuoFoldRenderer` 顶点着色器加入 Z 轴平滑 `roll`（竖屏宿主展开 `0°→180°` 时丝滑旋转 `0°→90°` 放大铺满，横屏宿主 `roll=0°`），并同步 UV 逆旋与 1:1 触控映射。
+     - [SimulatorRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/SimulatorRunner.ets) 与 [DuoShell.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/components/DuoShell.ets)：为 Duo 启用 `AUTO_ROTATION_RESTRICTED` 跟随手机旋转；姿势控制器固定在屏幕短边（竖屏底部横向胶囊，横屏右侧纵向胶囊 + 纵向滑条）。
+- **真机验证（`MRT-AL10` / `iPhone19,4` / `t21` & `t24` / `harmonios payloadSha256: 389287bb99787e74` / `hmruntime payloadSha256: 5758f7117dae0f2c`）**：
+  - **闭合态（`0°`，`t21-closed`）**：右上角正置 `10:58` + 绿色充电/Wi-Fi 圆环、右侧竖排 Dock、右下角圆形搜索按钮 `🔍` 全部正确显示。
+  - **展开态（`180°`，`t24`）**：`BOOT_READY 33.1s`，3D 外壳丝滑旋转 `90°` 铺满竖屏，右上角正置 `11:43`/`11:46` + 绿色充电/Wi-Fi 圆环，底部横排 Dock，1:1 触控可正常打开「信息」App。
+  - **半折（`90°`）与实时闭合（`0°`）**：3D 书本折痕自然贴合实景内容，实时闭合顺滑回正无黑屏、无转圈。
+- **已知遗留项**：
+  - 壁纸仍为黑色、小组件空白（`com.apple.linkd` 补丁已合入 `ios_system_prep.rs`，需重做 `iossystm.hsp` 后验证；PosterBoard 黑壁纸待另行排查）。
+
 ### 2026-12-28 `iPhone Duo` (`iPhone19,4` / `24C69`) 展开 4+4 阔折叠内屏、半折与闭合全态真机验证
 
 - **根因定位（静态反编译真实 `iPhone19,4_27.3_24C69_Restore.ipsw` `dyld_shared_cache_arm64e_x1`）**：

@@ -20,6 +20,7 @@
 #include "ca_layer_renderer.h"
 
 extern "C" const char *hm_metal_objc_last_error();
+extern "C" bool hm_iokit_is_iphone_duo();
 
 namespace hm::probe {
 
@@ -1009,6 +1010,71 @@ void *HookCIContextWithMTLDeviceOptions(void *self, void *, void *, void *option
     return ctx ? ctx : calls.callObjects(self, "contextWithOptions:", options);
 }
 
+// On iPhone Duo (`iPhone19,4` / `V68AP`), `STUIStatusBarVisualProvider_AxisAlignableSplit2007`
+// (the unfolded 2007x2853 upright top-right status bar with horizontal clock + circular
+// Wi-Fi/signal ring) requires `screen._exclusionArea.rect.size == (37, 37)` pt.
+// `+[UISDisplaySingleRectShape sb_displayShapeForScreenType:]` returns (37, 37) pt for
+// screenType 31 (D76 cover) but (125.33, 36.67) pt for screenType 32 (D77 inner). On real
+// hardware `sb_thisDeviceDisplayShape` caches screenType 31 at boot on the cover display;
+// when cold-booting unfolded we remap 32 -> 31 so `AxisAlignableSplit2007` matches natively.
+static void InstallDuoInnerDisplayShapeGuard(GuestSceneCalls &calls)
+{
+    if (!hm_iokit_is_iphone_duo()) return;
+    static std::mutex s_mu;
+    using DisplayShapeFn = void *(*)(void *, void *, uint64_t);
+    static std::unordered_map<uint64_t, DisplayShapeFn> s_origByPid;
+    void *cls = calls.getClass("UISDisplaySingleRectShape");
+    if (!cls) return;
+    using GetClassMethodFn = void *(*)(void *, void *);
+    using GetImpFn = void *(*)(void *);
+    using SetImpFn = void *(*)(void *, void *);
+    const auto getClassMethod = reinterpret_cast<GetClassMethodFn>(GuestObjcRuntimeSymbol("_class_getClassMethod"));
+    const auto getImp = reinterpret_cast<GetImpFn>(GuestObjcRuntimeSymbol("_method_getImplementation"));
+    const auto setImp = reinterpret_cast<SetImpFn>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!getClassMethod || !getImp || !setImp) return;
+    void *sel = calls.selector("sb_displayShapeForScreenType:");
+    if (!sel) return;
+    SyncCurrentGuestX18();
+    void *m = getClassMethod(cls, sel);
+    if (!m) return;
+    void *prevImp = getImp(m);
+    if (!prevImp) return;
+    const uint64_t pidKey = CurrentSession().logicalPid ? CurrentSession().logicalPid : CurrentSession().g_guestBegin;
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        s_origByPid[pidKey] = reinterpret_cast<DisplayShapeFn>(prevImp);
+    }
+    struct Holder {
+        static void *Hook(void *self, void *_cmd, uint64_t screenType) {
+            GuestX18Guard x18Guard;
+            const uint64_t key = CurrentSession().logicalPid ? CurrentSession().logicalPid : CurrentSession().g_guestBegin;
+            DisplayShapeFn orig = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(s_mu);
+                auto it = s_origByPid.find(key);
+                if (it != s_origByPid.end()) orig = it->second;
+            }
+            if (!orig) return nullptr;
+            uint64_t effectiveType = screenType;
+            if (screenType == 32 && hm_iokit_is_iphone_duo()) {
+                effectiveType = 31;
+                static std::atomic<int> s_logs {0};
+                if (s_logs.fetch_add(1, std::memory_order_relaxed) < 4) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                        "DuoInnerDisplayShapeGuard: remapped sb_displayShapeForScreenType 32 -> 31 for AxisAlignableSplit2007");
+                }
+            }
+            SyncCurrentGuestX18();
+            return orig(self, _cmd, effectiveType);
+        }
+    };
+    SyncCurrentGuestX18();
+    setImp(m, reinterpret_cast<void *>(&Holder::Hook));
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+        "Installed DuoInnerDisplayShapeGuard on UISDisplaySingleRectShape for pid=%{public}llu",
+        static_cast<unsigned long long>(pidKey));
+}
+
 int InstallCoreImageSoftwareGuard(GuestSceneCalls &calls)
 {
     void *cls = calls.getClass("CIContext");
@@ -1412,6 +1478,7 @@ extern "C" uint64_t hm_scene_probe_from_guest()
                     InstallAperturePreferenceGuard(ccCalls);
                     InstallSecureIndicatorLayerGuard(ccCalls);
                     InstallAuxiliaryContentWindowTouchGuard(ccCalls);
+                    InstallDuoInnerDisplayShapeGuard(ccCalls);
                 }
                 }
             }

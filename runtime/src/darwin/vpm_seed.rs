@@ -710,6 +710,41 @@ fn heal_poster_extension_data_store(ios_root: &Path, var_dir: &Path, has_poster_
 
 /// Unconditionally disable iOS 27 `EnhancedGlass` (Liquid Glass multi-pass
 /// CoreImage CPU displacement/blur shaders) in IconServices FeatureFlags.
+/// iPhone Duo: QuartzCore only applies the inner panel's `DisplayRotation` when
+/// `os_feature_enabled("Multitouch", "RotateTouches")` is true (read by backboardd).
+fn seed_multitouch_feature_flags(ios_root: &Path, var_dir: &Path) {
+    if !crate::darwin::sysctl::is_iphone_duo() {
+        return;
+    }
+    // Keep both RotateTouches and RPRotateTouches false so the 2007x2853 inner panel
+    // runs in native portrait (669x951) when the phone is upright and rotates into
+    // wide-fold landscape (951x669) together with UIStatusBarWindow via real sensor input.
+    let mut enabled = plist::Dictionary::new();
+    enabled.insert("Enabled".into(), plist::Value::Boolean(false));
+    let mut ff = plist::Dictionary::new();
+    ff.insert("RotateTouches".into(), plist::Value::Dictionary(enabled));
+    let ff_val = plist::Value::Dictionary(ff);
+    let mut sb_enabled = plist::Dictionary::new();
+    sb_enabled.insert("Enabled".into(), plist::Value::Boolean(false));
+    let mut sb_ff = plist::Dictionary::new();
+    sb_ff.insert("RPRotateTouches".into(), plist::Value::Dictionary(sb_enabled));
+    let sb_ff_val = plist::Value::Dictionary(sb_ff);
+
+    let var_ff_dir = var_dir.join("preferences/FeatureFlags/Domain");
+    if std::fs::create_dir_all(&var_ff_dir).is_ok() {
+        let _ = ff_val.to_file_xml(var_ff_dir.join("Multitouch.plist"));
+        let _ = sb_ff_val.to_file_xml(var_ff_dir.join("SpringBoard.plist"));
+    }
+    let lib_prefs = ios_root.join("Library/Preferences");
+    if std::fs::symlink_metadata(&lib_prefs).map(|m| m.file_type().is_dir()).unwrap_or(false) {
+        let lib_ff_dir = lib_prefs.join("FeatureFlags/Domain");
+        if std::fs::create_dir_all(&lib_ff_dir).is_ok() {
+            let _ = ff_val.to_file_xml(lib_ff_dir.join("Multitouch.plist"));
+            let _ = sb_ff_val.to_file_xml(lib_ff_dir.join("SpringBoard.plist"));
+        }
+    }
+}
+
 fn seed_iconservices_feature_flags(ios_root: &Path, var_dir: &Path) {
     let make_disabled = || {
         let mut d = plist::Dictionary::new();
@@ -1435,6 +1470,19 @@ systemusers:*:299:mobile\n",
         "SBEnableControlCenterPrototypeFeatures".into(),
         plist::Value::Boolean(true),
     );
+    if crate::darwin::sysctl::is_iphone_duo() {
+        // iPhone Duo (`V68AP`) renders the circular bottom-trailing Spotlight
+        // Search button on both cover (D76) and unfolded inner (D77) screens
+        // when `SBHomeScreenDefaults.showsHomeScreenSearchAffordance` is YES.
+        sb_dict.insert(
+            "SBHomeScreenShowsSearchButton".into(),
+            plist::Value::Boolean(true),
+        );
+        sb_dict.insert(
+            "SBHomeScreenShowsSearchAffordance".into(),
+            plist::Value::Boolean(true),
+        );
+    }
     let _ = plist::Value::Dictionary(sb_dict)
         .to_file_binary(managed.join("com.apple.springboard.plist"));
 
@@ -1804,6 +1852,7 @@ systemusers:*:299:mobile\n",
 
     // 8b. Unconditionally disable iOS 27 `EnhancedGlass` in IconServices FeatureFlags.
     seed_iconservices_feature_flags(ios_root, &var_dir);
+    seed_multitouch_feature_flags(ios_root, &var_dir);
 
     // 9. Heal or seed Control Center `ModuleConfiguration.plist` and `ControlsIconState.plist`.
     seed_control_center(&var_dir);
@@ -1818,11 +1867,9 @@ systemusers:*:299:mobile\n",
         crate::darwin::iokit_sim::device_profile_for_machine(&machine);
     // iPhone Duo (`iPhone19,4` / `V68AP`) uses ArtworkDeviceSubType 2034 on the
     // outer 1398x2034 panel and 2853 on the unfolded 2853x2007 inner panel.
-    let subtype = if machine == "iPhone19,4" && dm.render_width > dm.render_height {
-        2853
-    } else {
-        base_subtype
-    };
+    // Xcode keeps ArtworkDeviceSubType=2034 for both panels; SpringBoard then keeps
+    // the compact right-side status bar on the unfolded inner panel as well.
+    let subtype = base_subtype;
     let marketing_name = String::from_utf8_lossy(marketing_bytes)
         .trim_end_matches('\0')
         .to_string();
@@ -1934,6 +1981,28 @@ systemusers:*:299:mobile\n",
                                 "ArtworkDeviceIdiom".to_string(),
                                 plist::Value::String(idiom.clone()),
                             );
+                            changed = true;
+                        }
+                    }
+                    if machine == "iPhone19,4" {
+                        // QuartzCore AppleDisplay reads MGCopyAnswer("DisplayExtendedProperties")
+                        // (obfuscated key pR+R7mU9EhKaQ/yQNzP/9w) as an array of dicts indexed
+                        // by IOMFB `primary` (0 = active main, 1 = secondary).
+                        let inner_main = dm.render_width > dm.render_height;
+                        let rot_deg = 0.0;
+                        let surf_type = if inner_main { 2 } else { 1 };
+                        let mut d0 = plist::Dictionary::new();
+                        d0.insert("DisplayRotation".into(), plist::Value::Real(rot_deg));
+                        d0.insert("DeviceSurfaceType".into(), plist::Value::Integer(surf_type.into()));
+                        let mut d1 = plist::Dictionary::new();
+                        d1.insert("DisplayRotation".into(), plist::Value::Real(rot_deg));
+                        d1.insert("DeviceSurfaceType".into(), plist::Value::Integer(surf_type.into()));
+                        let desired = plist::Value::Array(vec![
+                            plist::Value::Dictionary(d0),
+                            plist::Value::Dictionary(d1),
+                        ]);
+                        if extra.get("pR+R7mU9EhKaQ/yQNzP/9w") != Some(&desired) {
+                            extra.insert("pR+R7mU9EhKaQ/yQNzP/9w".to_string(), desired);
                             changed = true;
                         }
                     }

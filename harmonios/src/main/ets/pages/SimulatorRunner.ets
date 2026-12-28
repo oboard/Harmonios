@@ -408,21 +408,22 @@ struct SimulatorRunner {
     this.duoContainerWidthVp = Math.max(1, this.surfaceWidthPx / Math.max(1, this.pixelRatio));
     this.duoContainerHeightVp = Math.max(1, this.surfaceHeightPx / Math.max(1, this.pixelRatio));
     this.detectGuestModeFromActiveVm();
-    if (this.tvModel.length > 0) {
+    if (this.tvModel.length > 0 || this.isDuoMode) {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       window.getLastWindow(ctx).then((win: window.Window) => {
         win.setPreferredOrientation(window.Orientation.AUTO_ROTATION_RESTRICTED).catch(() => {});
       }).catch(() => {});
-      if (this.tvModel === 'AppleTV14,1') {
-        tvOutput.start(ctx, (key: number) => this.tvPress(key), (surface: TvSurface): boolean => {
-          if (!this.runtime) return false;
-          return this.runtime.attachRenderSurface(surface.id, surface.width, surface.height, surface.density).success;
-        }, () => this.restoreLocalSurface(), (available: boolean, active: boolean, error: string) => {
-          this.tvAvailable = available;
-          this.tvExternal = active;
-          this.tvError = error;
-        });
-      }
+    }
+    if (this.tvModel === 'AppleTV14,1') {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      tvOutput.start(ctx, (key: number) => this.tvPress(key), (surface: TvSurface): boolean => {
+        if (!this.runtime) return false;
+        return this.runtime.attachRenderSurface(surface.id, surface.width, surface.height, surface.density).success;
+      }, () => this.restoreLocalSurface(), (available: boolean, active: boolean, error: string) => {
+        this.tvAvailable = available;
+        this.tvExternal = active;
+        this.tvError = error;
+      });
     }
     if (this.isDuoMode && !this.fitBootPanel) {
       this.startDuoHostBridge();
@@ -1304,7 +1305,7 @@ struct SimulatorRunner {
             this.duoFrameLandscape !== guestLandscape) {
             this.duoFrameLandscape = guestLandscape;
           }
-          if (!this.tvModel && guestLandscape !== this.lastLandscape) {
+          if (!this.tvModel && !this.isDuoMode && guestLandscape !== this.lastLandscape) {
             this.lastLandscape = guestLandscape;
             const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
             if (ctx) {

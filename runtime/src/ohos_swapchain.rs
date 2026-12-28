@@ -303,6 +303,8 @@ struct DuoFoldUniforms {
     float hingeRailW;   // folded left hinge rail width in world units
     float hasOuterTex;  // 1.0 if outer cover texture is valid, else 0.0
     float innerRotMode; // 0=none, 1=90, 2=180, 3=270
+    float cosRoll;      // smooth Z-axis roll (0° -> 90° CW on portrait host unfold)
+    float sinRoll;
 };
 
 static inline float sdRoundedHalf(float2 p, float halfW, float halfH, float rOuter, float rInner, bool isLeft) {
@@ -370,10 +372,14 @@ vertex DuoFoldVertexOut duoFoldVert(
         wnz = -n.x * midSin + n.z * midCos;
     }
 
+    float rx = wx * u.cosRoll + wy * u.sinRoll;
+    float ry = -wx * u.sinRoll + wy * u.cosRoll;
+    float rnx = wnx * u.cosRoll + wny * u.sinRoll;
+    float rny = -wnx * u.sinRoll + wny * u.cosRoll;
     float w = max(0.35, u.camD - wz);
-    out.position = float4(wx * u.camD * u.invStageAspect, wy * u.camD, 0.0, w);
-    out.worldPos = float3(wx, wy, wz);
-    out.worldNormal = float3(wnx, wny, wnz);
+    out.position = float4(rx * u.camD * u.invStageAspect, ry * u.camD, 0.0, w);
+    out.worldPos = float3(rx, ry, wz);
+    out.worldNormal = float3(rnx, rny, wnz);
     out.uv = in.uv;
     out.localXY = float2(lx, ly);
     out.meta = in.meta;
@@ -486,8 +492,16 @@ fragment float4 duoFoldFrag(
         float3 glassCol = float3(0.014, 0.015, 0.019) + float3(glassSheen, glassSheen, glassSheen * 1.1);
 
         float3 coverScreen = glassCol;
-        if (u.hasOuterTex > 0.5 && u.outerAlpha > 0.005 && screenMask > 0.001) {
-            float3 texCol = outerTex.sample(samp, clamp(float2(su, sv), float2(0.0), float2(1.0))).rgb;
+        if (u.outerAlpha > 0.005 && screenMask > 0.001) {
+            float3 texCol;
+            if (u.hasOuterTex > 0.5) {
+                texCol = outerTex.sample(samp, clamp(float2(su, sv), float2(0.0), float2(1.0))).rgb;
+            } else {
+                // Live fold from unfolded: project the right half of the wide-fold inner screen
+                // (4x4 icons + right vertical Dock) onto the cover display instead of black.
+                float2 rightHalfUv = applyRotUv(clamp(float2(0.5 + su * 0.5, sv), float2(0.0), float2(1.0)), u.innerRotMode);
+                texCol = innerTex.sample(samp, rightHalfUv).rgb;
+            }
             coverScreen = mix(glassCol, texCol, u.outerAlpha);
         }
         float3 bezelCol = float3(0.015, 0.015, 0.018);
@@ -583,6 +597,8 @@ struct DuoFoldUniforms {
     hinge_rail_w: f32,
     has_outer_tex: f32,
     inner_rot_mode: f32,
+    cos_roll: f32,
+    sin_roll: f32,
 }
 
 fn push_quad(
@@ -868,8 +884,25 @@ impl DuoFoldRenderer {
         // Leave 7% margin so 3D perspective expansion (+4.5% at 90°) never clips.
         // Note: Y spans [-half_h, +half_h] (total height = 2 * half_h),
         // while each half's X spans [0, half_w] (1-half width = half_w, 2-half width = 2 * half_w).
+        // When the host XComponent is portrait (stage_aspect < 1.0), smoothly roll the 3D Duo
+        // 0° -> 90° CW as it unfolds so the wide 2853x2007 inner screen fills the portrait screen;
+        // when the host phone itself rotates to landscape (stage_aspect >= 1.0), roll stays 0°.
         let pad = 0.88f32;
-        let open_half_h = pad.min((pad * stage_aspect) / open_aspect);
+        let portrait_host = stage_aspect < 1.0;
+        let t_roll = t_open * t_open * (3.0 - 2.0 * t_open);
+        let roll_rad = if portrait_host {
+            std::f32::consts::FRAC_PI_2 * t_roll
+        } else {
+            0.0
+        };
+        let cos_roll = roll_rad.cos();
+        let sin_roll = roll_rad.sin();
+
+        let open_half_h = if portrait_host {
+            (pad * stage_aspect).min(pad / open_aspect)
+        } else {
+            pad.min((pad * stage_aspect) / open_aspect)
+        };
         let open_half_w = open_half_h * open_aspect;
         let closed_half_h = pad.min((pad * stage_aspect) / closed_aspect);
         let closed_half_w = 2.0 * closed_half_h * closed_aspect;
@@ -890,28 +923,45 @@ impl DuoFoldRenderer {
         let bezel_lip = half_w * 0.011;
         let hinge_rail_w = half_w * 0.032;
 
-        // Cover display fades from full live screen at 0° to glossy black cover glass as it swings open (2°..28°)
-        let outer_alpha = if outer_tex.is_some() {
-            (1.0 - ((angle - 2.0) / 24.0).clamp(0.0, 1.0)).powf(1.4)
+        // Cover display fades from full live screen at 0° to glossy black cover glass as it swings open (2°..28°).
+        // When outer_tex is absent (live fold from unfolded), the shader projects the right half of inner_tex.
+        let outer_alpha = (1.0 - ((angle - 2.0) / 24.0).clamp(0.0, 1.0)).powf(1.4);
+        // On a portrait host (roll = 90° CW), apply an inverse 270° UV rotation so the
+        // native 2007x2853 portrait inner panel displays upright edge-to-edge; on a landscape
+        // host (roll = 0°), use inner_rot_deg directly.
+        let effective_inner_rot = if portrait_host {
+            (inner_rot_deg + 270) % 360
         } else {
-            0.0
+            inner_rot_deg % 360
         };
-        let inner_rot_mode = match inner_rot_deg % 360 {
+        let inner_rot_mode = match effective_inner_rot {
             90 => 1.0,
             180 => 2.0,
             270 => 3.0,
             _ => 0.0,
         };
 
-        // Publish exact normalized touch rect [u0, v0, u1, v1] inside XComponent so touches stay 1:1
-        // Folded cover shows the outer panel unrotated; inner uses inner_rot_deg.
-        crate::darwin::iokit_sim::set_duo_touch_rotation(if angle <= 2.0 { 0 } else { inner_rot_deg % 360 });
+        // Publish exact normalized touch rect [u0, v0, u1, v1] inside XComponent so touches stay 1:1.
+        // Under portrait_host (roll=90° CW + uv_rot=270°), screen (nx, ny) maps directly to
+        // portrait digitizer space (touch_rot = inner_rot_deg % 360 = 0 in portrait).
+        crate::darwin::iokit_sim::set_duo_touch_rotation(if angle <= 2.0 {
+            0
+        } else {
+            inner_rot_deg % 360
+        });
         if angle <= 2.0 {
             let s = cam_d / (cam_d - thickness);
             let u0 = 0.5 + ((spine_x + hinge_rail_w) * s / stage_aspect) * 0.5;
             let u1 = 0.5 + ((spine_x + half_w - bezel_total) * s / stage_aspect) * 0.5;
             let v0 = 0.5 - ((half_h - bezel_total) * s) * 0.5;
             let v1 = 0.5 - ((-half_h + bezel_total) * s) * 0.5;
+            crate::darwin::iokit_sim::set_duo_touch_rect(u0, v0, u1, v1);
+        } else if portrait_host {
+            // Rolled 90° CW: rx = wy, ry = -wx
+            let u0 = 0.5 - ((half_h - bezel_total) / stage_aspect) * 0.5;
+            let u1 = 0.5 + ((half_h - bezel_total) / stage_aspect) * 0.5;
+            let v0 = 0.5 - (half_w - bezel_total) * 0.5;
+            let v1 = 0.5 + (half_w - bezel_total) * 0.5;
             crate::darwin::iokit_sim::set_duo_touch_rect(u0, v0, u1, v1);
         } else {
             let u0 = 0.5 + ((-half_w + bezel_total) / stage_aspect) * 0.5;
@@ -942,6 +992,8 @@ impl DuoFoldRenderer {
             hinge_rail_w,
             has_outer_tex: if outer_tex.is_some() { 1.0 } else { 0.0 },
             inner_rot_mode,
+            cos_roll,
+            sin_roll,
         };
         let ubytes: &[u8] = unsafe {
             std::slice::from_raw_parts(
@@ -2697,9 +2749,16 @@ pub unsafe extern "C" fn hm_metal_objc_swapchain_present_iosurface(
             let inner_ref: &Texture = inner_tex_opt.as_ref().unwrap_or(&base_tex);
             let outer_ref: Option<&Texture> = outer_tex_opt.as_ref();
             let explicit_rot = source_rotation_deg();
-            // Unfolded case geometry uses wide-landscape 1.4215 aspect matching Xcode DeviceHub,
-            // while backboardd/SpringBoard already rasterize upright in texture UV space (0°).
-            let inner_rot = 0u32;
+            // When QuartzCore rotates the 2007x2853 inner panel by 270° (nativeOrientation=3, D77),
+            // backboardd rasterizes the 951x669 wide-fold layout 90° CCW in texture UV space;
+            // apply 90° CW (applyRotUv mode 1) so the wide-fold inner screen renders upright.
+            let inner_rot = if explicit_rot == 270 && inner_ref.width() < inner_ref.height() {
+                90u32
+            } else if explicit_rot == 90 && inner_ref.width() < inner_ref.height() {
+                270u32
+            } else {
+                0u32
+            };
             match swapchain.try_render_duo_fold(queue, inner_ref, outer_ref, duo_angle, inner_rot) {
                 Some(folded) => {
                     duo_case_rendered = true;

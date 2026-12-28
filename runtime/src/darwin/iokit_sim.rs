@@ -226,9 +226,23 @@ static DUO_TOUCH_RECT_BITS: [AtomicU32; 4] = [
     AtomicU32::new(0x3f80_0000), // 1.0
     AtomicU32::new(0x3f80_0000), // 1.0
 ];
+/// Clockwise-degree rotation (0/90/180/270) the renderer applies to the inner panel texture;
+/// touch must apply the same UV transform to land in portrait digitizer space.
+static DUO_TOUCH_ROT_DEG: AtomicU32 = AtomicU32::new(0);
 static DUO_TOUCH_RECT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DUO_OUTER_SURFACE_ID: AtomicU32 = AtomicU32::new(0);
 static DUO_INNER_SURFACE_ID: AtomicU32 = AtomicU32::new(0);
+
+/// True when the unfolded inner panel is the active main display (landscape-native
+/// 2853x2007 / nativeRotation 270 on iPhone Duo).
+pub fn duo_inner_is_main() -> bool {
+    crate::darwin::sysctl::is_iphone_duo()
+        && PANEL_WIDTH.load(Ordering::Acquire) > PANEL_HEIGHT.load(Ordering::Acquire)
+}
+
+pub fn set_duo_touch_rotation(deg: u32) {
+    DUO_TOUCH_ROT_DEG.store(deg % 360, Ordering::Release);
+}
 
 pub fn set_duo_touch_rect(u0: f32, v0: f32, u1: f32, v1: f32) {
     if !(u0.is_finite() && v0.is_finite() && u1.is_finite() && v1.is_finite()) {
@@ -262,10 +276,11 @@ pub fn record_duo_panel_surface(display: u8, layers: &[u32]) {
         return;
     }
     if let Some(&sid) = layers.iter().find(|&&id| id != 0) {
-        if display == 0 {
-            DUO_OUTER_SURFACE_ID.store(sid, Ordering::Release);
-        } else {
+        let is_inner = (display == 0) == duo_inner_is_main();
+        if is_inner {
             DUO_INNER_SURFACE_ID.store(sid, Ordering::Release);
+        } else {
+            DUO_OUTER_SURFACE_ID.store(sid, Ordering::Release);
         }
     }
 }
@@ -430,7 +445,11 @@ pub fn set_display_geometry(width_px: u32, height_px: u32, ppi: u32, hz: u32) {
         if loaded {
             // A stationary host produces no sensor edge. Wake the existing subscriber
             // after releasing the registry lock (inject_hid_orientation reads it).
-            inject_hid_orientation(if new_w > new_h { 3 } else { 1 }, 0);
+            // On iPhone Duo (`DisplayRotation = 270` when unfolded), the upright wide-fold
+            // landscape layout is already native orientation `1` (Portrait); sending `3`
+            // rotates AxisAlignableSplit2007 an extra 90° CW into the bottom-right corner.
+            let orient = if is_duo { 1 } else if new_w > new_h { 3 } else { 1 };
+            inject_hid_orientation(orient, 0);
         }
     }
 }
@@ -1364,6 +1383,8 @@ struct HidServiceBinding {
     owner_pid: u32,
     notify_port: u32,
     input_time_ns: u64,
+    /// IOMFB `DisplayID` this HID service is tagged with (Duo: 1 cover, 3 inner); 0 = untagged.
+    display_id: u32,
 }
 
 unsafe impl Send for HidServiceBinding {}
@@ -2486,11 +2507,47 @@ fn sync_display_timing(reg: &mut SimRegistry) {
         return;
     }
     if crate::darwin::sysctl::is_iphone_duo() {
-        let orient = if w > h { 3u32 } else { 1u32 };
-        CURRENT_ORIENTATION.store(orient, Ordering::Release);
-        // Publishing enters MachHub and can re-enter IOKit. Only do it after unlocking.
+        // On iPhone Duo, DisplayExtendedProperties.DisplayRotation=270 already rotates
+        // the 2007x2853 inner panel into wide-fold landscape at orientation=1 (Portrait).
+        CURRENT_ORIENTATION.store(1u32, Ordering::Release);
+    }
+    let duo_inner_main = crate::darwin::sysctl::is_iphone_duo()
+        && PANEL_WIDTH.load(Ordering::Acquire) > PANEL_HEIGHT.load(Ordering::Acquire);
+    if let Some(ps) = reg.duo_panels.as_mut() {
+        if duo_inner_main {
+            ps[0].width = 2007;
+            ps[0].height = 2853;
+            ps[0].rotation = 0;
+            ps[1].width = 1398;
+            ps[1].height = 2034;
+            ps[1].rotation = 0;
+        } else {
+            ps[0].width = 1398;
+            ps[0].height = 2034;
+            ps[0].rotation = 0;
+            ps[1].width = 2007;
+            ps[1].height = 2853;
+            ps[1].rotation = 0;
+        }
     }
     for (node, n) in reg.nodes.iter_mut().enumerate() {
+        if crate::darwin::sysctl::is_iphone_duo() && n.props.get("surface-type").is_some() {
+            if let Some(didx) = dt_u32(n, "display-index") {
+                if didx <= 1 {
+                    // Keep display-rotation = 0 so SpringBoard Home Screen and UIStatusBarWindow
+                    // (AxisAlignableSplit2007) share the exact same native coordinate system:
+                    // portrait 669x951 when upright, rotating to wide-fold 951x669 via host sensor.
+                    let rot = 0u32;
+                    if let Some(d) = n.props.as_dict_mut() {
+                        let val = match d.iter().find(|(k, _)| k == "display-rotation").map(|(_, v)| v) {
+                            Some(OsValue::Data(_)) => OsValue::data(rot.to_le_bytes().to_vec()),
+                            _ => OsValue::num32(rot),
+                        };
+                        dict_set(d, "display-rotation", val);
+                    }
+                }
+            }
+        }
         if n.name == "chosen" {
             if let Some(d) = n.props.as_dict_mut() {
                 dict_set(
@@ -2513,7 +2570,8 @@ fn sync_display_timing(reg: &mut SimRegistry) {
                     let is_outer = PANEL_WIDTH.load(Ordering::Acquire)
                         <= PANEL_HEIGHT.load(Ordering::Acquire);
                     let corner_pt = if is_outer { 59u32 } else { 55u32 };
-                    let subtype = if is_outer { 2034u32 } else { 2853u32 };
+                    let subtype = 2034u32;
+                    let _ = is_outer;
                     dict_set(
                         d,
                         "artwork-device-subtype",
@@ -2542,8 +2600,12 @@ fn sync_display_timing(reg: &mut SimRegistry) {
             // Xcode iPhone Duo screenIDs: outer LCD = 1 (main), inner LCD-1 = 3.
             // ID 1 is the system main LCD, so it must belong to the outer panel.
             dict_set(props, "DisplayID", OsValue::num32(if p.index == 0 { 1 } else { 3 }));
+            // Keep disp0 (p.index == 0) as the active main LCD (primary=false -> index 0)
+            // so QuartzCore always treats it as AppleInternalDisplay and applies
+            // DisplayExtendedProperties[0] (270 when unfolded -> 951x669 D77; 0 when folded -> 466x678 D76).
             dict_set(props, "IOMFBDisplayPrimary", OsValue::num32(u32::from(p.index == 0)));
-            dict_set(props, "primary", OsValue::Bool(p.index == 0));
+            dict_set(props, "primary", OsValue::Bool(p.index != 0));
+            dict_set(props, "external", OsValue::Bool(false));
             dict_set(props, "DisplayUUID", OsValue::String(uuid.to_string()));
             dict_set(props, "displayUUID", OsValue::String(uuid.to_string()));
             dict_set(props, "IOMFBUUID", OsValue::String(uuid.to_string()));
@@ -2842,6 +2904,42 @@ fn add_virtual_services(reg: &mut SimRegistry) {
             false,
         ));
         reg.nodes[platform].children.push(idx);
+    }
+    if reg.duo_panels.is_some() {
+        // Xcode's Duo simulator publishes one touchscreen HID service per display, each
+        // tagged with that display's ID/UUID (cover = 1, inner = 3). Events sent to the
+        // service of the inactive display are dropped, so tag + clone ours and let
+        // `inject_hid_touch` route to the active display's digitizer.
+        let tag = |node: &mut RegNode, id: u32, uuid: &str| {
+            if let Some(d) = node.props.as_dict_mut() {
+                dict_set(d, "DisplayID", OsValue::num32(id));
+                dict_set(d, "displayUUID", OsValue::String(uuid.to_string()));
+                dict_set(d, "DisplayUUID", OsValue::String(uuid.to_string()));
+                dict_set(d, "DisplayIntegrated", OsValue::Bool(true));
+            }
+        };
+        let touch_idx = reg.nodes.iter().position(|n| {
+            node_conforms(n, "IOHIDEventService")
+                && n.props.get("PrimaryUsagePage").and_then(|v| v.integer())
+                    == Some(u64::from(USAGE_PAGE_DIGITIZER))
+                && n.props.get("PrimaryUsage").and_then(|v| v.integer())
+                    == Some(u64::from(USAGE_TOUCH_SCREEN))
+                && n.props.get("DisplayID").is_none()
+        });
+        if let Some(ti) = touch_idx {
+            top += 1;
+            let mut inner = reg.nodes[ti].clone();
+            inner.id = top;
+            inner.name = "touchscreen".to_string();
+            inner.children.clear();
+            tag(&mut inner, 3, "00000000-0000-0000-0000-000000000002");
+            reg.nodes[ti].name = "mainTouchscreen".to_string();
+            tag(&mut reg.nodes[ti], 1, "00000000-0000-0000-0000-000000000001");
+            let parent = inner.parent.unwrap_or(platform);
+            let idx = reg.nodes.len();
+            reg.nodes.push(inner);
+            reg.nodes[parent].children.push(idx);
+        }
     }
     if tv.is_some() || super::sysctl::is_watchos() {
         // Strip phone-only motion HID services from pre-built watchOS registries
@@ -4227,6 +4325,7 @@ fn ensure_hid_service_locked<'a>(
         owner_pid: 0,
         notify_port: 0,
         input_time_ns: 0,
+        display_id: props.get("DisplayID").and_then(|v| v.integer()).unwrap_or(0) as u32,
     });
     hid.services.last_mut().unwrap()
 }
@@ -4434,10 +4533,18 @@ pub fn inject_hid_touch(finger: u32, phase: u32, x: f32, y: f32, time_ns: u64) {
         } else {
             None
         };
-        let Some(svc_idx) = hid
+        let is_touch = |s: &HidServiceBinding| {
+            s.usage_page == USAGE_PAGE_DIGITIZER && s.usage == USAGE_TOUCH_SCREEN
+        };
+        // iPhone Duo: disp0 (DisplayID = 1, mainTouchscreen) is always the active
+        // primary display in both folded and unfolded postures.
+        let active_display_id: u32 = 1;
+        let routed = hid
             .services
             .iter()
-            .position(|s| s.usage_page == USAGE_PAGE_DIGITIZER && s.usage == USAGE_TOUCH_SCREEN)
+            .position(|s| is_touch(s) && s.display_id == active_display_id)
+            .or_else(|| hid.services.iter().position(|s| is_touch(s) && s.display_id == 0));
+        let Some(svc_idx) = routed.or_else(|| hid.services.iter().position(|s| is_touch(s)))
         else {
             if let Some((owner_pid, notify_port, msg)) = orient_notify {
                 drop(hid);
@@ -4711,14 +4818,18 @@ pub fn inject_hid_scroll(dx: f32, dy: f32, time_ns: u64) {
 /// `3`=landscape right, `4`=landscape left, `5`=face up, `6`=face down) into
 /// the registered `orientation` HID event service (`USAGE_PAGE_SENSOR / 0x8A`).
 fn panel_orientation(raw: u32, duo_inner: bool, previous: u32) -> u32 {
-    match (duo_inner, raw.clamp(1, 6)) {
-        // The open panel is mounted at 270 degrees. A flat host has no
-        // in-plane direction, so retain the most recent landscape edge.
-        (true, 5 | 6) if matches!(previous, 3 | 4) => previous,
-        (true, 1 | 5 | 6) => 3,
-        (true, 2) => 4,
-        (_, orientation) => orientation,
+    let clamped = raw.clamp(1, 6);
+    if duo_inner && matches!(clamped, 5 | 6) {
+        // A flat host has no in-plane gravity vector; retain the last active
+        // orientation (defaulting to Portrait=1, which is upright wide-fold
+        // under DisplayExtendedProperties.DisplayRotation=270).
+        return if matches!(previous, 1..=4) {
+            previous
+        } else {
+            1
+        };
     }
+    clamped
 }
 
 pub fn inject_hid_orientation(orientation: u32, time_ns: u64) -> (i32, u32, u32, u32) {
@@ -5371,10 +5482,7 @@ fn is_active_duo_display(display: u8) -> bool {
     if !crate::darwin::sysctl::is_iphone_duo() {
         return true;
     }
-    let active_display = u8::from(
-        PANEL_WIDTH.load(Ordering::Acquire) > PANEL_HEIGHT.load(Ordering::Acquire),
-    );
-    display == active_display
+    display == 0
 }
 
 static ASYNC_SWAP_QUEUE: OnceLock<(Mutex<std::collections::VecDeque<PendingAsyncSwap>>, Condvar)> = OnceLock::new();
@@ -8068,10 +8176,22 @@ pub unsafe extern "C" fn hm_sim_get_render_geometry(
 pub unsafe extern "C" fn hm_iokit_hid_queue_state(out_head: *mut u32, out_tail: *mut u32) {
     let hid = hid_lock().lock().unwrap_or_else(|e| e.into_inner());
     let (mut h, mut t) = (0u32, 0u32);
+    let want_display: u32 = if crate::darwin::sysctl::is_iphone_duo()
+        && PANEL_WIDTH.load(Ordering::Acquire) > PANEL_HEIGHT.load(Ordering::Acquire)
+    {
+        3
+    } else {
+        1
+    };
+    let is_touch = |s: &&HidServiceBinding| {
+        s.usage_page == USAGE_PAGE_DIGITIZER && s.usage == USAGE_TOUCH_SCREEN
+    };
     if let Some(svc) = hid
         .services
         .iter()
-        .find(|s| s.usage_page == USAGE_PAGE_DIGITIZER && s.usage == USAGE_TOUCH_SCREEN)
+        .filter(is_touch)
+        .find(|s| s.display_id == want_display)
+        .or_else(|| hid.services.iter().find(|s| is_touch(s)))
     {
         if !svc.host_queue.is_null() {
             h = (*(svc.host_queue.add(1) as *const AtomicU32)).load(Ordering::Acquire);
@@ -8218,6 +8338,11 @@ pub extern "C" fn hm_iokit_set_duo_hinge(angle_deg: f32, posture: u32) {
 #[no_mangle]
 pub extern "C" fn hm_iokit_is_iphone_duo() -> bool {
     crate::darwin::sysctl::is_iphone_duo()
+}
+
+#[no_mangle]
+pub extern "C" fn hm_iokit_get_duo_touch_rotation() -> u32 {
+    DUO_TOUCH_ROT_DEG.load(Ordering::Acquire)
 }
 
 #[no_mangle]
