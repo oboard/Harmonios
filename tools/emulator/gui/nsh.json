@@ -8,9 +8,10 @@
     "title": "Harmonios Emulator",
     "titleBar": {
       "style": "hidden",
-      "height": 38
+      "height": 42
     }
   },
+  "theme": "theme.json",
   "capabilities": {
     "network": {
       "hosts": [
@@ -25,6 +26,8 @@
   "dependencies": {
     "harmonios-emulator-native": {
       "path": "ext/harmonios-emulator-native"
-    }
+    },
+    "nsh-icon": "^0.2.4",
+    "nsh-icon-lucide": "^0.2.4"
   }
 }
