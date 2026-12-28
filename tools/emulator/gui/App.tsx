@@ -10,7 +10,7 @@ import {
   mount,
   signal,
 } from "nsh";
-import { Dialog } from "nsh/base";
+import { Dialog, ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { Window, currentWindow, titleBar, type WindowPlacement } from "nsh/desktop";
 import { EmulatorNative } from "harmonios-emulator-native";
 import { Icon, type IconName } from "./src/icons";
@@ -37,6 +37,7 @@ import {
   pressSink,
   pressTransition,
   pushToast,
+  resizableHandleLook,
   setAppearance,
 } from "./src/ui";
 
@@ -424,6 +425,8 @@ export function App() {
 
   // Layout & Window state
   const sidebarOpen = signal(true);
+  const sidebarWidth = signal(256);
+  const inspectorWidth = signal(292);
   const compactMode = signal(false);
   const savedPlacement = signal<WindowPlacement | null>(null);
   const inspectorTab = signal<InspectorTab>("none");
@@ -801,20 +804,27 @@ export function App() {
     <View
       style={{
         flex: 1,
-        flexDirection: "row",
         backgroundColor: colors.background,
       }}
     >
-      {/* LEFT SIDEBAR (SafeArea aware for macOS traffic lights!) */}
-      {() => {
-        if (compactMode() || !sidebarOpen()) return null;
-        return (
+      <ResizablePanelGroup
+        axis="horizontal"
+        class="flex-1"
+        {...resizableHandleLook("horizontal")}
+      >
+        {/* LEFT SIDEBAR (nsh/base ResizablePanel, SafeArea aware for macOS traffic lights!) */}
+        <ResizablePanel
+          size={sidebarWidth()}
+          minSize={200}
+          maxSize={340}
+          fixed={true}
+          visible={!compactMode() && sidebarOpen()}
+          onResize={(ev) => sidebarWidth.set(ev.size)}
+        >
           <View
             style={{
-              width: 256,
+              flex: 1,
               backgroundColor: colors.sidebar,
-              borderRightWidth: 1,
-              borderRightColor: colors.sidebarBorder,
             }}
           >
             {/* Unified macOS Titlebar Row aligned with Traffic Lights */}
@@ -937,7 +947,7 @@ export function App() {
               >
                 Available
               </Text>
-              {availableDevices().map((d) => renderDeviceRow(d, false))}
+              {() => availableDevices().map((d) => renderDeviceRow(d, false))}
 
               <Text
                 style={{
@@ -951,32 +961,34 @@ export function App() {
               >
                 Unavailable
               </Text>
-              {unavailableDevices().length === 0 ? (
-                <Text
-                  style={{
-                    fontSize: 12,
-                    color: colors.faint,
-                    paddingHorizontal: 8,
-                  }}
-                >
-                  None
-                </Text>
-              ) : (
-                unavailableDevices().map((d) => renderDeviceRow(d, true))
-              )}
+              {() =>
+                unavailableDevices().length === 0 ? (
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      color: colors.faint,
+                      paddingHorizontal: 8,
+                    }}
+                  >
+                    None
+                  </Text>
+                ) : (
+                  unavailableDevices().map((d) => renderDeviceRow(d, true))
+                )
+              }
             </Scroll>
           </View>
-        );
-      }}
+        </ResizablePanel>
 
-      {/* CENTER STAGE */}
-      <View
-        style={{
-          flex: 1,
-          backgroundColor: isDark() ? colors.background : "#ffffff",
-          flexDirection: "column",
-        }}
-      >
+        {/* CENTER STAGE (nsh/base ResizablePanel) */}
+        <ResizablePanel minSize={300}>
+          <View
+            style={{
+              flex: 1,
+              backgroundColor: isDark() ? colors.background : "#ffffff",
+              flexDirection: "column",
+            }}
+          >
         {/* Top Unified Titlebar (SafeArea aware when sidebar is collapsed or compactMode!) */}
         {() => {
           const st = state();
@@ -1387,27 +1399,33 @@ export function App() {
             </View>
           );
         }}
-      </View>
+          </View>
+        </ResizablePanel>
 
-      {/* RIGHT INSPECTOR PANEL (Settings / Logs / Info) */}
-      {() => {
-        if (compactMode() || inspectorTab() === "none") return null;
-        const tab = inspectorTab();
-        const dev = selectedDevice();
-        const st = state();
+        {/* RIGHT INSPECTOR PANEL (nsh/base ResizablePanel: Settings / Logs / Info) */}
+        <ResizablePanel
+          size={inspectorWidth()}
+          minSize={248}
+          maxSize={380}
+          fixed={true}
+          visible={!compactMode() && inspectorTab() !== "none"}
+          onResize={(ev) => inspectorWidth.set(ev.size)}
+        >
+          {() => {
+            const tab = inspectorTab();
+            const dev = selectedDevice();
+            const st = state();
 
-        return (
-          <View
-            style={{
-              width: 292,
-              backgroundColor: colors.sidebar,
-              borderLeftWidth: 1,
-              borderLeftColor: colors.sidebarBorder,
-              paddingTop: 12,
-              paddingHorizontal: 12,
-              paddingBottom: 12,
-            }}
-          >
+            return (
+              <View
+                style={{
+                  flex: 1,
+                  backgroundColor: colors.sidebar,
+                  paddingTop: 12,
+                  paddingHorizontal: 12,
+                  paddingBottom: 12,
+                }}
+              >
             {tab === "settings" && (
               <Scroll style={{ flex: 1 }}>
                 <GroupedCard style={{ marginBottom: 14 }}>
@@ -1752,8 +1770,10 @@ export function App() {
               </View>
             )}
           </View>
-        );
-      }}
+            );
+          }}
+        </ResizablePanel>
+      </ResizablePanelGroup>
 
       {/* CREATE SIMULATOR DIALOG (nsh/base Dialog + GInput + GSelect + GButton) */}
       <Dialog
