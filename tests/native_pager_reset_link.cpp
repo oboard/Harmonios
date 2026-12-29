@@ -5,5 +5,7 @@ int main() {
     HmDataPager pager;
     pager.Reset();
     pager.Reset();
-    return 0;
+    // No mapped pages: Fault must refuse the address, but linking this real
+    // method also ensures the split statistics helpers are present.
+    return pager.Fault(0) ? 1 : 0;
 }

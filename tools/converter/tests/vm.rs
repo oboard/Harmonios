@@ -39,7 +39,7 @@ fn native_vm_root() -> &'static Path {
 }
 
 // Independent of Apple VM APIs: a host must link Reset to the real reclaim
-// implementation and release an empty pager twice, including its destructor.
+// implementation, release an empty pager twice, and reject an unmapped fault.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn pager_reset_links_split_translation_units() {
