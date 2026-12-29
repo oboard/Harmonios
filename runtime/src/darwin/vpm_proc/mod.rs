@@ -609,14 +609,36 @@ pub fn wait_if_suspended(pid: u32, stopping: &AtomicBool) {
 }
 
 pub fn mark_process_exited(pid: u32, status: i32) {
-    super::posix_shm::cleanup_process(pid);
-    super::cleanup_process_iopol(pid);
-    super::files::cleanup_process(pid);
+    mark_process_exited_with_cleanup(pid, status, |pid| {
+        super::posix_shm::cleanup_process(pid);
+        super::cleanup_process_iopol(pid);
+        super::files::cleanup_process(pid);
+    });
+}
+
+fn mark_process_exited_with_cleanup(pid: u32, status: i32, cleanup: impl FnOnce(u32)) {
     let k = kernel();
+    let identity = {
+        let t = k.proc_table.lock().unwrap_or_else(|e| e.into_inner());
+        t.procs.get(&pid).map(|entry| entry.watch_identity.clone())
+    };
+    // Preserve old PID-keyed resource cleanup outside proc_table. Do not
+    // subsequently publish against a new incarnation if the old one was
+    // reaped and the numeric PID reused during cleanup.
+    cleanup(pid);
     let mut ppid = 0u32;
     {
         let mut t = k.proc_table.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = t.procs.get_mut(&pid) {
+        let current = t.procs.get_mut(&pid);
+        let same_identity = match (identity.as_ref(), current.as_ref()) {
+            (Some(old), Some(entry)) => Arc::ptr_eq(&old.0, &entry.watch_identity.0),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_identity {
+            return;
+        }
+        if let Some(entry) = current {
             ppid = entry.ppid;
             if !entry.exited {
                 entry.exited = true;

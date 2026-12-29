@@ -1049,3 +1049,37 @@ fn proc_watch_known_terminal_identity_bypasses_stale_remote_cache_and_releases_s
     assert_eq!(poll_proc_watch_with_remote(child, None, NOTE_EXITSTATUS,
         &mut 0, &mut 0, &mut remote_exit, |_| false), Some((NOTE_EXIT, 0)));
 }
+
+
+#[test]
+fn proc_watch_stale_exit_publication_cannot_mark_pid_reused_during_cleanup() {
+    let parent = crate::darwin::Process::new(97_007, 1, 1);
+    let child = 97_008;
+    register_process(child, parent.pid, 0, 0, "/synthetic/first-child");
+    let (_, _, old_identity) = current_proc_watch(child);
+
+    // Deterministic interleaving: another caller publishes/reaps the old
+    // incarnation and registers the replacement while the first cleanup is
+    // outside proc_table. The first caller must not publish against it.
+    mark_process_exited_with_cleanup(child, 15, |pid| {
+        mark_process_exited(pid, 9);
+        let mut wait = crate::darwin::TrapFrame::default();
+        wait.arguments[0] = pid as u64;
+        assert!(dispatch_wait4(&parent, &mut wait));
+        assert_eq!(wait.result[0], pid as u64);
+        register_process(pid, parent.pid, 0, 0, "/synthetic/replacement");
+    });
+
+    let (_, _, new_identity) = current_proc_watch(child);
+    assert!(!snapshot_pid(child).unwrap().exited);
+    assert_eq!(poll_proc_watch(child, old_identity.as_ref(), NOTE_EXITSTATUS,
+        &mut 0, &mut 0, &mut false), Some((NOTE_EXIT | NOTE_EXITSTATUS, 9)));
+    assert!(poll_proc_watch(child, new_identity.as_ref(), NOTE_EXITSTATUS,
+        &mut 0, &mut 0, &mut false).is_none());
+    mark_process_exited(child, 0x0200);
+    assert_eq!(poll_proc_watch(child, new_identity.as_ref(), NOTE_EXITSTATUS,
+        &mut 0, &mut 0, &mut false), Some((NOTE_EXIT | NOTE_EXITSTATUS, 0x0200)));
+    let mut wait = crate::darwin::TrapFrame::default();
+    wait.arguments[0] = child as u64;
+    assert!(dispatch_wait4(&parent, &mut wait));
+}
