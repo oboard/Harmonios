@@ -200,13 +200,14 @@ impl State {
                         existing.enabled = true;
                     }
                 } else if note.flags & EV_ADD != 0 {
-                    let (seen_execs, seen_forks) =
-                        crate::darwin::vpm_proc::current_proc_counters(target_pid);
+                    let (seen_execs, seen_forks, identity) =
+                        crate::darwin::vpm_proc::current_proc_watch(target_pid);
                     let enabled = (note.flags & EV_DISABLE) == 0;
                     regs.push(ProcWatchReg {
                         workloop,
                         ident: target_pid,
                         fflags: note.fflags,
+                        identity: identity.clone(),
                         seen_execs,
                         seen_forks,
                         delivered_exit: false,
@@ -220,6 +221,7 @@ impl State {
                         let mut dx = false;
                         if crate::darwin::vpm_proc::poll_proc_watch(
                             target_pid,
+                            identity.as_ref(),
                             note.fflags,
                             &mut ex,
                             &mut fk,

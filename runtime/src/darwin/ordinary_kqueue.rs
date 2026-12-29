@@ -247,6 +247,7 @@ struct ProcNote {
     flags: u16,
     fflags: u32,
     udata: u64,
+    identity: Option<crate::darwin::vpm_proc::ProcWatchIdentity>,
     seen_execs: u32,
     seen_forks: u32,
     delivered_exit: bool,
@@ -588,8 +589,8 @@ impl State {
                         existing.enabled = true;
                     }
                 } else if flags & EV_ADD != 0 {
-                    let (seen_execs, seen_forks) =
-                        super::vpm_proc::current_proc_counters(target_pid);
+                    let (seen_execs, seen_forks, identity) =
+                        super::vpm_proc::current_proc_watch(target_pid);
                     procs.push(ProcNote {
                         used: true,
                         enabled: (flags & EV_DISABLE) == 0,
@@ -597,6 +598,7 @@ impl State {
                         flags,
                         fflags,
                         udata,
+                        identity,
                         seen_execs,
                         seen_forks,
                         delivered_exit: false,
@@ -940,6 +942,7 @@ impl State {
                     }
                     let Some((fired, data)) = super::vpm_proc::poll_proc_watch(
                         p.ident,
+                        p.identity.as_ref(),
                         p.fflags,
                         &mut p.seen_execs,
                         &mut p.seen_forks,
@@ -964,6 +967,7 @@ impl State {
                     if (out_flags & EV_ONESHOT != 0) || p.delivered_exit {
                         p.used = false;
                         p.enabled = false;
+                        p.identity = None;
                     }
                 }
             }
@@ -1429,6 +1433,34 @@ mod tests {
                 .try_into()
                 .unwrap(),
         )
+    }
+
+    #[test]
+    fn proc_watch_kevent_retains_exit_status_after_wait4_reap() {
+        use crate::darwin::vpm_proc::{self, NOTE_EXIT, NOTE_EXITSTATUS};
+        let state = State::default();
+        let mut host = Host::default();
+        let process = process(&mut host);
+        let parent = Process::new(95_004, 1, 1);
+        let child = 95_005u32;
+        vpm_proc::register_process(child, parent.pid, 0, 0, "/synthetic/child");
+        let fd = state.create();
+        let mut note = socket_change(child as u64, EVFILT_PROC, EV_ADD | EV_ENABLE, 0x1234);
+        note[12..16].copy_from_slice(&(NOTE_EXIT | NOTE_EXITSTATUS).to_le_bytes());
+        put_timer(&mut host, 64, &note);
+        assert_eq!(state.kevent(&process, &frame(fd, 64, 1, 4096, 1, 0)), Some(Ok(0)));
+        vpm_proc::mark_process_exited(child, 15);
+        let mut wait = TrapFrame::default();
+        wait.arguments[0] = child as u64;
+        assert!(vpm_proc::dispatch_wait4(&parent, &mut wait));
+        assert_eq!(wait.result[0], child as u64);
+        assert!(!vpm_proc::pid_exists(child));
+        assert_eq!(state.kevent(&process, &frame(fd, 0, 0, 4096, 1, 0)), Some(Ok(1)));
+        let flags = u32::from_le_bytes(host.memory[4108..4112].try_into().unwrap());
+        assert_eq!(flags, NOTE_EXIT | NOTE_EXITSTATUS);
+        assert_eq!(output_u64(&host, 4096, 16), 15);
+        assert_eq!(output_u64(&host, 4096, 24), 0x1234);
+        assert_eq!(state.kevent(&process, &frame(fd, 0, 0, 4096, 1, 0)), Some(Ok(0)));
     }
 
     #[test]
