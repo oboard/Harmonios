@@ -1083,3 +1083,194 @@ fn proc_watch_stale_exit_publication_cannot_mark_pid_reused_during_cleanup() {
     wait.arguments[0] = child as u64;
     assert!(dispatch_wait4(&parent, &mut wait));
 }
+
+fn assert_wait_copyout_retry(child: u32, waitid: bool) {
+    unsafe extern "C" fn write(
+        context: *const std::ffi::c_void, address: u64, src: *const u8, len: usize,
+    ) -> u32 {
+        let memory = &mut *(context as *mut [u8; 256]);
+        let Some(dst) = usize::try_from(address).ok().and_then(|a| a.checked_add(len).and_then(|b| memory.get_mut(a..b))) else {
+            return 14;
+        };
+        std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), len);
+        0
+    }
+    let mut memory = [0u8; 256];
+    let mut parent = crate::darwin::Process::new(child - 10, 1, 1);
+    parent.host_context = (&mut memory as *mut [u8; 256]).cast();
+    parent.copy_out = Some(write);
+    register_process(child, parent.pid, 0, 0, "/synthetic/child");
+    let (_, _, identity) = current_proc_watch(child);
+    let mut delivered = false;
+    mark_process_exited(child, 15);
+    mark_process_exited(child, 9);
+    let mut wait = crate::darwin::TrapFrame::default();
+    if waitid {
+        wait.arguments = [1, child as u64, 1000, 4, 0, 0, 0, 0];
+        assert!(dispatch_waitid(&parent, &mut wait));
+    } else {
+        wait.arguments = [child as u64, 1000, 0, 0, 0, 0, 0, 0];
+        assert!(dispatch_wait4(&parent, &mut wait));
+    }
+    assert_eq!(wait.result[0], 14);
+    assert!(pid_exists(child), "failed copyout must not reap the child");
+    assert_eq!(poll_proc_watch(child, identity.as_ref(), NOTE_EXITSTATUS,
+        &mut 0, &mut 0, &mut delivered), Some((NOTE_EXIT | NOTE_EXITSTATUS, 15)));
+    let (_, _, retry_identity) = current_proc_watch(child);
+    if waitid {
+        wait.arguments[2] = 32;
+        wait.arguments[3] = 4 | 0x20; // WNOWAIT copies status without reaping
+        assert!(dispatch_waitid(&parent, &mut wait));
+        assert_eq!(wait.result[0], 0);
+        assert_eq!(i32::from_le_bytes(memory[52..56].try_into().unwrap()), 15);
+        assert!(pid_exists(child));
+        wait.arguments[3] = 4;
+        assert!(dispatch_waitid(&parent, &mut wait));
+        assert_eq!(wait.result[0], 0);
+    } else {
+        wait.arguments[1] = 32;
+        wait.arguments[3] = 1000; // rusage copyout failure must also retain child
+        assert!(dispatch_wait4(&parent, &mut wait));
+        assert_eq!(wait.result[0], 14);
+        assert!(pid_exists(child));
+        wait.arguments[3] = 64;
+        assert!(dispatch_wait4(&parent, &mut wait));
+        assert_eq!(wait.result[0], child as u64);
+        assert_eq!(i32::from_le_bytes(memory[32..36].try_into().unwrap()), 15);
+    }
+    assert!(!pid_exists(child));
+    assert!(poll_proc_watch(child, identity.as_ref(), NOTE_EXITSTATUS,
+        &mut 0, &mut 0, &mut delivered).is_none());
+    assert_eq!(poll_proc_watch(child, retry_identity.as_ref(), NOTE_EXITSTATUS,
+        &mut 0, &mut 0, &mut false), Some((NOTE_EXIT | NOTE_EXITSTATUS, 15)));
+}
+#[test]
+fn wait_copyout_fault_preserves_wait4_child() { assert_wait_copyout_retry(98_001, false); }
+#[test]
+fn wait_copyout_fault_preserves_waitid_child() { assert_wait_copyout_retry(98_002, true); }
+
+
+#[test]
+fn wait_copyout_claim_excludes_reentrant_waiter_and_releases_on_fault() {
+    use crate::darwin::{Process, TrapFrame};
+    struct Context {
+        parent: *const Process,
+        child: u32,
+        nested_result: u64,
+    }
+    unsafe extern "C" fn write(context: *const std::ffi::c_void, _: u64, _: *const u8, _: usize) -> u32 {
+        let ctx = &mut *(context as *mut Context);
+        let mut nested = TrapFrame::default();
+        nested.arguments = [ctx.child as u64, 0, 1, 0, 0, 0, 0, 0]; // WNOHANG
+        dispatch_wait4(&*ctx.parent, &mut nested);
+        ctx.nested_result = nested.result[0];
+        14
+    }
+    let child = 98_003;
+    let mut ctx = Context { parent: std::ptr::null(), child, nested_result: u64::MAX };
+    let mut parent = Box::new(Process::new(97_993, 1, 1));
+    ctx.parent = &*parent;
+    parent.host_context = (&mut ctx as *mut Context).cast();
+    parent.copy_out = Some(write);
+    register_process(child, parent.pid, 0, 0, "/synthetic/child");
+    mark_process_exited(child, 15);
+    let mut outer = TrapFrame::default();
+    outer.arguments = [child as u64, 32, 0, 0, 0, 0, 0, 0];
+    assert!(dispatch_wait4(&parent, &mut outer));
+    assert_eq!(outer.result[0], 14);
+    assert_eq!(ctx.nested_result, 0, "claimed child cannot be reaped by another waiter");
+    assert!(pid_exists(child));
+    outer.arguments[1] = 0;
+    assert!(dispatch_wait4(&parent, &mut outer));
+    assert_eq!(outer.result[0], child as u64);
+    assert!(!pid_exists(child));
+}
+
+#[test]
+fn wait_copyout_claim_cannot_reap_replacement_pid_or_its_watch() {
+    use crate::darwin::{Process, TrapFrame};
+    struct Context { parent: u32, child: u32 }
+    unsafe extern "C" fn write(context: *const std::ffi::c_void, _: u64, _: *const u8, _: usize) -> u32 {
+        let ctx = &*(context as *const Context);
+        register_process(ctx.child, ctx.parent, 0, 0, "/synthetic/replacement");
+        mark_process_exited(ctx.child, 0x0200);
+        0
+    }
+    let child = 98_004;
+    let mut ctx = Context { parent: 97_994, child };
+    let mut parent = Process::new(ctx.parent, 1, 1);
+    parent.host_context = (&mut ctx as *mut Context).cast();
+    parent.copy_out = Some(write);
+    register_process(child, parent.pid, 0, 0, "/synthetic/child");
+    let (_, _, old_identity) = current_proc_watch(child);
+    mark_process_exited(child, 15);
+    let mut wait = TrapFrame::default();
+    wait.arguments = [child as u64, 32, 0, 0, 0, 0, 0, 0];
+    assert!(dispatch_wait4(&parent, &mut wait));
+    assert_eq!(wait.result[0], 10, "old claim cannot reap replacement");
+    assert!(pid_exists(child));
+    let (_, _, new_identity) = current_proc_watch(child);
+    assert_eq!(poll_proc_watch(child, old_identity.as_ref(), NOTE_EXITSTATUS,
+        &mut 0, &mut 0, &mut false), Some((NOTE_EXIT | NOTE_EXITSTATUS, 15)));
+    assert_eq!(poll_proc_watch(child, new_identity.as_ref(), NOTE_EXITSTATUS,
+        &mut 0, &mut 0, &mut false), Some((NOTE_EXIT | NOTE_EXITSTATUS, 0x0200)));
+    wait.arguments[1] = 0;
+    assert!(dispatch_wait4(&parent, &mut wait));
+    assert_eq!(wait.result[0], child as u64);
+    assert!(!pid_exists(child));
+}
+
+#[test]
+fn wait_copyout_claim_blocks_concurrent_waiter_and_wakes_on_release() {
+    use crate::darwin::{Process, TrapFrame};
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::time::Duration;
+    struct Context { entered: Sender<()>, release: Receiver<()> }
+    unsafe extern "C" fn write(context: *const std::ffi::c_void, _: u64, _: *const u8, _: usize) -> u32 {
+        let ctx = &*(context as *const Context);
+        let _ = ctx.entered.send(());
+        let _ = ctx.release.recv_timeout(Duration::from_secs(3));
+        14
+    }
+    let child = 98_005;
+    let ppid = 97_995;
+    register_process(child, ppid, 0, 0, "/synthetic/child");
+    let (_, _, watch) = current_proc_watch(child);
+    mark_process_exited(child, 15);
+    let (entered_tx, entered_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let outer = std::thread::spawn(move || {
+        let mut ctx = Context { entered: entered_tx, release: release_rx };
+        let mut parent = Process::new(ppid, 1, 1);
+        parent.host_context = (&mut ctx as *mut Context).cast();
+        parent.copy_out = Some(write);
+        let mut wait = TrapFrame::default();
+        wait.arguments = [child as u64, 32, 0, 0, 0, 0, 0, 0];
+        dispatch_wait4(&parent, &mut wait);
+        wait.result[0]
+    });
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let competitor = Process::new(ppid, 1, 1);
+    let mut nonblocking = TrapFrame::default();
+    nonblocking.arguments = [child as u64, 0, 1, 0, 0, 0, 0, 0];
+    dispatch_wait4(&competitor, &mut nonblocking);
+    let observed = nonblocking.result[0];
+    let (done_tx, done_rx) = channel();
+    let second = std::thread::spawn(move || {
+        let p = Process::new(ppid, 1, 1);
+        let mut wait = TrapFrame::default();
+        wait.arguments[0] = child as u64;
+        dispatch_wait4(&p, &mut wait);
+        let _ = done_tx.send(wait.result[0]);
+    });
+    let premature = done_rx.recv_timeout(Duration::from_millis(100));
+    release_tx.send(()).unwrap();
+    assert_eq!(outer.join().unwrap(), 14);
+    assert_eq!(observed, 0);
+    assert!(matches!(premature, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), child as u64);
+    second.join().unwrap();
+    assert!(!pid_exists(child));
+    assert_eq!(poll_proc_watch(child, watch.as_ref(), NOTE_EXITSTATUS,
+        &mut 0, &mut 0, &mut false), Some((NOTE_EXIT | NOTE_EXITSTATUS, 15)));
+}
