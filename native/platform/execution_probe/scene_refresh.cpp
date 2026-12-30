@@ -17,7 +17,13 @@ void SpringBoardOpenAppTimerCallback(void *, void *)
 {
     if (!hm_ios_simulator_has_pending_open_app()) return;
     std::string bundleId;
-    if (!hm_ios_simulator_take_pending_open_app(bundleId) || bundleId.empty()) return;
+    uint64_t sequence = 0;
+    if (!hm_ios_simulator_take_pending_open_app(bundleId, sequence) || bundleId.empty()) return;
+    const bool isUrl = bundleId.find("://") != std::string::npos;
+    const char *logTarget = isUrl ? "<url>" : bundleId.c_str();
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+        "SpringBoard openApp dispatch seq=%{public}llu",
+        static_cast<unsigned long long>(sequence));
 
     GuestX18Guard x18Guard;
     auto *previousProbe = activeProbe;
@@ -34,7 +40,6 @@ void SpringBoardOpenAppTimerCallback(void *, void *)
             : nullptr;
         bool lsOk = false;
         bool uiOk = false;
-        const bool isUrl = bundleId.find("://") != std::string::npos;
         if (nsBid && isUrl) {
             void *urlCls = calls.getClass("NSURL");
             void *nsUrl = urlCls ? calls.callObjects(urlCls, "URLWithString:", nsBid) : nullptr;
@@ -79,11 +84,13 @@ void SpringBoardOpenAppTimerCallback(void *, void *)
             }
         }
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-            "SpringBoard openApp target=%{public}s url=%{public}d lsOk=%{public}d uiOk=%{public}d",
-            bundleId.c_str(), isUrl ? 1 : 0, lsOk ? 1 : 0, uiOk ? 1 : 0);
+            "SpringBoard openApp target=%{public}s url=%{public}d lsOk=%{public}d uiOk=%{public}d seq=%{public}llu",
+            logTarget, isUrl ? 1 : 0, lsOk ? 1 : 0, uiOk ? 1 : 0,
+            static_cast<unsigned long long>(sequence));
     } else {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSim",
-            "SpringBoard openApp faulted bundleId=%{public}s", bundleId.c_str());
+            "SpringBoard openApp faulted bundleId=%{public}s seq=%{public}llu",
+            logTarget, static_cast<unsigned long long>(sequence));
     }
     activeProbe = previousProbe;
     inspectingUiSnapshot = previousInspecting;

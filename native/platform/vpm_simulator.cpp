@@ -1,4 +1,5 @@
 #include "vpm_simulator_internal.h"
+#include "open_app_mailbox.h"
 #include "execution_probe/jsvm_bridge.h"
 #include "execution_probe/process_profile.h"
 #include "execution_probe/webkit_bridge.h"
@@ -41,10 +42,7 @@ SimulatorState &Sim()
 }
 
 std::atomic<uint64_t> g_activeProjectedWindowHandle {0};
-std::mutex g_pendingOpenAppMutex;
-std::string g_pendingOpenAppBundleId;
-std::atomic<uint64_t> g_pendingOpenAppSeq {0};
-std::atomic<uint64_t> g_handledOpenAppSeq {0};
+static OpenAppMailbox g_pendingOpenApp;
 std::atomic<uint64_t> g_pendingTouchDownNs {0};
 std::mutex g_touchCoalesceMutex;
 PendingTouchMove g_pendingMoves[5] {};
@@ -807,14 +805,11 @@ void hm_ios_simulator_clear_active_projected_window(uint64_t sessionHandle)
 bool hm_ios_simulator_open_app(const std::string &bundleId)
 {
     if (bundleId.empty()) return false;
-    {
-        std::lock_guard<std::mutex> lock(g_pendingOpenAppMutex);
-        g_pendingOpenAppBundleId = bundleId;
-    }
-    const uint64_t seq = g_pendingOpenAppSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const uint64_t seq = g_pendingOpenApp.Publish(bundleId);
+    const bool isUrl = bundleId.find("://") != std::string::npos;
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
         "Queued VPM open_app bundleId=%{public}s seq=%{public}llu",
-        bundleId.c_str(), static_cast<unsigned long long>(seq));
+        isUrl ? "<url>" : bundleId.c_str(), static_cast<unsigned long long>(seq));
     return true;
 }
 
@@ -826,28 +821,17 @@ extern "C" bool hm_ios_simulator_open_app_c(const char *bundleId)
 
 bool hm_ios_simulator_has_pending_open_app()
 {
-    return g_pendingOpenAppSeq.load(std::memory_order_acquire) !=
-        g_handledOpenAppSeq.load(std::memory_order_acquire);
+    return g_pendingOpenApp.HasPending();
 }
 
-bool hm_ios_simulator_take_pending_open_app(std::string &outBundleId)
+bool hm_ios_simulator_take_pending_open_app(std::string &outBundleId, uint64_t &outSequence)
 {
-    const uint64_t pending = g_pendingOpenAppSeq.load(std::memory_order_acquire);
-    const uint64_t handled = g_handledOpenAppSeq.load(std::memory_order_acquire);
-    if (pending == handled) return false;
     // Wait until SpringBoard has finished initial Home Screen bring-up before
     // requesting FrontBoard/LaunchServices to open the target app.
     if (!g_prewarmHomeReady.load(std::memory_order_acquire) &&
         Sim().presentedFrames.load(std::memory_order_acquire) < 30) {
         return false;
     }
-    std::lock_guard<std::mutex> lock(g_pendingOpenAppMutex);
-    if (g_pendingOpenAppBundleId.empty()) {
-        g_handledOpenAppSeq.store(pending, std::memory_order_release);
-        return false;
-    }
-    outBundleId = g_pendingOpenAppBundleId;
-    g_handledOpenAppSeq.store(pending, std::memory_order_release);
-    return true;
+    return g_pendingOpenApp.Take(outBundleId, outSequence);
 }
 
