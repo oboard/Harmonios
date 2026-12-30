@@ -125,13 +125,14 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         ".launchd.compiled_only_v80"
     });
     let cur_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
+    crate::services::profile::load_persisted_overrides(ios_root);
     let mut native_profile = crate::services::profile::enabled_profile_summary();
     if sysctl::is_watchos() {
         // Re-prune existing Watch instances from launchd.plist.orig.
         native_profile.push_str(";watch_nfc=off");
     }
     let stamp_expected = format!(
-        "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=16;native={}\n",
+        "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=21;native={}\n",
         targets_arr.len(),
         cur_cache_len,
         u8::from(pkd_daemon_ready),
@@ -176,9 +177,11 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     // stay on-demand (or eager in `EAGER_CORE_BOOT_LABELS`).
     const DISABLED_HARDWARE_OR_TELEMETRY_LABELS: &[&str] = &[
         // Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing.
+        // Keep fairplayd.H2/A2 disabled to prevent synchronous locationd deadlock.
         "com.apple.fairplayd.H2",
         "com.apple.fairplayd.A2",
         "com.apple.CoreAuthentication.daemon",
+        "com.apple.communicationtrustd",
         "com.apple.watchdogd",
         "com.apple.DumpPanic",
         "com.apple.dt.remotepairingdeviced",
@@ -327,15 +330,12 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "com.apple.backupd",
         "com.apple.ind",
         "com.apple.ndoagent",
-        "com.apple.devicecheckd",
-        "com.apple.amsengagementd",
         "com.apple.watchlistd",
         "com.apple.videosubscriptionsd",
         "com.apple.gamed",
         "com.apple.gamepolicyd",
         "com.apple.passd",
         "com.apple.seserviced",
-        "com.apple.frauddefensed",
         // Routine / Maps Push / Health.
         "com.apple.routined",
         "com.apple.Maps.mapspushd",
@@ -801,7 +801,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
     {
         let new_cache_len = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
         let stamp_final = format!(
-            "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=16;native={}\n",
+            "targets={};cache_len={};pkd_ready={};assistive=1;wallpaper={};widgets={};camera={};boot_fast=21;native={}\n",
             targets_arr.len(),
             new_cache_len,
             u8::from(pkd_daemon_ready),
