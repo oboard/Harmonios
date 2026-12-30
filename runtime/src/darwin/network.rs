@@ -361,18 +361,10 @@ fn connect(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
     }
 }
 
-/// Only oversized calls need to distinguish stream partial I/O from atomic
-/// datagrams. Query the actual leased Unix host descriptor, not a guest
-/// supplied number or cached per-guest type that could be stale after dup.
+/// Query the actual leased Unix host descriptor, not a guest-supplied
+/// number or cached per-guest type that could be stale after dup.
 #[cfg(unix)]
-fn large_io_is_datagram(
-    process: &Process,
-    host: &DescriptorLease<'_>,
-    length: u64,
-) -> Result<bool, u32> {
-    if length <= IO_CAPACITY as u64 {
-        return Ok(false);
-    }
+fn socket_is_datagram(process: &Process, host: &DescriptorLease<'_>) -> Result<bool, u32> {
     let mut kind: libc::c_int = 0;
     let mut size = std::mem::size_of_val(&kind) as libc::socklen_t;
     let gate = HostGate::new(process);
@@ -397,13 +389,22 @@ fn large_io_is_datagram(
 }
 
 #[cfg(not(unix))]
-fn large_io_is_datagram(
-    _process: &Process,
-    _host: &DescriptorLease<'_>,
-    _length: u64,
-) -> Result<bool, u32> {
+fn socket_is_datagram(_process: &Process, _host: &DescriptorLease<'_>) -> Result<bool, u32> {
     // Non-Unix hosts do not expose this POSIX descriptor query.
     Ok(false)
+}
+
+/// Only oversized ordinary socket I/O needs to distinguish partial streams
+/// from atomic datagrams.
+fn large_io_is_datagram(
+    process: &Process,
+    host: &DescriptorLease<'_>,
+    length: u64,
+) -> Result<bool, u32> {
+    if length <= IO_CAPACITY as u64 {
+        return Ok(false);
+    }
+    socket_is_datagram(process, host)
 }
 
 fn socket_io_buffer<'a>(
@@ -1026,7 +1027,15 @@ pub(super) fn recvmsg_x(process: &Process, frame: &TrapFrame) -> Result<u64, u32
                 }
             };
         if count == 0 && processed > 0 {
-            break;
+            // A stream EOF is not another batch message. But a zero-length
+            // datagram has already been consumed (unless peeking) and must
+            // be reported with its actual source and length. If the socket
+            // type is unknown, preserve the existing partial-batch behavior.
+            // The normal zero-count exit below still ends this batch, so
+            // accounting for the datagram does not start another receive.
+            if !matches!(socket_is_datagram(process, &host), Ok(true)) {
+                break;
+            }
         }
 
         let mut remaining = &buf[..count];
@@ -2369,6 +2378,299 @@ mod tests {
                     &host.memory[BUFFER as usize..BUFFER as usize + second.len()],
                     second.as_slice()
                 );
+            }
+        }
+
+        const BATCH_HDR: u64 = 0x300;
+        const BATCH_IOV: u64 = 0x500;
+        const BATCH_NAME: u64 = 0x700;
+
+        fn put_iov(host: &mut Host, iov: u64, base: u64, len: u64) {
+            let i = iov as usize;
+            host.memory[i..i + 8].copy_from_slice(&base.to_le_bytes());
+            host.memory[i + 8..i + 16].copy_from_slice(&len.to_le_bytes());
+        }
+
+        fn batch_reset(host: &mut Host, source: bool, count: usize) {
+            for i in 0..count {
+                let hdr = BATCH_HDR as usize + i * 56;
+                let iov = BATCH_IOV + i as u64 * 32;
+                let name = BATCH_NAME + i as u64 * 32;
+                let base = BUFFER + i as u64 * 0x100;
+                host.memory[hdr..hdr + 56].fill(0);
+                if source {
+                    host.memory[hdr..hdr + 8].copy_from_slice(&name.to_le_bytes());
+                    host.memory[hdr + 8..hdr + 12].copy_from_slice(&28u32.to_le_bytes());
+                }
+                host.memory[hdr + 16..hdr + 24].copy_from_slice(&iov.to_le_bytes());
+                host.memory[hdr + 24..hdr + 28].copy_from_slice(&2u32.to_le_bytes());
+                host.memory[hdr + 44..hdr + 48].copy_from_slice(&0xa5a5_a5a5u32.to_le_bytes());
+                host.memory[hdr + 48..hdr + 56].copy_from_slice(&u64::MAX.to_le_bytes());
+                host.memory[base as usize..base as usize + 0x100].fill(0xa5);
+                host.memory[name as usize..name as usize + 32].fill(0xa5);
+                put_iov(host, iov, base, 2);
+                put_iov(host, iov + 16, base + 0x40, 8);
+            }
+        }
+
+        fn batch_len(host: &Host, index: usize) -> u64 {
+            let i = BATCH_HDR as usize + index * 56 + 48;
+            u64::from_le_bytes(host.memory[i..i + 8].try_into().unwrap())
+        }
+
+        fn batch_check(host: &Host, index: usize, body: &[u8], source: Option<&[u8]>) {
+            let hdr = BATCH_HDR as usize + index * 56;
+            assert_eq!(batch_len(host, index), body.len() as u64);
+            assert_eq!(&host.memory[hdr + 44..hdr + 48], &0u32.to_le_bytes());
+            let base = BUFFER as usize + index * 0x100;
+            let n0 = body.len().min(2);
+            assert_eq!(&host.memory[base..base + n0], &body[..n0]);
+            assert_eq!(host.memory[base + n0], 0xa5);
+            let tail = &body[n0..];
+            assert_eq!(&host.memory[base + 0x40..base + 0x40 + tail.len()], tail);
+            assert_eq!(host.memory[base + 0x40 + tail.len()], 0xa5);
+            if let Some(src) = source {
+                let name = BATCH_NAME as usize + index * 32;
+                assert_eq!(
+                    &host.memory[hdr + 8..hdr + 12],
+                    &(src.len() as u32).to_le_bytes()
+                );
+                assert_eq!(&host.memory[name..name + src.len()], src);
+                assert_eq!(host.memory[name + src.len()], 0xa5);
+            }
+        }
+
+        fn batch_call(p: &Process, g: u32, first: usize, count: u64) -> TrapFrame {
+            dispatch(
+                p,
+                480,
+                [
+                    g as u64,
+                    BATCH_HDR + first as u64 * 56,
+                    count,
+                    0x80,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            )
+        }
+
+        #[test]
+        fn recvmsgx_reports_empty_middle_and_leaves_next_datagram() {
+            for v6 in [false, true] {
+                let (local, peer) = pair(v6, false);
+                let dest = local.local_addr().unwrap();
+                let src = guest_addr(peer.local_addr().unwrap());
+                let mut host = Host::new();
+                let (p, g) = install(&mut host, local.into_raw_fd());
+                batch_reset(&mut host, true, 3);
+                for packet in [b"first".as_slice(), b"".as_slice(), b"third".as_slice()] {
+                    assert_eq!(peer.send_to(packet, dest).unwrap(), packet.len());
+                }
+                let first = batch_call(&p, g, 0, 3);
+                assert_eq!(first.nzcv & super::super::super::CARRY, 0);
+                let zero_len = batch_len(&host, 1);
+                assert_eq!(
+                    batch_len(&host, 2),
+                    u64::MAX,
+                    "do not consume following packet in same batch"
+                );
+                let next = batch_call(&p, g, 2, 1);
+                batch_check(&host, 2, b"third", Some(&src));
+                eprintln!(
+                    "recvmsg_x first count={} empty recorded length={} next count={}",
+                    first.result[0], zero_len, next.result[0]
+                );
+                assert_eq!(
+                    (first.result[0], zero_len, next.result[0]),
+                    (2, 0, 1),
+                    "a consumed empty datagram must be reported exactly once"
+                );
+                batch_check(&host, 0, b"first", Some(&src));
+                batch_check(&host, 1, b"", Some(&src));
+            }
+        }
+
+        #[test]
+        fn recvmsgx_reports_empty_last_without_reading_extra_packet() {
+            for v6 in [false, true] {
+                let (local, peer) = pair(v6, false);
+                let dest = local.local_addr().unwrap();
+                let src = guest_addr(peer.local_addr().unwrap());
+                let mut host = Host::new();
+                let (p, g) = install(&mut host, local.into_raw_fd());
+                batch_reset(&mut host, true, 3);
+                for packet in [b"first".as_slice(), b"".as_slice()] {
+                    assert_eq!(peer.send_to(packet, dest).unwrap(), packet.len());
+                }
+                let first = batch_call(&p, g, 0, 3);
+                let next = batch_call(&p, g, 2, 1);
+                assert_eq!(next.result[0], 35);
+                assert_ne!(next.nzcv & super::super::super::CARRY, 0);
+                assert_eq!(batch_len(&host, 2), u64::MAX);
+                assert_eq!((first.result[0], batch_len(&host, 1)), (2, 0));
+                batch_check(&host, 0, b"first", Some(&src));
+                batch_check(&host, 1, b"", Some(&src));
+            }
+        }
+
+        #[test]
+        fn recvmsgx_first_empty_and_error_after_partial_keep_existing_short_batch() {
+            for v6 in [false, true] {
+                let (local, peer) = pair(v6, false);
+                let dest = local.local_addr().unwrap();
+                let src = guest_addr(peer.local_addr().unwrap());
+                let mut host = Host::new();
+                let (p, g) = install(&mut host, local.into_raw_fd());
+                batch_reset(&mut host, true, 3);
+                for packet in [b"".as_slice(), b"next".as_slice()] {
+                    assert_eq!(peer.send_to(packet, dest).unwrap(), packet.len());
+                }
+                let first = batch_call(&p, g, 0, 3);
+                assert_eq!(first.result[0], 1);
+                batch_check(&host, 0, b"", Some(&src));
+                assert_eq!(batch_len(&host, 1), u64::MAX);
+                let second = batch_call(&p, g, 1, 2);
+                // First nonempty message then EAGAIN: return one success and no extra slot.
+                assert_eq!(second.result[0], 1);
+                batch_check(&host, 1, b"next", Some(&src));
+                assert_eq!(batch_len(&host, 2), u64::MAX);
+                let empty = batch_call(&p, g, 2, 1);
+                assert_eq!(empty.result[0], 35);
+                assert_ne!(empty.nzcv & super::super::super::CARRY, 0);
+            }
+        }
+
+        #[test]
+        fn recvmsgx_tcp_partial_then_eof_does_not_report_extra_data() {
+            use std::io::Write;
+            for v6 in [false, true] {
+                let listener = TcpListener::bind(addr(v6)).unwrap();
+                let local = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                let (mut peer, _) = listener.accept().unwrap();
+                let mut host = Host::new();
+                let (p, g) = install(&mut host, local.into_raw_fd());
+                batch_reset(&mut host, false, 2);
+                peer.write_all(b"first").unwrap();
+                peer.shutdown(std::net::Shutdown::Write).unwrap();
+                let first = batch_call(&p, g, 0, 2);
+                assert_eq!(first.result[0], 1);
+                batch_check(&host, 0, b"first", None);
+                assert_eq!(
+                    batch_len(&host, 1),
+                    u64::MAX,
+                    "TCP EOF after data is not another datagram"
+                );
+            }
+        }
+
+        fn large_scatter_header(
+            host: &mut Host,
+            source: &[u8],
+            first: u64,
+            second: u64,
+            batch: bool,
+        ) {
+            let hdr = BATCH_HDR as usize;
+            host.memory[hdr..hdr + 56].fill(0);
+            host.memory[hdr..hdr + 8].copy_from_slice(&BATCH_NAME.to_le_bytes());
+            host.memory[hdr + 8..hdr + 12].copy_from_slice(&(source.len() as u32).to_le_bytes());
+            host.memory[hdr + 16..hdr + 24].copy_from_slice(&BATCH_IOV.to_le_bytes());
+            host.memory[hdr + 24..hdr + 28].copy_from_slice(&2u32.to_le_bytes());
+            host.memory[BATCH_NAME as usize..BATCH_NAME as usize + source.len()]
+                .copy_from_slice(source);
+            put_iov(host, BATCH_IOV, BUFFER, first);
+            put_iov(host, BATCH_IOV + 16, BUFFER + 0x3000, second);
+            if batch {
+                host.memory[hdr + 48..hdr + 56].copy_from_slice(&u64::MAX.to_le_bytes());
+            }
+        }
+
+        #[test]
+        fn ordinary_and_batch_scatter_udp_larger_than_4k_control() {
+            for v6 in [false, true] {
+                for batch in [false, true] {
+                    let (local, peer) = pair(v6, false);
+                    let dst = guest_addr(peer.local_addr().unwrap());
+                    let source = guest_addr(peer.local_addr().unwrap());
+                    let dest = local.local_addr().unwrap();
+                    let mut host = Host::new();
+                    let (p, g) = install(&mut host, local.into_raw_fd());
+                    let data = payload(8192);
+                    large_scatter_header(&mut host, &dst, 5000, 3192, batch);
+                    host.memory[BUFFER as usize..BUFFER as usize + 5000]
+                        .copy_from_slice(&data[..5000]);
+                    host.memory[BUFFER as usize + 0x3000..BUFFER as usize + 0x3000 + 3192]
+                        .copy_from_slice(&data[5000..]);
+                    let send = if batch {
+                        dispatch(&p, 481, [g as u64, BATCH_HDR, 1, 0, 0, 0, 0, 0])
+                    } else {
+                        dispatch(&p, 28, [g as u64, BATCH_HDR, 0, 0, 0, 0, 0, 0])
+                    };
+                    assert_eq!(send.nzcv & super::super::super::CARRY, 0);
+                    assert_eq!(send.result[0], if batch { 1 } else { 8192 });
+                    if batch {
+                        assert_eq!(batch_len(&host, 0), 8192);
+                    }
+                    let mut got = vec![0; 8192];
+                    assert_eq!(peer.recv_from(&mut got).unwrap().0, 8192);
+                    assert_eq!(got, data);
+
+                    assert_eq!(peer.send_to(&data, dest).unwrap(), data.len());
+                    large_scatter_header(&mut host, &[0xa5; 28], 5000, 3192, batch);
+                    host.memory[BUFFER as usize..BUFFER as usize + 5001].fill(0xa5);
+                    host.memory[BUFFER as usize + 0x3000..BUFFER as usize + 0x3000 + 3193]
+                        .fill(0xa5);
+                    let recv = if batch {
+                        batch_call(&p, g, 0, 1)
+                    } else {
+                        dispatch(&p, 27, [g as u64, BATCH_HDR, 0, 0, 0, 0, 0, 0])
+                    };
+                    assert_eq!(recv.nzcv & super::super::super::CARRY, 0);
+                    assert_eq!(recv.result[0], if batch { 1 } else { 8192 });
+                    if batch {
+                        assert_eq!(batch_len(&host, 0), 8192);
+                    }
+                    assert_eq!(
+                        &host.memory[BUFFER as usize..BUFFER as usize + 5000],
+                        &data[..5000]
+                    );
+                    assert_eq!(
+                        &host.memory[BUFFER as usize + 0x3000..BUFFER as usize + 0x3000 + 3192],
+                        &data[5000..]
+                    );
+                    assert_eq!(host.memory[BUFFER as usize + 5000], 0xa5);
+                    assert_eq!(host.memory[BUFFER as usize + 0x3000 + 3192], 0xa5);
+                    assert_eq!(
+                        &host.memory[BATCH_NAME as usize..BATCH_NAME as usize + source.len()],
+                        source.as_slice()
+                    );
+                    assert_eq!(
+                        &host.memory[BATCH_HDR as usize + 8..BATCH_HDR as usize + 12],
+                        &(source.len() as u32).to_le_bytes()
+                    );
+                    assert_eq!(
+                        &host.memory[BATCH_HDR as usize + 44..BATCH_HDR as usize + 48],
+                        &0u32.to_le_bytes()
+                    );
+
+                    // The standard recvmsg already carries host MSG_TRUNC for
+                    // a caller-short receive. recvmsg_x flags are a separate ABI.
+                    if !batch {
+                        assert_eq!(peer.send_to(&data, dest).unwrap(), 8192);
+                        large_scatter_header(&mut host, &[0xa5; 28], 100, 200, false);
+                        let short = dispatch(&p, 27, [g as u64, BATCH_HDR, 0, 0, 0, 0, 0, 0]);
+                        assert_eq!(short.result[0], 300);
+                        let flags = u32::from_le_bytes(
+                            host.memory[BATCH_HDR as usize + 44..BATCH_HDR as usize + 48]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        assert_ne!(flags & 0x10, 0);
+                    }
+                }
             }
         }
 
