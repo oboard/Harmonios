@@ -1336,11 +1336,16 @@ mod tests {
         assert_eq!(out, vec![(0x1001, vec![]), (0x200c, vec![1, 0])]);
     }
 
+    // The virtual worker and direct FFI tests share production scan snapshots
+    // and event queue. Serialize only these tests, not the pure encoder tests.
+    static TEST_TRANSPORT_LOCK: Mutex<()> = Mutex::new(());
+
     // Exercise the actual virtual worker with private *local* anonymous pipes,
     // not Bluetooth, hardware, HDC or guest device state. This also verifies
     // close-on-invalid input, not merely a helper result.
     #[cfg(unix)]
     fn worker_replies(chunks: &[&[u8]]) -> Vec<u8> {
+        let _transport = TEST_TRANSPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::fs::File;
         use std::io::{Read, Write};
         use std::os::fd::FromRawFd;
@@ -1484,6 +1489,37 @@ mod tests {
         assert!(unsafe { encode_host_le_advertisement(&addr, 0, true, -40, std::ptr::null(), 3) }.is_empty());
         // Overlength is rejected before touching the caller buffer.
         assert!(unsafe { encode_host_le_advertisement(&addr, 0, true, -40, std::ptr::null(), usize::MAX) }.is_empty());
+    }
+
+    #[test]
+    fn host_le_ffi_does_not_queue_reports_from_overlength_data() {
+        let _transport = TEST_TRANSPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Save and restore the private test process's globals. Other in-module
+        // workers take the same lock and cannot consume this test's events.
+        let previous_active = SNAPSHOT_LE_ACTIVE.swap(true, Ordering::AcqRel);
+        let saved = std::mem::take(&mut *event_queue().lock().unwrap());
+        let mut raw = [0x55u8; 63];
+        raw[0] = 30;
+        raw[1] = 0xff;
+        raw[31] = 30;
+        raw[32] = 0xff;
+        raw[62] = 1;
+        let addr = [1u8, 2, 3, 4, 5, 6];
+        unsafe {
+            hm_bt_add_le_adv(addr.as_ptr(), 0, true, -40, raw.as_ptr(), raw.len());
+        }
+        let invalid = std::mem::take(&mut *event_queue().lock().unwrap());
+        // Positive control proves scan gating and actual queue wiring are live.
+        unsafe {
+            hm_bt_add_le_adv(addr.as_ptr(), 0, true, -40, raw.as_ptr(), 62);
+        }
+        let valid = std::mem::replace(&mut *event_queue().lock().unwrap(), saved);
+        SNAPSHOT_LE_ACTIVE.store(previous_active, Ordering::Release);
+        assert!(invalid.is_empty(), "overlength report enqueued {} event(s)", invalid.len());
+        assert_eq!(
+            valid.into_iter().collect::<Vec<_>>(),
+            encode_le_advertisement(&addr, 0, true, -40, &raw[..62])
+        );
     }
 
 }
