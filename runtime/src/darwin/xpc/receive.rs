@@ -193,12 +193,13 @@ pub(in crate::darwin) fn receive(process: &Process, frame: &TrapFrame) -> Option
         {
             logged_sim_wait = true;
             let exe = crate::darwin::vpm_proc::executable_of(process.pid);
+            let exe_short = exe.rsplit('/').next().unwrap_or(&exe);
             let owner_info = crate::mach_hub::MachHub::global().describe_port_target(process.pid, port);
             console_line(
                 process,
                 format_args!(
-                    "SimXpcWait >=3s: pid={} exe={} port=0x{port:x} opts=0x{:x} ({owner_info})",
-                    process.pid, exe, a[1]
+                    "SimXpcWait >=3s: pid={} ({exe_short}) port=0x{port:x} opts=0x{:x} ({owner_info})",
+                    process.pid, a[1]
                 ),
             );
             if owner_info.contains("holders=[]") || owner_info == "local-only" {

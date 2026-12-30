@@ -1,3 +1,15 @@
+### 2026-12-31 根治时间片守护进程 `BUG IN LIBDISPATCH` 崩溃循环，QQ 音乐突破死锁（`v1001738`–`v1001746`）
+
+- **提交**：`d9e43cd4`（`fix(vpm): remove underPressure and guard fg pid`）、`f8fa7554`（`fix(workers): hold timeshare slot during upcall`）。
+- **根因与修复**：
+  1. **`pressure-bg-app` 误杀前台 QQ 音乐**（`v1001734` `pid=92`）：启动 1.4s 后预热 `/Applications/MobileCal.app` 抢占 `foregroundAppPid`，导致 QQ 音乐被误标 `backgroundedNs != 0` 并在 `rss=4953MB` 时被 Pass C `kill -9`。已在 [vpm_simulator_launch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator_launch.cpp) 提取 `UpdateForegroundAppLocked` 禁止 `/Applications/` 预热应用抢占活跃 `/Bundle/Application/` 应用；在 [vpm_simulator.cpp](file:///Users/oboard/Development/Harmonios/native/platform/vpm_simulator.cpp) 移除 Pass C `underPressure` 并删除未使用的 `vpm_memory_pressure.h` / `tests/native_vpm_memory_pressure.cpp`。
+  2. **`SimXpcWait` 日志防截断 & `hmruntime/.cxx` 缓存坑**（`v1001744`, `payloadSha256: b89b8448d2ee5bf6`）：[receive.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/xpc/receive.rs#L195-L205) 改为仅输出可执行文件 basename（如 `(QQMusic)`），并注意 CMake 实际链接 `hmruntime/.cxx/.../libharmonios_runtime.a` 而非 `runtime/target/`。修复后抓到 QQ 音乐主线程（`pid=149`, `tid=51229`, `port=0x1703`）永久阻塞在 `svc=conn:com.apple.cache_delete.public`。
+  3. **全局 `Workqueue SIGTRAP` 崩溃循环（`BUG IN LIBDISPATCH: Locking the manager should not fail`）**：从 `deleted`（`pid=170`）最早崩溃报告（`pid_170_1798647743.txt`）定位：`worker=65541` 在 `_dispatch_mgr_invoke`（`cache+0x2f718960`）内读取 `___stack_chk_guard` GOT（`0x7e89ed0968`）触发 `SIGSEGV`（`probe dump` 验证地址本身有效），`siglongjmp` 跳出后永久留下 `_dispatch_mgr_q` 锁（`x8=0x40021000002f00`）。根因在 [workers.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/workers.cpp#L554-L575)：`GuestWaitLeave()` 在进入 `hm_enter_workqueue_thread` 前释放了 `hm_timeshare_slot_release()`，导致同槽位其他守护进程在 `SwapInFrom`/`WipeSlot` 时将运行中页改为 `PROT_NONE`。改为仅对 `timeSharedSlot >= 0` 的共享槽位守护进程重新持有 `GuestWaitEnter()`（独立槽位进程保持并发）；同时新增 [hm_log.h](file:///Users/oboard/Development/Harmonios/native/platform/hm_log.h) 统一日志标签（`HM/BOOT`、`HM/VPM`、`HM/IPC`、`HM/DISP`、`HM/NET`、`HM/AUDIO`、`HM/MEM`、`HM/UI`、`HM/INPUT`、`HM/KITS`、`HM/CRASH`、`HM/IOKIT`）。
+- **真机验证（`MRT-AL10` / `v1001746` / `hmruntime payloadSha256: 7e45885ea58cb015`）**：
+  - `BOOT_READY firstBoot=0 elapsedMs=13951 frames=93 flags=0x1`（13.95s）；**全程 `Workqueue SIGTRAP count: 0`**（此前每秒上百次）；`0` 次 `pressure-bg-app` 误杀。
+  - `QQMusic`（`pid=241`）突破 `com.apple.cache_delete.public` 死锁，成功渲染搜索框 `刘宇宁 近期热门`、全部 6 个顶部 Tab（`推荐`/`乐馆`/`儿童`/`刷歌`/`AI作歌`/`AI唱`）、底部 mini 播放器 `QQ 音乐 听我想听` 及 5 个底部 Tab。
+- **待续（QQ 音乐首页推荐流）**：`pid=241` 随后主线程在 `PC cache+0xc56e8e4`（`fault address 0x0`, `bytes=2000c03d...`, `x0=0, x1=0`, `lr=app+0x1327d344`, `bt=app+0x1338afa4 <- ... <- cache+0x47f85d4`）触发 `SIGSEGV`（偏移位于 `QQMusic` `__LINKEDIT` `0x12654000` 之后的内嵌框架，如 `libpag` / `hermes`），需进一步定位并修复该空指针以加载完整推荐卡片与歌曲列表。
+
 ### 2026-12-30 新增持久化 `device-identity`、安装器 `iossystm` 升级横幅与首连提速真机验证（`v1001732`）
 
 - **提交**：`db97f294`（`feat(installer): prompt for iossystm upgrades`）、`6e642a8c`（`feat(iokit): persist per-install device identity`）。
