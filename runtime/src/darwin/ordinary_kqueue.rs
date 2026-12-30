@@ -75,6 +75,8 @@ const STALLED_CLOCK_LIMIT: u32 = 1024;
 const USED: u32 = 1;
 const ENABLED: u32 = 2;
 const PENDING: u32 = 4;
+// Socket notes only: a TCP read-shutdown transition already delivered.
+const READ_SHUTDOWN_DELIVERED: u32 = 8;
 
 #[derive(Default)]
 struct Timer {
@@ -905,22 +907,23 @@ impl State {
             } else {
                 super::network::POLLOUT
             };
-            let (revents, data) =
+            let (revents, data, read_shutdown) =
                 super::network::socket_readiness(process, snapshot.ident as u32, interests)?;
-            let ready =
-                revents & (interests | super::network::POLLERR | super::network::POLLHUP) != 0;
+            let ready = read_shutdown
+                || revents & (interests | super::network::POLLERR | super::network::POLLHUP) != 0;
             if !ready {
                 if snapshot.state & PENDING != 0 {
                     note.begin_update();
-                    note.state.fetch_and(!PENDING, Ordering::Release);
+                    note.state.fetch_and(!(PENDING | READ_SHUTDOWN_DELIVERED), Ordering::Release);
                     note.end_update();
                 }
                 continue;
             }
-            if snapshot.flags & EV_CLEAR != 0 && snapshot.state & PENDING != 0 {
+            let new_shutdown = read_shutdown && snapshot.state & READ_SHUTDOWN_DELIVERED == 0;
+            if snapshot.flags & EV_CLEAR != 0 && snapshot.state & PENDING != 0 && !new_shutdown {
                 continue;
             }
-            let event = socket_event(snapshot, revents, data);
+            let event = socket_event(snapshot, revents, data, read_shutdown);
             copy_out_event_sized(process, write, output_address, &event, is_64)?;
             output_address += stride;
             count += 1;
@@ -928,7 +931,8 @@ impl State {
             if snapshot.flags & EV_ONESHOT != 0 {
                 note.clear();
             } else if snapshot.flags & EV_CLEAR != 0 {
-                note.state.fetch_or(PENDING, Ordering::Release);
+                let delivered = if read_shutdown { READ_SHUTDOWN_DELIVERED } else { 0 };
+                note.state.fetch_or(PENDING | delivered, Ordering::Release);
             }
             note.end_update();
         }
@@ -1161,13 +1165,14 @@ fn timer_event(snapshot: TimerSnapshot) -> [u8; KEVENT_SIZE as usize] {
     event
 }
 
-fn socket_event(snapshot: SocketSnapshot, revents: u32, data: i64) -> [u8; KEVENT_SIZE as usize] {
+fn socket_event(snapshot: SocketSnapshot, revents: u32, data: i64, read_shutdown: bool) -> [u8; KEVENT_SIZE as usize] {
     let mut event = [0u8; KEVENT_SIZE as usize];
     event[..8].copy_from_slice(&snapshot.ident.to_le_bytes());
     event[8..10].copy_from_slice(&snapshot.filter.to_le_bytes());
     let mut flags = snapshot.flags & !(EV_ADD | EV_DELETE | EV_RECEIPT | EV_DISABLE);
-    if revents & super::network::POLLHUP != 0 && data == 0 {
-        // Cached bytes remain readable after HUP; only an empty stream is EOF.
+    if read_shutdown || (revents & super::network::POLLHUP != 0 && data == 0) {
+        // A confirmed TCP receive shutdown can coexist with queued data.
+        // Retain the previous generic HUP handling for other descriptor states.
         flags |= EV_EOF;
     }
     event[10..12].copy_from_slice(&flags.to_le_bytes());
@@ -1209,6 +1214,7 @@ mod tests {
         available: i64,
         poll_error: u32,
         poll_calls: u32,
+        read_shutdown: bool,
     }
 
     impl Default for Host {
@@ -1225,6 +1231,7 @@ mod tests {
                 available: 0,
                 poll_error: 0,
                 poll_calls: 0,
+                read_shutdown: false,
             }
         }
     }
@@ -1307,6 +1314,7 @@ mod tests {
             }
             record.revents = host.revents;
             record.data = host.available;
+            record.reserved = u32::from(host.read_shutdown && record.reserved == 0x484d0001);
             if record.revents != 0 {
                 *ready += 1;
             }
@@ -1980,6 +1988,63 @@ mod tests {
         std::thread::sleep(Duration::from_millis(10));
         assert!(state.close(fd));
         assert_eq!(worker.join().unwrap(), Some(Err(EBADF)));
+    }
+
+    #[test]
+    fn socket_read_shutdown_flags_eof_with_pending_data_and_clear_transition() {
+        let mut host = Host::default();
+        let process = process(&mut host);
+        let state = &process.ordinary_kqueue;
+        assert_eq!(process.files.insert_socket(91), Some(3));
+        let fd = state.create();
+        put_timer(
+            &mut host,
+            1024,
+            &socket_change(3, EVFILT_READ, EV_ADD | EV_ENABLE | EV_CLEAR, 0x55),
+        );
+        host.revents = super::super::network::POLLIN;
+        host.available = 3;
+        assert_eq!(
+            state.kevent(&process, &frame(fd, 1024, 1, 4096, 1, 0)),
+            Some(Ok(1))
+        );
+        assert_eq!(output_u16(&host, 4096, 10) & EV_EOF, 0);
+        host.read_shutdown = true;
+        assert_eq!(
+            state.kevent(&process, &frame(fd, 0, 0, 32_768, 1, 0)),
+            Some(Err(EFAULT))
+        );
+        assert_eq!(
+            state.kevent(&process, &frame(fd, 0, 0, 4096, 1, 0)),
+            Some(Ok(1))
+        );
+        assert_ne!(output_u16(&host, 4096, 10) & EV_EOF, 0);
+        assert_eq!(output_u64(&host, 4096, 16), 3);
+        assert_eq!(
+            state.kevent(&process, &frame(fd, 0, 0, 4096, 1, 0)),
+            Some(Ok(0))
+        );
+
+        // Level-triggered read reports EOF even after queued bytes are consumed.
+        put_timer(
+            &mut host,
+            1024,
+            &socket_change(3, EVFILT_READ, EV_ADD | EV_ENABLE, 0x55),
+        );
+        host.available = 0;
+        assert_eq!(
+            state.kevent(&process, &frame(fd, 1024, 1, 4096, 1, 0)),
+            Some(Ok(1))
+        );
+        assert_ne!(output_u16(&host, 4096, 10) & EV_EOF, 0);
+        assert_eq!(output_u64(&host, 4096, 16), 0);
+        // Empty packet readiness without transport shutdown is not EOF.
+        host.read_shutdown = false;
+        assert_eq!(
+            state.kevent(&process, &frame(fd, 0, 0, 4096, 1, 0)),
+            Some(Ok(1))
+        );
+        assert_eq!(output_u16(&host, 4096, 10) & EV_EOF, 0);
     }
 
     #[test]

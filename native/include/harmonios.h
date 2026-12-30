@@ -115,7 +115,12 @@ void hm_process_set_network(HmProcess *process, HmNetSocketCreate create,
     HmNetShutdown shutdown, HmNetFcntl fcntl);
 // Stable readiness record. Event bits use Darwin POLLIN/POLLPRI/POLLOUT and
 // POLLERR/POLLHUP/POLLNVAL values; Native translates host poll flags explicitly.
-// data is the FIONREAD byte count for read results and zero for write results.
+// data is the FIONREAD byte count for read results and a capacity hint for write.
+// reserved is zero for regular poll/select. An ordinary kqueue READ probe may
+// request a TCP receive shutdown observation; Native returns the distinct
+// output marker or zero when unavailable. No guest poll bits are changed.
+#define HM_NET_POLL_WANT_TCP_READ_SHUTDOWN 0x484d0001u
+#define HM_NET_POLL_TCP_READ_SHUTDOWN 1u
 typedef struct {
     int32_t descriptor;
     uint32_t events;

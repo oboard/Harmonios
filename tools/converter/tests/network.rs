@@ -123,3 +123,45 @@ fn native_network_ipv6_datagrams_and_connected_peer() {
     }
     print!("{stdout}");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_network_tcp_read_shutdown_observation() {
+    let root = workspace();
+    let temporary = std::env::temp_dir().join(format!(
+        "harmonios-native-network-halfclose-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&temporary);
+    fs::create_dir_all(&temporary).expect("create half-close test directory");
+    let binary = temporary.join("native-network-halfclose");
+    let compiler = Command::new("c++")
+        .args(["-std=c++17", "-Wall", "-Wextra", "-Werror", "-I"])
+        .arg(root.join("native/platform"))
+        .arg("-I")
+        .arg(root.join("native/include"))
+        .arg(root.join("tests/native_network_halfclose.cpp"))
+        .arg(root.join("native/platform/guest_network.cpp"))
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .expect("compile half-close fixture");
+    assert!(
+        compiler.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiler.stderr)
+    );
+    let result = Command::new(&binary)
+        .output()
+        .expect("run half-close fixture");
+    let _ = fs::remove_dir_all(&temporary);
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success(),
+        "{}{}",
+        stdout,
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(stdout.contains("half-close family 2 PASS"));
+    assert!(stdout.contains("half-close family 10 PASS"));
+}
