@@ -551,11 +551,21 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             // WQ_FLAG_THREAD_KEVENT) is single-threaded and asserts exclusive ownership
             // of the manager lock (brk #1 at cache+0x2eb033cc if two workers enter
             // concurrently). Serialize anonymousEvent deliveries across the worker pool.
-            // Release `guestGate` BEFORE acquiring `anonymousEventMutex` so we never
-            // nest `anonymousEventMutex` inside `guestGate` (AB-BA deadlock if the
-            // holder of `anonymousEventMutex` traps into a syscall and waits for `guestGate`).
-            GuestWaitLeave();
+            // Release `guestGate` (and any time-shared VA slot) BEFORE acquiring
+            // `anonymousEventMutex` so we never nest `anonymousEventMutex` inside
+            // `guestGate` (AB-BA deadlock if the holder of `anonymousEventMutex`
+            // traps into a syscall and waits for `guestGate`).
+            // For time-shared daemons (`timeSharedSlot >= 0`), re-acquire
+            // `GuestWaitEnter()` before entering guest code so sibling daemons
+            // sharing the same VA slot cannot SwapInFrom/WipeSlot their pages
+            // while executing (and DarwinWaitLeave/Enter release it across
+            // blocking syscalls). Dedicated-slot processes keep `guestGate`
+            // released so workqueue threads run concurrently with the main thread.
+            const bool holdSlotAcrossUpcall = CurrentSession().timeSharedSlot >= 0;
             std::unique_lock<std::mutex> anonymousLock;
+            if (anonymousEvent || !holdSlotAcrossUpcall) {
+                GuestWaitLeave();
+            }
             if (anonymousEvent) {
                 anonymousLock = std::unique_lock<std::mutex>(anonymousEventMutex);
                 if (stopping.load(std::memory_order_acquire) ||
@@ -566,6 +576,9 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                     if (timerEvent) hm_process_finish_timer(process);
                     GuestWaitLeave();
                     break;
+                }
+                if (holdSlotAcrossUpcall) {
+                    GuestWaitEnter();
                 }
             }
             if (sigsetjmp(jump, 1) == 0) {
