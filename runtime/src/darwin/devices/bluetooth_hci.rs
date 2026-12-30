@@ -17,6 +17,7 @@ pub const BT_COMMANDS_PATH: &str = "/dev/harmonios-hci-in";
 pub const BT_EVENTS_PATH: &str = "/dev/harmonios-hci-out";
 
 const MAX_PENDING_EVENTS: usize = 128;
+const MAX_LEGACY_AD_BYTES: usize = 2 * 31; // advertising data + scan response
 
 /// Live scan-demand bits exported to ArkTS (`hm_bt_scan_want_state()`):
 /// - bit 0 (`1`): LE scanning active
@@ -67,7 +68,7 @@ pub fn encode_le_advertisement(
     rssi: i8,
     raw: &[u8],
 ) -> Vec<Vec<u8>> {
-    if addr_type > 1 || raw.len() > 62 {
+    if addr_type > 1 || raw.len() > MAX_LEGACY_AD_BYTES {
         return Vec::new();
     }
     if rssi < -127 || (rssi > 20 && rssi != 127) {
@@ -1027,6 +1028,31 @@ pub extern "C" fn hm_bt_hci_open_endpoint(commands: bool, _flags: i32) -> i32 {
     }
 }
 
+// Preserve the legacy encoder's all-or-nothing input limit at the host FFI
+// boundary. Truncating a larger report can produce a valid-looking but false
+// legacy ADV/SCAN_RSP pair from an extended or malformed host report.
+//
+// Safety: for a nonempty in-range report, data_ptr must point to data_len
+// initialized bytes for the duration of this call (same FFI caller contract).
+unsafe fn encode_host_le_advertisement(
+    addr: &[u8; 6],
+    addr_type: u8,
+    connectable: bool,
+    rssi: i32,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> Vec<Vec<u8>> {
+    if data_len > MAX_LEGACY_AD_BYTES || (data_ptr.is_null() && data_len != 0) {
+        return Vec::new();
+    }
+    let raw = if data_len != 0 {
+        std::slice::from_raw_parts(data_ptr, data_len)
+    } else {
+        &[]
+    };
+    encode_le_advertisement(addr, addr_type, connectable, rssi.clamp(-127, 20) as i8, raw)
+}
+
 /// FFI: push a discovered BLE advertisement from HarmonyOS `ble.on('BLEDeviceFind')`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_bt_add_le_adv(
@@ -1042,12 +1068,7 @@ pub unsafe extern "C" fn hm_bt_add_le_adv(
     }
     let mut addr = [0u8; 6];
     addr.copy_from_slice(std::slice::from_raw_parts(addr_ptr, 6));
-    let raw = if !data_ptr.is_null() && data_len > 0 {
-        std::slice::from_raw_parts(data_ptr, data_len.min(62))
-    } else {
-        &[]
-    };
-    for ev in encode_le_advertisement(&addr, addr_type, connectable, rssi.clamp(-127, 20) as i8, raw) {
+    for ev in encode_host_le_advertisement(&addr, addr_type, connectable, rssi, data_ptr, data_len) {
         push_queued_event(ev);
     }
 }
@@ -1423,4 +1444,46 @@ mod tests {
         assert_eq!(eir[19], 9);
         assert_eq!(&eir[20..31], b"AirPods Pro");
     }
+    #[test]
+    fn host_le_report_boundary_rejects_overlength_valid_legacy_prefix() {
+        let addr = [1, 2, 3, 4, 5, 6];
+        // Two complete 31-byte AD fields (the maximum combined legacy report)
+        // followed by one extra byte. The previous FFI truncated this to a
+        // seemingly valid ADV + SCAN_RSP and queued both reports.
+        let mut raw = [0x55u8; 63];
+        raw[0] = 30;
+        raw[1] = 0xff;
+        raw[31] = 30;
+        raw[32] = 0xff;
+        raw[62] = 1;
+        let at_limit = unsafe {
+            encode_host_le_advertisement(&addr, 0, true, -40, raw.as_ptr(), 62)
+        };
+        assert_eq!(at_limit.len(), 2);
+        assert_eq!(at_limit[0][5], 0); // ADV_IND
+        assert_eq!(at_limit[1][5], 4); // SCAN_RSP
+        assert_eq!(at_limit[0][13], 31);
+        assert_eq!(at_limit[1][13], 31);
+        assert_eq!(
+            at_limit,
+            encode_le_advertisement(&addr, 0, true, -40, &raw[..62])
+        );
+        assert!(unsafe {
+            encode_host_le_advertisement(&addr, 0, true, -40, raw.as_ptr(), raw.len())
+        }.is_empty());
+    }
+
+    #[test]
+    fn host_le_report_boundary_preserves_valid_legacy_and_rejects_invalid_pointer_length() {
+        let addr = [1, 2, 3, 4, 5, 6];
+        let data = [2u8, 0x01, 0x06];
+        assert_eq!(
+            unsafe { encode_host_le_advertisement(&addr, 0, true, -40, data.as_ptr(), data.len()) },
+            encode_le_advertisement(&addr, 0, true, -40, &data)
+        );
+        assert!(unsafe { encode_host_le_advertisement(&addr, 0, true, -40, std::ptr::null(), 3) }.is_empty());
+        // Overlength is rejected before touching the caller buffer.
+        assert!(unsafe { encode_host_le_advertisement(&addr, 0, true, -40, std::ptr::null(), usize::MAX) }.is_empty());
+    }
+
 }
