@@ -1,4 +1,6 @@
 mod machport;
+#[cfg(not(windows))]
+mod socket_connection;
 mod workloop;
 
 use super::*;
@@ -136,4 +138,3 @@ fn send_local_message(process: &Process, memory: &mut Memory, port: u32, id: u32
     };
     crate::darwin::xpc::send_local(process, &frame, BASE + 0x200, 24)
 }
-
