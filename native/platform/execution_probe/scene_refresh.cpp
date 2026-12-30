@@ -20,10 +20,9 @@ void SpringBoardOpenAppTimerCallback(void *, void *)
     uint64_t sequence = 0;
     if (!hm_ios_simulator_take_pending_open_app(bundleId, sequence) || bundleId.empty()) return;
     const bool isUrl = bundleId.find("://") != std::string::npos;
-    const char *logTarget = isUrl ? "<url>" : bundleId.c_str();
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-        "SpringBoard openApp dispatch seq=%{public}llu",
-        static_cast<unsigned long long>(sequence));
+        "SpringBoard openApp dispatch seq=%{public}llu url=%{public}d",
+        static_cast<unsigned long long>(sequence), isUrl ? 1 : 0);
 
     GuestX18Guard x18Guard;
     auto *previousProbe = activeProbe;
@@ -84,13 +83,13 @@ void SpringBoardOpenAppTimerCallback(void *, void *)
             }
         }
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-            "SpringBoard openApp target=%{public}s url=%{public}d lsOk=%{public}d uiOk=%{public}d seq=%{public}llu",
-            logTarget, isUrl ? 1 : 0, lsOk ? 1 : 0, uiOk ? 1 : 0,
+            "SpringBoard openApp url=%{public}d lsOk=%{public}d uiOk=%{public}d seq=%{public}llu",
+            isUrl ? 1 : 0, lsOk ? 1 : 0, uiOk ? 1 : 0,
             static_cast<unsigned long long>(sequence));
     } else {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSim",
-            "SpringBoard openApp faulted bundleId=%{public}s seq=%{public}llu",
-            logTarget, static_cast<unsigned long long>(sequence));
+            "SpringBoard openApp faulted seq=%{public}llu url=%{public}d",
+            static_cast<unsigned long long>(sequence), isUrl ? 1 : 0);
     }
     activeProbe = previousProbe;
     inspectingUiSnapshot = previousInspecting;

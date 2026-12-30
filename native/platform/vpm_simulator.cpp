@@ -808,8 +808,8 @@ bool hm_ios_simulator_open_app(const std::string &bundleId)
     const uint64_t seq = g_pendingOpenApp.Publish(bundleId);
     const bool isUrl = bundleId.find("://") != std::string::npos;
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-        "Queued VPM open_app bundleId=%{public}s seq=%{public}llu",
-        isUrl ? "<url>" : bundleId.c_str(), static_cast<unsigned long long>(seq));
+        "Queued VPM open_app seq=%{public}llu url=%{public}d",
+        static_cast<unsigned long long>(seq), isUrl ? 1 : 0);
     return true;
 }
 
