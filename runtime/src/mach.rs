@@ -1561,9 +1561,10 @@ impl Space {
     }
 
     /// Transition an external send right (`name`) into `DEAD_NAME` when its remote
-    /// owner exits, incrementing user refs by +1 when a `MACH_NOTIFY_DEAD_NAME` (72)
-    /// notification was armed (per XNU `ipc_right_dncancel_macro` / `mach_notify_dead_name`)
-    /// and returning `Some(notify_port)` so the hub can enqueue the 36-byte notification.
+    /// owner exits, incrementing user refs by +1 for a pending dead-name request
+    /// or a pending send-possible request. A send-possible request can terminate
+    /// with DEAD_NAME when the destination dies before it becomes sendable.
+    /// Return the notification port so the hub can enqueue message 72.
     pub fn mark_remote_dead(&self, name: u32) -> Option<u32> {
         let index = (name >> 8).wrapping_sub(1) as usize;
         let slot = self.slots.get(index)?;
@@ -1577,8 +1578,12 @@ impl Space {
                 return None;
             }
             let notif = self.notifications[index].load(Ordering::Acquire);
-            let armed_dead_notify =
-                (notif != 0 && (notif >> 32) == 72).then_some(notif as u32);
+            let armed_dead_notify = (notif != 0
+                && matches!(
+                    MachNotifyId::from_raw((notif >> 32) as u32),
+                    Some(MachNotifyId::DeadName | MachNotifyId::MsgAccepted)
+                ))
+            .then_some(notif as u32);
             let extra_ref = if armed_dead_notify.is_some() {
                 SEND_ONE
             } else {

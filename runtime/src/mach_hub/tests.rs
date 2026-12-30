@@ -1457,3 +1457,100 @@ fn promoted_service_matches_xpcproxy_arg_token() {
         assert!(!hm_vpm_is_service_promoted(unrelated.as_ptr(), xpcproxy.as_ptr()));
     }
 }
+
+fn remote_death_registration(
+    msgid: u32,
+    sync: u32,
+    replace: Option<bool>,
+    expected_notification: bool,
+) {
+    use crate::darwin::abi::MachPortRight;
+    let hub = Arc::new(MachHub::new());
+    let (mut a, mut b) = (FakeVm::new(), FakeVm::new());
+    let owner = make_virtual_process(2051, hub.clone(), &mut a);
+    let client = make_virtual_process(2052, hub.clone(), &mut b);
+    let name = "org.harmonios.test.remote-death";
+    let _ = hub.check_in_service(&owner, name).unwrap();
+    let target = hub.lookup_service(&client, name).unwrap();
+    let notify = client.ports.construct(0).unwrap();
+    let replacement = client.ports.construct(0).unwrap();
+    let request = crate::darwin::xpc::request_notification_sim;
+    let initial = client.ports.get_refs(target, MachPortRight::Send).unwrap();
+    assert_eq!(request(&client, target, msgid, sync, notify, 21), Ok(0));
+    if sync != 0 {
+        // An already delivered SEND_POSSIBLE does not leave a pending request.
+        let event = client
+            .vpm_inbox
+            .pop_matching(&client.ports, notify)
+            .unwrap();
+        assert_eq!(read_u32(&event.bytes, 20), 66);
+        assert_eq!(read_u32(&event.bytes, 32), target);
+        assert_eq!(client.ports.notification_info(target), None);
+    } else {
+        assert_eq!(
+            client.ports.notification_info(target),
+            Some((msgid, notify))
+        );
+    }
+    let expected_port = if let Some(rearm) = replace {
+        let to = if rearm { replacement } else { 0 };
+        assert_ne!(request(&client, target, msgid, 0, to, 21).unwrap(), 0);
+        if rearm {
+            replacement
+        } else {
+            notify
+        }
+    } else {
+        notify
+    };
+    assert!(client.vpm_inbox.is_empty());
+    drop(owner);
+    assert_eq!(
+        client.ports.get_refs(target, MachPortRight::DeadName),
+        Ok(initial + u32::from(expected_notification))
+    );
+    let msg = client.vpm_inbox.pop_matching(&client.ports, expected_port);
+    if expected_notification {
+        let msg = msg.expect("remote death notification");
+        assert_eq!(msg.sender_pid, 0);
+        assert_eq!(msg.bytes.len(), 36);
+        assert_eq!(read_u32(&msg.bytes, 12), expected_port);
+        assert_eq!(read_u32(&msg.bytes, 20), 72);
+        assert_eq!(read_u32(&msg.bytes, 32), target);
+    } else {
+        assert!(msg.is_none());
+    }
+    assert!(client.vpm_inbox.is_empty());
+    assert_eq!(client.ports.notification_info(target), None);
+    hub.unregister_process(2051);
+    assert!(client.vpm_inbox.is_empty());
+    assert_eq!(
+        client.ports.get_refs(target, MachPortRight::DeadName),
+        Ok(initial + u32::from(expected_notification))
+    );
+}
+
+#[test]
+fn remote_death_send_possible_delivers_dead_name_once() {
+    remote_death_registration(66, 0, None, true);
+}
+
+#[test]
+fn remote_death_send_possible_cancellation_suppresses_notice() {
+    remote_death_registration(66, 0, Some(false), false);
+}
+
+#[test]
+fn remote_death_send_possible_replacement_targets_latest_notice() {
+    remote_death_registration(66, 0, Some(true), true);
+}
+
+#[test]
+fn remote_death_explicit_dead_name_unchanged() {
+    remote_death_registration(72, 0, None, true);
+}
+
+#[test]
+fn remote_death_immediate_send_possible_not_replayed() {
+    remote_death_registration(66, 1, None, false);
+}
