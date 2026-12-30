@@ -12,7 +12,6 @@
 #include "objc_aot.h"
 #include "rootfs_pack.h"
 #include "system_library_name.h"
-#include "vpm_memory_pressure.h"
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -262,6 +261,68 @@ bool TryLazyLoadSystemAotBundle(const char *hostPath, int fd, HmLazyAotBundleRes
     return true;
 }
 
+bool IsUserAppExecutable(const std::string &e)
+{
+    if (e.find(".appex/") != std::string::npos) return false;
+    const bool inApps =
+        e.find("/Applications/") != std::string::npos ||
+        e.find("/Bundle/Application/") != std::string::npos;
+    if (!inApps) return false;
+    if (e.find("SpringBoard") != std::string::npos ||
+        e.find("Carousel") != std::string::npos || IsTvLauncher(e) ||
+        e.find("AssistiveTouch") != std::string::npos ||
+        e.find("InputUI") != std::string::npos ||
+        e.find("Spotlight") != std::string::npos ||
+        e.find("PosterBoard") != std::string::npos ||
+        e.find("WidgetRenderer") != std::string::npos ||
+        e.find("ClockAngel") != std::string::npos) {
+        return false;
+    }
+    return true;
+}
+
+bool IsThirdPartyUserApp(const std::string &e)
+{
+    return e.find(".appex/") == std::string::npos &&
+           e.find("/Bundle/Application/") != std::string::npos;
+}
+
+void UpdateForegroundAppLocked(SimulatorState &sim, uint32_t pid, const std::string &exe, uint64_t nowNs)
+{
+    auto selfIt = sim.liveProcs.find(pid);
+    if (IsUserAppExecutable(exe)) {
+        const uint32_t prevFg = sim.foregroundAppPid;
+        if (prevFg != 0 && prevFg != pid) {
+            auto pit = sim.liveProcs.find(prevFg);
+            // Do not let a prewarmed/background /Applications/ system app (e.g. MobileCal)
+            // steal foreground ownership from a live third-party user app.
+            if (pit != sim.liveProcs.end() &&
+                IsThirdPartyUserApp(pit->second.executable) &&
+                !IsThirdPartyUserApp(exe)) {
+                if (selfIt != sim.liveProcs.end() && selfIt->second.backgroundedNs == 0) {
+                    selfIt->second.backgroundedNs = nowNs;
+                }
+                return;
+            }
+            if (pit != sim.liveProcs.end() && pit->second.backgroundedNs == 0) {
+                pit->second.backgroundedNs = nowNs;
+            }
+            for (auto &kv : sim.liveProcs) {
+                if (kv.second.ownerAppPid == prevFg && kv.second.backgroundedNs == 0) {
+                    kv.second.backgroundedNs = nowNs;
+                }
+            }
+        }
+        sim.foregroundAppPid = pid;
+        if (selfIt != sim.liveProcs.end()) {
+            selfIt->second.backgroundedNs = 0;
+        }
+    } else if (exe.find("com.apple.WebKit.") != std::string::npos && selfIt != sim.liveProcs.end()) {
+        selfIt->second.ownerAppPid = sim.foregroundAppPid;
+        selfIt->second.backgroundedNs = 0;
+    }
+}
+
 void RunVirtualProcessThread(SpawnJob job)
 {
     auto &sim = Sim();
@@ -274,41 +335,7 @@ void RunVirtualProcessThread(SpawnJob job)
         sim.liveProcs[job.pid] = LiveProcRecord {
             job.pid, job.ppid, job.guestExecutable, job.targetSoname, nowNs, 0, 0
         };
-        auto isUserAppExe = [](const std::string &e) {
-            if (e.find(".appex/") != std::string::npos) return false;
-            const bool inApps =
-                e.find("/Applications/") != std::string::npos ||
-                e.find("/Bundle/Application/") != std::string::npos;
-            if (!inApps) return false;
-            if (e.find("SpringBoard") != std::string::npos ||
-                (e.find("Carousel") != std::string::npos || IsTvLauncher(e)) ||
-                e.find("AssistiveTouch") != std::string::npos ||
-                e.find("InputUI") != std::string::npos ||
-                e.find("Spotlight") != std::string::npos ||
-                e.find("PosterBoard") != std::string::npos ||
-                e.find("WidgetRenderer") != std::string::npos ||
-                e.find("ClockAngel") != std::string::npos) {
-                return false;
-            }
-            return true;
-        };
-        if (isUserAppExe(job.guestExecutable)) {
-            const uint32_t prevFg = sim.foregroundAppPid;
-            if (prevFg != 0 && prevFg != job.pid) {
-                auto pit = sim.liveProcs.find(prevFg);
-                if (pit != sim.liveProcs.end() && pit->second.backgroundedNs == 0) {
-                    pit->second.backgroundedNs = nowNs;
-                }
-                for (auto &kv : sim.liveProcs) {
-                    if (kv.second.ownerAppPid == prevFg && kv.second.backgroundedNs == 0) {
-                        kv.second.backgroundedNs = nowNs;
-                    }
-                }
-            }
-            sim.foregroundAppPid = job.pid;
-        } else if (job.guestExecutable.find("com.apple.WebKit.") != std::string::npos) {
-            sim.liveProcs[job.pid].ownerAppPid = sim.foregroundAppPid;
-        }
+        UpdateForegroundAppLocked(sim, job.pid, job.guestExecutable, nowNs);
     }
 
     HmSignedGuestView reusedCacheView;
@@ -1132,38 +1159,7 @@ void RunVirtualProcessThread(SpawnJob job)
                         liveIt->second.soname = nextJob.targetSoname;
                         uint64_t execNowNs = 0;
                         hm_guest_clock(nullptr, 0, &execNowNs);
-                        const std::string &e = nextJob.guestExecutable;
-                        const bool isUserApp =
-                            e.find(".appex/") == std::string::npos &&
-                            (e.find("/Applications/") != std::string::npos ||
-                             e.find("/Bundle/Application/") != std::string::npos) &&
-                            !IsTvLauncher(e) &&
-                            e.find("SpringBoard") == std::string::npos &&
-                            e.find("AssistiveTouch") == std::string::npos &&
-                            e.find("InputUI") == std::string::npos &&
-                            e.find("Spotlight") == std::string::npos &&
-                            e.find("PosterBoard") == std::string::npos &&
-                            e.find("WidgetRenderer") == std::string::npos &&
-                            e.find("ClockAngel") == std::string::npos;
-                        if (isUserApp) {
-                            const uint32_t prevFg = sim.foregroundAppPid;
-                            if (prevFg != 0 && prevFg != job.pid) {
-                                auto pit = sim.liveProcs.find(prevFg);
-                                if (pit != sim.liveProcs.end() && pit->second.backgroundedNs == 0) {
-                                    pit->second.backgroundedNs = execNowNs;
-                                }
-                                for (auto &kv : sim.liveProcs) {
-                                    if (kv.second.ownerAppPid == prevFg && kv.second.backgroundedNs == 0) {
-                                        kv.second.backgroundedNs = execNowNs;
-                                    }
-                                }
-                            }
-                            sim.foregroundAppPid = job.pid;
-                            liveIt->second.backgroundedNs = 0;
-                        } else if (e.find("com.apple.WebKit.") != std::string::npos) {
-                            liveIt->second.ownerAppPid = sim.foregroundAppPid;
-                            liveIt->second.backgroundedNs = 0;
-                        }
+                        UpdateForegroundAppLocked(sim, job.pid, nextJob.guestExecutable, execNowNs);
                     }
                 }
             }

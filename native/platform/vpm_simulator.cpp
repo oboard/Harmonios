@@ -16,7 +16,6 @@
 #include "rootfs_pack.h"
 #include "system_library_name.h"
 #include "vpm_hardware_bridge.h"
-#include "vpm_memory_pressure.h"
 #include <algorithm>
 #include <cmath>
 #include <chrono>
@@ -370,14 +369,7 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                 // Generic VPM Lifecycle Manager sweep:
                 // 1) Deduplicate redundant .appex instances & excess WebContent (>2)
                 // 2) Reclaim WebKit extensions belonging to backgrounded/exited apps
-                // 3) Under RSS/VMA/slot pressure, proactively reclaim idle extensions / bg apps
                 {
-                    uint64_t fileMb = 0;
-                    const uint64_t rssMb = HmDataPager::CurrentVmRssMb(&fileMb);
-                    const size_t vmas = HmDataPager::CachedSelfVmaCount(rssMb < 3400);
-                    uint64_t availMb =
-                        (rssMb >= 3400 || hm::vpm::FileDominatedRss(rssMb, fileMb, vmas))
-                        ? HmDataPager::CurrentMemAvailMb() : 0;
                     uint64_t nowNs = 0;
                     hm_guest_clock(nullptr, 0, &nowNs);
                     constexpr uint64_t kGraceNs = 15ULL * 1000000000ULL;
@@ -466,72 +458,19 @@ bool hm_ios_simulator_start(const HmIosSimulatorConfig &config, std::string &err
                             }
                         }
 
-                        // Pass C: Proactive pressure reclaim (RSS >= 3400MB, VMAs >= 46000, or legacy VA slots >= 52).
-                        // When Shared-TEXT AOT private data slots are active, the 60-slot 39-bit VA
-                        // ceiling no longer applies and eviction is driven strictly by RSS/VMA pressure.
-                        const auto vaCap = hm_query_va_slot_capacity();
-                        const bool legacySlotPressure = !vaCap.sharedTextActive && s.liveProcs.size() >= 52;
-                        const bool underPressure = (rssMb >= 3400 || vmas >= 46000 || legacySlotPressure);
-                        if (underPressure && availMb == 0) {
-                            availMb = HmDataPager::CurrentMemAvailMb();
-                        }
-                        const bool deferApps = hm::vpm::CanDeferAppReclaim(vaCap, legacySlotPressure, availMb);
-                        if (underPressure && victims.size() < 2) {
-                            std::vector<std::tuple<int, uint64_t, uint32_t, const char *, std::string>> cands;
-                            for (const auto &[pid, rec] : s.liveProcs) {
-                                if (pid <= 25 || pid == fgPid || alreadyPicked(pid)) continue;
-                                const uint64_t age = nowNs > rec.startedNs ? (nowNs - rec.startedNs) : 0;
-                                if (age < kGraceNs) continue;
-                                if (rec.executable.find("AssistiveTouch") != std::string::npos) continue;
-                                if (rec.executable.find("ClockFace.app/ClockFace") != std::string::npos) continue;
-                                if (rec.executable.find("Carousel.app/Carousel") != std::string::npos || IsTvLauncher(rec.executable)) continue;
-                                if (rec.executable.find(".appex/") != std::string::npos &&
-                                    rec.executable.find("com.apple.WebKit.") == std::string::npos) {
-                                    const bool isActivePosterOrWidget =
-                                        rec.executable.find("MercuryPoster") != std::string::npos ||
-                                        rec.executable.find("Widget.appex") != std::string::npos ||
-                                        rec.executable.find("WidgetExtension.appex") != std::string::npos ||
-                                        rec.executable.find("CalendarWidget.framework/PlugIns/IntentsExtension.appex") != std::string::npos ||
-                                        rec.executable.find("WeatherIntents.appex") != std::string::npos;
-                                    if (isActivePosterOrWidget && vmas < 50000 && availMb >= 768) {
-                                        continue;
-                                    }
-                                    cands.emplace_back(0, rec.startedNs, pid, "pressure-appex", rec.executable);
-                                } else if (rec.backgroundedNs != 0 &&
-                                           (legacySlotPressure ||
-                                            vmas >= 56000 ||
-                                            (availMb > 0 && availMb < 512 && rssMb >= hm::vpm::kBackgroundRssMb)) &&
-                                           rec.executable.find("com.apple.WebKit.") == std::string::npos) {
-                                    // Defer normal app lifecycle scheduling to native iOS
-                                    // (runningboardd / Jetsam) + HmDataPager; only reclaim
-                                    // background apps here under genuine host emergency.
-                                    if (deferApps && rec.executable.find(".app/") != std::string::npos) {
-                                        continue;
-                                    }
-                                    cands.emplace_back(1, rec.backgroundedNs, pid, "pressure-bg-app", rec.executable);
-                                } else if ((rssMb >= 3700 || vmas >= 50000) &&
-                                           (rec.executable.find("Spotlight") != std::string::npos ||
-                                            rec.executable.find("ClockAngel") != std::string::npos)) {
-                                    // Never evict PosterBoard or WidgetRenderer_Default: they are
-                                    // persistent Home/Lock Screen system hosts and killing them
-                                    // aborts wallpaper snapshotting and leaves widgets blank.
-                                    cands.emplace_back(2, rec.startedNs, pid, "pressure-cold-ui", rec.executable);
-                                }
-                            }
-                            std::sort(cands.begin(), cands.end());
-                            for (size_t i = 0; i < cands.size() && victims.size() < 2; ++i) {
-                                victims.push_back({std::get<2>(cands[i]), std::get<3>(cands[i]), std::get<4>(cands[i])});
-                            }
-                        }
                         s.lifecycleEvictions += victims.size();
                     }
 
-                    for (const auto &v : victims) {
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
-                            "VPM Lifecycle[r=%{public}d]: evicting pid=%{public}u reason=%{public}s exe=%{public}s (rss=%{public}lluMB vmas=%{public}zu procs=%{public}zu)",
-                            round, v.pid, v.reason, v.exe.c_str(),
-                            static_cast<unsigned long long>(rssMb), vmas, liveCount);
-                        OnVpmKillProcess(v.pid, 9);
+                    if (!victims.empty()) {
+                        const uint64_t rssMb = HmDataPager::CurrentVmRssMb();
+                        const size_t vmas = HmDataPager::CachedSelfVmaCount();
+                        for (const auto &v : victims) {
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSim",
+                                "VPM Lifecycle[r=%{public}d]: evicting pid=%{public}u reason=%{public}s exe=%{public}s (rss=%{public}lluMB vmas=%{public}zu procs=%{public}zu)",
+                                round, v.pid, v.reason, v.exe.c_str(),
+                                static_cast<unsigned long long>(rssMb), vmas, liveCount);
+                            OnVpmKillProcess(v.pid, 9);
+                        }
                     }
                 }
                 if (round > 20 && (round % 4) != 0) continue;
