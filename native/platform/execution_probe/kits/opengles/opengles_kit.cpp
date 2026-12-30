@@ -487,6 +487,10 @@ HM_GL_DECL(glMapBufferRange, GLvoidPtr, (GLenum t, GLintptr o, GLsizeiptr l, GLb
 HM_GL_DECL(glUnmapBuffer, GLboolean, (GLenum t), (t))
 HM_GL_DECL_VOID(glInvalidateFramebuffer, (GLenum t, GLsizei n, const GLenum *a), (t, n, a))
 HM_GL_DECL_VOID(glRenderbufferStorageMultisample, (GLenum t, GLsizei s, GLenum f, GLsizei w, GLsizei h), (t, s, f, w, h))
+HM_GL_DECL_VOID(glGetInternalformativ, (GLenum t, GLenum i, GLenum p, GLsizei bs, GLint *v), (t, i, p, bs, v))
+HM_GL_DECL(glFenceSync, GLvoidPtr, (GLenum c, GLbitfield f), (c, f))
+HM_GL_DECL_VOID(glWaitSync, (GLvoidPtr s, GLbitfield f, uint64_t t), (s, f, t))
+HM_GL_DECL_VOID(glDeleteSync, (GLvoidPtr s), (s))
 
 // iOS OpenGLES 2.0 OES/EXT/APPLE extension thunks backed by host GLES 3.0 core.
 void *Thunk_glMapBufferOES(GLenum target, GLenum /*access*/)
@@ -596,6 +600,10 @@ const HostGlEntry kGlEntries[] = {
     HM_GL_ENTRY(glGetShaderiv),
     HM_GL_ENTRY(glGetString),
     HM_GL_ENTRY(glGetStringi),
+    HM_GL_ENTRY(glGetInternalformativ),
+    HM_GL_ENTRY(glFenceSync),
+    HM_GL_ENTRY(glWaitSync),
+    HM_GL_ENTRY(glDeleteSync),
     HM_GL_ENTRY(glGetTexParameterfv),
     HM_GL_ENTRY(glGetTexParameteriv),
     HM_GL_ENTRY(glGetUniformfv),
@@ -827,6 +835,9 @@ void PatchAllGuestGlGots()
         { "glGenVertexArraysOES", reinterpret_cast<void *>(&Thunk_glGenVertexArrays), gHost_glGenVertexArrays != nullptr },
         { "glBindVertexArrayOES", reinterpret_cast<void *>(&Thunk_glBindVertexArray), gHost_glBindVertexArray != nullptr },
         { "glDeleteVertexArraysOES", reinterpret_cast<void *>(&Thunk_glDeleteVertexArrays), gHost_glDeleteVertexArrays != nullptr },
+        { "glGenVertexArraysAPPLE", reinterpret_cast<void *>(&Thunk_glGenVertexArrays), gHost_glGenVertexArrays != nullptr },
+        { "glBindVertexArrayAPPLE", reinterpret_cast<void *>(&Thunk_glBindVertexArray), gHost_glBindVertexArray != nullptr },
+        { "glDeleteVertexArraysAPPLE", reinterpret_cast<void *>(&Thunk_glDeleteVertexArrays), gHost_glDeleteVertexArrays != nullptr },
         { "glMapBufferOES", reinterpret_cast<void *>(&Thunk_glMapBufferOES), gHost_glMapBufferRange != nullptr },
         { "glUnmapBufferOES", reinterpret_cast<void *>(&Thunk_glUnmapBufferOES), gHost_glUnmapBuffer != nullptr },
         { "glDiscardFramebufferEXT", reinterpret_cast<void *>(&Thunk_glDiscardFramebufferEXT), true },
