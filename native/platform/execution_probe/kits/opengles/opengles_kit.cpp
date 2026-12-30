@@ -378,6 +378,16 @@ HM_GL_DECL_VOID(glGetShaderPrecisionFormat, (GLenum st, GLenum pt, GLint *r, GLi
 HM_GL_DECL_VOID(glGetShaderSource, (GLuint s, GLsizei bs, GLsizei *l, GLchar *src), (s, bs, l, src))
 HM_GL_DECL_VOID(glGetShaderiv, (GLuint s, GLenum pn, GLint *v), (s, pn, v))
 HM_GL_DECL(glGetString, GLubytePtr, (GLenum n), (n))
+using Fn_glGetStringi = GLubytePtr (*)(GLenum, GLuint);
+Fn_glGetStringi gHost_glGetStringi = nullptr;
+GLubytePtr Thunk_glGetStringi(GLenum n, GLuint idx)
+{
+    GuestX18Guard guard;
+    if (gHost_glGetStringi) {
+        if (GLubytePtr s = gHost_glGetStringi(n, idx)) return s;
+    }
+    return reinterpret_cast<GLubytePtr>("");
+}
 HM_GL_DECL_VOID(glGetTexParameterfv, (GLenum t, GLenum p, GLfloat *v), (t, p, v))
 HM_GL_DECL_VOID(glGetTexParameteriv, (GLenum t, GLenum p, GLint *v), (t, p, v))
 HM_GL_DECL_VOID(glGetUniformfv, (GLuint p, GLint l, GLfloat *v), (p, l, v))
@@ -585,6 +595,7 @@ const HostGlEntry kGlEntries[] = {
     HM_GL_ENTRY(glGetShaderSource),
     HM_GL_ENTRY(glGetShaderiv),
     HM_GL_ENTRY(glGetString),
+    HM_GL_ENTRY(glGetStringi),
     HM_GL_ENTRY(glGetTexParameterfv),
     HM_GL_ENTRY(glGetTexParameteriv),
     HM_GL_ENTRY(glGetUniformfv),
@@ -845,6 +856,7 @@ void PatchAllGuestGlGots()
                 gGlThunkByName[a.guestName] = a.thunk;
             }
         }
+        gGlThunkByName["glGetStringi"] = reinterpret_cast<void *>(&Thunk_glGetStringi);
     }
     if (void *guestDlsym = dlsymFn(rtld, "dlsym")) {
         auto thunkDlsym = +[](void *handle, const char *symbol) -> void * {
