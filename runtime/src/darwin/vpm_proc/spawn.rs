@@ -12,6 +12,7 @@ use super::{
 use crate::mach_hub::GlobalPortId;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 fn dup_host_fd_for_spawn(process: &Process, host_fd: i32) -> Option<i32> {
     if host_fd < 0 {
@@ -981,6 +982,50 @@ pub fn dispatch_execve(process: &Process, frame: &mut TrapFrame) -> bool {
     }
 }
 
+/// Reserve an exited child while guest output is copied without holding
+/// proc_table. This token prevents a concurrent waiter collecting it twice,
+/// and cannot commit against a replaced numeric PID.
+struct WaitClaim {
+    pid: u32,
+    token: Arc<()>,
+    active: bool,
+}
+
+impl WaitClaim {
+    fn reserve(entry: &mut VpmProcEntry) -> Self {
+        debug_assert!(entry.exited && entry.wait_claim.is_none());
+        let token = Arc::new(());
+        entry.wait_claim = Some(token.clone());
+        Self { pid: entry.pid, token, active: true }
+    }
+
+    fn finish(&mut self, reap: bool) -> bool {
+        self.active = false;
+        let k = kernel();
+        let mut t = k.proc_table.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = t.procs.get_mut(&self.pid).filter(|entry| {
+            entry.exited && entry.wait_claim.as_ref().is_some_and(|token| Arc::ptr_eq(token, &self.token))
+        }) else {
+            return false;
+        };
+        if reap {
+            t.procs.remove(&self.pid);
+        } else {
+            entry.wait_claim = None;
+        }
+        k.proc_cv.notify_all();
+        true
+    }
+}
+
+impl Drop for WaitClaim {
+    fn drop(&mut self) {
+        if self.active {
+            self.finish(false);
+        }
+    }
+}
+
 pub fn dispatch_wait4(process: &Process, frame: &mut TrapFrame) -> bool {
     const WNOHANG: u32 = 1;
     let target_pid = frame.arguments[0] as i32;
@@ -990,11 +1035,11 @@ pub fn dispatch_wait4(process: &Process, frame: &mut TrapFrame) -> bool {
 
     let k = kernel();
     loop {
-        let (reaped, has_matching_child) = {
+        let (matched, has_matching_child) = {
             let mut t = k.proc_table.lock().unwrap_or_else(|e| e.into_inner());
             let mut any_child = false;
-            let mut found: Option<(u32, i32)> = None;
-            for entry in t.procs.values() {
+            let mut found: Option<(WaitClaim, i32)> = None;
+            for entry in t.procs.values_mut() {
                 if entry.reaped || entry.ppid != process.pid {
                     continue;
                 }
@@ -1002,18 +1047,29 @@ pub fn dispatch_wait4(process: &Process, frame: &mut TrapFrame) -> bool {
                     continue;
                 }
                 any_child = true;
-                if entry.exited {
-                    found = Some((entry.pid, entry.exit_status));
+                if entry.exited && entry.wait_claim.is_none() {
+                    let status = entry.exit_status;
+                    found = Some((WaitClaim::reserve(entry), status));
                     break;
                 }
-            }
-            if let Some((cpid, _)) = found {
-                t.procs.remove(&cpid);
             }
             (found, any_child)
         };
 
-        if let Some((cpid, st)) = reaped {
+        if let Some((mut claim, st)) = matched {
+            let cpid = claim.pid;
+            if status_ptr != 0 && copy_out_bytes(process, status_ptr, &st.to_le_bytes()).is_err() {
+                return process.complete_bsd_errno(frame, Errno::Efault);
+            }
+            if rusage_ptr != 0 {
+                let zeros = [0u8; 144];
+                if copy_out_bytes(process, rusage_ptr, &zeros).is_err() {
+                    return process.complete_bsd_errno(frame, Errno::Efault);
+                }
+            }
+            if !claim.finish(true) {
+                return process.complete_bsd_errno(frame, Errno::Echild);
+            }
             if process.pid == 1 {
                 static LAUNCHD_REAP_LOG_COUNT: std::sync::atomic::AtomicU32 =
                     std::sync::atomic::AtomicU32::new(0);
@@ -1023,13 +1079,6 @@ pub fn dispatch_wait4(process: &Process, frame: &mut TrapFrame) -> bool {
                         format_args!("SimLaunchdReap: cpid={cpid} status=0x{st:x}"),
                     );
                 }
-            }
-            if status_ptr != 0 && copy_out_bytes(process, status_ptr, &st.to_le_bytes()).is_err() {
-                return process.complete_bsd_errno(frame, Errno::Efault);
-            }
-            if rusage_ptr != 0 {
-                let zeros = [0u8; 144];
-                let _ = copy_out_bytes(process, rusage_ptr, &zeros);
             }
             return process.complete_bsd_ok(frame, u64::from(cpid));
         }
@@ -1086,8 +1135,8 @@ pub fn dispatch_waitid(process: &Process, frame: &mut TrapFrame) -> bool {
         let (matched, has_matching_child) = {
             let mut t = k.proc_table.lock().unwrap_or_else(|e| e.into_inner());
             let mut any_child = false;
-            let mut found: Option<(u32, u32, i32)> = None;
-            for entry in t.procs.values() {
+            let mut found: Option<(WaitClaim, u32, i32)> = None;
+            for entry in t.procs.values_mut() {
                 if entry.reaped || entry.ppid != process.pid {
                     continue;
                 }
@@ -1101,32 +1150,17 @@ pub fn dispatch_waitid(process: &Process, frame: &mut TrapFrame) -> bool {
                     continue;
                 }
                 any_child = true;
-                if (options & WEXITED) != 0 && entry.exited {
-                    found = Some((entry.pid, entry.cred.ruid, entry.exit_status));
+                if (options & WEXITED) != 0 && entry.exited && entry.wait_claim.is_none() {
+                    let (uid, status) = (entry.cred.ruid, entry.exit_status);
+                    found = Some((WaitClaim::reserve(entry), uid, status));
                     break;
-                }
-            }
-            if let Some((cpid, _, _)) = found {
-                if (options & WNOWAIT) == 0 {
-                    t.procs.remove(&cpid);
                 }
             }
             (found, any_child)
         };
 
-        if let Some((cpid, uid, st)) = matched {
-            if process.pid == 1 {
-                static LAUNCHD_WAITID_LOG_COUNT: std::sync::atomic::AtomicU32 =
-                    std::sync::atomic::AtomicU32::new(0);
-                if LAUNCHD_WAITID_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 16 {
-                    xpc::console_line(
-                        process,
-                        format_args!(
-                            "SimLaunchdReap(waitid): cpid={cpid} status=0x{st:x} opts=0x{options:x}"
-                        ),
-                    );
-                }
-            }
+        if let Some((mut claim, uid, st)) = matched {
+            let cpid = claim.pid;
             if infop != 0 {
                 // Darwin arm64 `siginfo_t` (104 bytes):
                 //   0..4:   si_signo (SIGCHLD = 20)
@@ -1151,6 +1185,21 @@ pub fn dispatch_waitid(process: &Process, frame: &mut TrapFrame) -> bool {
                 si[20..24].copy_from_slice(&si_status.to_le_bytes());
                 if copy_out_bytes(process, infop, &si).is_err() {
                     return process.complete_bsd_errno(frame, Errno::Efault);
+                }
+            }
+            if !claim.finish((options & WNOWAIT) == 0) {
+                return process.complete_bsd_errno(frame, Errno::Echild);
+            }
+            if process.pid == 1 {
+                static LAUNCHD_WAITID_LOG_COUNT: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                if LAUNCHD_WAITID_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 16 {
+                    xpc::console_line(
+                        process,
+                        format_args!(
+                            "SimLaunchdReap(waitid): cpid={cpid} status=0x{st:x} opts=0x{options:x}"
+                        ),
+                    );
                 }
             }
             return process.complete_bsd_ok(frame, 0);

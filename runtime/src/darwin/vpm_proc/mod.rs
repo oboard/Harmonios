@@ -108,6 +108,7 @@ pub struct VpmProcEntry {
     pub umask: u32,
     pub exited: bool,
     pub reaped: bool,
+    wait_claim: Option<Arc<()>>,
     pub exit_status: i32,
     watch_identity: ProcWatchIdentity,
     pub exec_count: u32,
@@ -137,6 +138,7 @@ impl VpmProcEntry {
             umask: 0o022,
             exited: false,
             reaped: false,
+            wait_claim: None,
             exit_status: 0,
             watch_identity: ProcWatchIdentity::default(),
             exec_count: 0,
@@ -579,6 +581,9 @@ pub fn register_process(pid: u32, ppid: u32, uid: u32, gid: u32, executable: &st
             set_comm_bytes(&mut e.comm, executable);
             if e.exited {
                 e.watch_identity = ProcWatchIdentity::default();
+            }
+            if e.exited || e.reaped {
+                e.wait_claim = None;
             }
             e.exited = false;
             e.reaped = false;
