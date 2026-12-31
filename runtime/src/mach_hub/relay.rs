@@ -34,6 +34,42 @@ static PENDING_SVC_BY_REPLY: OnceLock<Mutex<HashMap<(u32, u32), (bool, String)>>
     OnceLock::new();
 
 #[cfg(unix)]
+static PENDING_REPLY_PEER: OnceLock<Mutex<HashMap<(u32, u32), u32>>> = OnceLock::new();
+
+#[cfg(unix)]
+pub(super) fn record_pending_reply_peer(pid: u32, reply_port: u32, peer_pid: u32) {
+    if reply_port == 0 || peer_pid == 0 {
+        return;
+    }
+    let map = PENDING_REPLY_PEER.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.insert((pid, reply_port), peer_pid);
+    }
+}
+
+#[cfg(unix)]
+fn accept_reply_from_peer(pid: u32, reply_port: u32, from_pid: u32) -> bool {
+    let Some(map) = PENDING_REPLY_PEER.get() else {
+        return true;
+    };
+    let Ok(mut guard) = map.lock() else {
+        return true;
+    };
+    if let Some(&expected) = guard.get(&(pid, reply_port)) {
+        if expected == 1 && from_pid != 1 {
+            // Drop stale late reply from a non-launchd daemon on a reused
+            // thread-local reply port so libxpc never traps with
+            // "reply must be from PID 1".
+            return false;
+        }
+        if expected == from_pid {
+            guard.remove(&(pid, reply_port));
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
 pub(super) fn record_pending_svc_reply(pid: u32, reply_port: u32, is_checkin: bool, name: String) {
     if reply_port == 0 || name.is_empty() {
         return;
@@ -417,6 +453,9 @@ pub fn start_ipc_poll_pump(
                     }
                     // Translate complex Mach port descriptor dispositions & names
                     // (e.g. `launchd` -> `xpcproxy` `0x400002bc` job payload).
+                    if is_reply && !accept_reply_from_peer(pid, dest_port, msg.from_pid) {
+                        continue;
+                    }
                     let reply_svc = if is_reply {
                         take_pending_svc_reply(pid, dest_port)
                     } else {
@@ -457,6 +496,73 @@ pub fn start_ipc_poll_pump(
                                     };
                                     bytes[off + 10] = rx_disp;
                                     if orig_name != 0 {
+                                        // For SEND / SEND_ONCE descriptors, resolve the real owner
+                                        // BEFORE allocating a proxy port: if this process (`pid`)
+                                        // already owns that receive right (e.g. launchd receiving
+                                        // its own XPC endpoint back from runningboardd), deliver
+                                        // the existing local port name directly instead of a proxy.
+                                        let mut resolved_send_owner: Option<(u32, String)> = None;
+                                        let mut reused_local_port: Option<u32> = None;
+                                        if rx_disp != 16 {
+                                            let moved_by_svc =
+                                                if let Some((false, ref svc_name)) = reply_svc {
+                                                    ipc_transport().and_then(|t| {
+                                                        t.lookup_service(&format!(
+                                                            "svc_owner:{svc_name}"
+                                                        ))
+                                                        .ok()
+                                                        .flatten()
+                                                    })
+                                                } else {
+                                                    None
+                                                };
+                                            let moved = moved_by_svc.or_else(|| {
+                                                ipc_transport().and_then(|t| {
+                                                    let key = format!(
+                                                        "port_owner:{desc_from_pid}:{orig_name:#x}",
+                                                    );
+                                                    t.lookup_service(&key).ok().flatten()
+                                                })
+                                            });
+                                            let (tpid, tsvc) =
+                                                if let Some((owner_pid, owner_port_hex)) = moved {
+                                                    (owner_pid, format!("port:{owner_port_hex}"))
+                                                } else {
+                                                    (desc_from_pid, format!("port:{orig_name:#x}"))
+                                                };
+                                            if tpid == pid {
+                                                if let Some(hex) = tsvc.strip_prefix("port:") {
+                                                    let trimmed =
+                                                        hex.strip_prefix("0x").unwrap_or(hex);
+                                                    if let Ok(local_p) =
+                                                        u32::from_str_radix(trimmed, 16)
+                                                    {
+                                                        if owner.ports.has_receive(local_p) {
+                                                            if rx_disp == 18 {
+                                                                if let Ok(so) = owner
+                                                                    .ports
+                                                                    .make_send_once(local_p)
+                                                                {
+                                                                    reused_local_port = Some(so);
+                                                                }
+                                                            } else {
+                                                                let _ = owner
+                                                                    .ports
+                                                                    .insert_send(local_p, true);
+                                                                reused_local_port = Some(local_p);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            resolved_send_owner = Some((tpid, tsvc));
+                                        }
+                                        if let Some(local_name) = reused_local_port {
+                                            bytes[name_off..name_off + 4]
+                                                .copy_from_slice(&local_name.to_le_bytes());
+                                            off += if is_guarded { 16 } else { 12 };
+                                            continue;
+                                        }
                                         let new_name = if rx_disp == 16 {
                                             owner.ports.allocate_receive().unwrap_or(0)
                                         } else {
@@ -494,33 +600,9 @@ pub fn start_ipc_poll_pump(
                                                 }
                                                 (pid, format!("port:{new_name:#x}"))
                                             } else {
-                                                // SEND / SEND_ONCE: check if checked-in service or receive right moved.
-                                                let moved_by_svc = if let Some((false, ref svc_name)) =
-                                                    reply_svc
-                                                {
-                                                    ipc_transport().and_then(|t| {
-                                                        t.lookup_service(&format!(
-                                                            "svc_owner:{svc_name}"
-                                                        ))
-                                                        .ok()
-                                                        .flatten()
-                                                    })
-                                                } else {
-                                                    None
-                                                };
-                                                let moved = moved_by_svc.or_else(|| {
-                                                    ipc_transport().and_then(|t| {
-                                                        let key = format!(
-                                                            "port_owner:{desc_from_pid}:{orig_name:#x}",
-                                                        );
-                                                        t.lookup_service(&key).ok().flatten()
-                                                    })
-                                                });
-                                                if let Some((owner_pid, owner_port_hex)) = moved {
-                                                    (owner_pid, format!("port:{owner_port_hex}"))
-                                                } else {
+                                                resolved_send_owner.unwrap_or_else(|| {
                                                     (desc_from_pid, format!("port:{orig_name:#x}"))
-                                                }
+                                                })
                                             };
                                             let mut state =
                                                 hub.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -762,6 +844,59 @@ pub fn start_ipc_poll_pump(
                                             if orig_name == 0 {
                                                 continue;
                                             }
+                                            let mut resolved_ool_owner: Option<(u32, String)> =
+                                                None;
+                                            let mut reused_local_port: Option<u32> = None;
+                                            if rx_disp != 16 {
+                                                let moved = ipc_transport().and_then(|t| {
+                                                    let key = format!(
+                                                        "port_owner:{desc_from_pid}:{orig_name:#x}"
+                                                    );
+                                                    t.lookup_service(&key).ok().flatten()
+                                                });
+                                                let (tpid, tsvc) = if let Some((
+                                                    owner_pid,
+                                                    owner_port_hex,
+                                                )) = moved
+                                                {
+                                                    (owner_pid, format!("port:{owner_port_hex}"))
+                                                } else {
+                                                    (desc_from_pid, format!("port:{orig_name:#x}"))
+                                                };
+                                                if tpid == pid {
+                                                    if let Some(hex) = tsvc.strip_prefix("port:") {
+                                                        let trimmed =
+                                                            hex.strip_prefix("0x").unwrap_or(hex);
+                                                        if let Ok(local_p) =
+                                                            u32::from_str_radix(trimmed, 16)
+                                                        {
+                                                            if owner.ports.has_receive(local_p) {
+                                                                if rx_disp == 18 {
+                                                                    if let Ok(so) = owner
+                                                                        .ports
+                                                                        .make_send_once(local_p)
+                                                                    {
+                                                                        reused_local_port =
+                                                                            Some(so);
+                                                                    }
+                                                                } else {
+                                                                    let _ = owner
+                                                                        .ports
+                                                                        .insert_send(local_p, true);
+                                                                    reused_local_port =
+                                                                        Some(local_p);
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                resolved_ool_owner = Some((tpid, tsvc));
+                                            }
+                                            if let Some(local_name) = reused_local_port {
+                                                seg.data[p_off..p_off + 4]
+                                                    .copy_from_slice(&local_name.to_le_bytes());
+                                                continue;
+                                            }
                                             let new_name = if rx_disp == 16 {
                                                 owner.ports.allocate_receive().unwrap_or(0)
                                             } else {
@@ -784,17 +919,9 @@ pub fn start_ipc_poll_pump(
                                                 }
                                                 (pid, format!("port:{new_name:#x}"))
                                             } else {
-                                                let moved = ipc_transport().and_then(|t| {
-                                                    let key = format!(
-                                                        "port_owner:{desc_from_pid}:{orig_name:#x}"
-                                                    );
-                                                    t.lookup_service(&key).ok().flatten()
-                                                });
-                                                if let Some((owner_pid, owner_port_hex)) = moved {
-                                                    (owner_pid, format!("port:{owner_port_hex}"))
-                                                } else {
+                                                resolved_ool_owner.unwrap_or_else(|| {
                                                     (desc_from_pid, format!("port:{orig_name:#x}"))
-                                                }
+                                                })
                                             };
                                             {
                                                 let mut state = hub

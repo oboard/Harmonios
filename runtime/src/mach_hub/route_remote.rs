@@ -1,6 +1,6 @@
 //! Cross-host-process (`hub.sock`) Mach message send routing.
 
-use super::relay::record_pending_svc_reply;
+use super::relay::{record_pending_reply_peer, record_pending_svc_reply};
 use super::state::{HubState, MachHub, PortBinding, TrackedHubGuard};
 use super::{
     read_u32, write_u32, MACH_MSG_GUARDED_PORT_DESCRIPTOR, MACH_MSG_OOL_DESCRIPTOR,
@@ -149,16 +149,14 @@ impl MachHub {
                         #[cfg(target_os = "macos")]
                         {
                             let port_name = read_u32(&payload, off);
+                            let disp = payload[off + 10];
                             if port_name != 0 {
+                                let binding = state.bindings.get(&(sender.pid, port_name));
                                 let task_pid = if port_name == 0x103 {
                                     Some(sender.pid)
                                 } else {
-                                    state
-                                        .bindings
-                                        .get(&(sender.pid, port_name))
-                                        .and_then(|b| {
-                                            state.task_pids_by_port.get(&b.global_id)
-                                        })
+                                    binding
+                                        .and_then(|b| state.task_pids_by_port.get(&b.global_id))
                                         .copied()
                                 };
                                 if let Some(tpid) = task_pid {
@@ -170,6 +168,18 @@ impl MachHub {
                                         ),
                                         &tpid.to_string(),
                                     );
+                                } else if disp != 16 {
+                                    if let Some((tp, tsvc)) = binding
+                                        .and_then(|b| state.remote_services.get(&b.global_id))
+                                    {
+                                        if let Some(hex) = tsvc.strip_prefix("port:") {
+                                            let key = format!(
+                                                "port_owner:{}:{port_name:#x}",
+                                                sender.pid
+                                            );
+                                            let _ = transport.register_service(*tp, &key, hex);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -182,16 +192,14 @@ impl MachHub {
                         #[cfg(target_os = "macos")]
                         {
                             let port_name = read_u32(&payload, off + 12);
+                            let disp = payload[off + 10];
                             if port_name != 0 {
+                                let binding = state.bindings.get(&(sender.pid, port_name));
                                 let task_pid = if port_name == 0x103 {
                                     Some(sender.pid)
                                 } else {
-                                    state
-                                        .bindings
-                                        .get(&(sender.pid, port_name))
-                                        .and_then(|b| {
-                                            state.task_pids_by_port.get(&b.global_id)
-                                        })
+                                    binding
+                                        .and_then(|b| state.task_pids_by_port.get(&b.global_id))
                                         .copied()
                                 };
                                 if let Some(tpid) = task_pid {
@@ -203,6 +211,18 @@ impl MachHub {
                                         ),
                                         &tpid.to_string(),
                                     );
+                                } else if disp != 16 {
+                                    if let Some((tp, tsvc)) = binding
+                                        .and_then(|b| state.remote_services.get(&b.global_id))
+                                    {
+                                        if let Some(hex) = tsvc.strip_prefix("port:") {
+                                            let key = format!(
+                                                "port_owner:{}:{port_name:#x}",
+                                                sender.pid
+                                            );
+                                            let _ = transport.register_service(*tp, &key, hex);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -239,9 +259,8 @@ impl MachHub {
                                     if port_name == 0 {
                                         continue;
                                     }
-                                    let surf_id = state
-                                        .bindings
-                                        .get(&(sender.pid, port_name))
+                                    let binding = state.bindings.get(&(sender.pid, port_name));
+                                    let surf_id = binding
                                         .and_then(|b| {
                                             state.iosurface_ports.get(&b.global_id)
                                         })
@@ -255,6 +274,18 @@ impl MachHub {
                                             ),
                                             &sid.to_string(),
                                         );
+                                    } else if payload[off + 10] != 16 {
+                                        if let Some((tp, tsvc)) = binding
+                                            .and_then(|b| state.remote_services.get(&b.global_id))
+                                        {
+                                            if let Some(hex) = tsvc.strip_prefix("port:") {
+                                                let key = format!(
+                                                    "port_owner:{}:{port_name:#x}",
+                                                    sender.pid
+                                                );
+                                                let _ = transport.register_service(*tp, &key, hex);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -291,6 +322,14 @@ impl MachHub {
                     svc_name.to_string(),
                 );
             }
+        }
+        if pre_local_port != 0 {
+            let expected_peer = if target_pid == 1 && (msg_id & 0xffff_0000) == 0x4000_0000 {
+                1
+            } else {
+                target_pid.max(2)
+            };
+            record_pending_reply_peer(from_pid, pre_local_port, expected_peer);
         }
         drop(state);
         if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {

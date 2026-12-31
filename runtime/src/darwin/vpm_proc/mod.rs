@@ -896,11 +896,15 @@ fn hub_lookup_process_name(sock: &std::path::Path, pid: u32) -> Option<String> {
         let age = now.saturating_duration_since(guard.0);
         if age < Duration::from_millis(500) {
             if let Some((_, name)) = guard.1.iter().find(|(p, _)| *p == pid) {
-                return Some(name.clone());
-            }
-            // Avoid hammering hub.sock for unknown pids within 20ms.
-            if age < Duration::from_millis(20) {
-                return None;
+                // Only bypass the 500ms cache for transient `xpcproxy` entries
+                // (`/usr/libexec/xpcproxy` or `com.apple.*` labels, which exec
+                // into the real binary within ~7ms); cache resolved paths and
+                // `"launchd"` for the full 500ms so `hub.sock` is never spammed.
+                let is_transient =
+                    name == "/usr/libexec/xpcproxy" || name.starts_with("com.apple.");
+                if !is_transient || age < Duration::from_millis(5) {
+                    return Some(name.clone());
+                }
             }
         }
     }
@@ -918,44 +922,73 @@ fn hub_lookup_process_name(sock: &std::path::Path, pid: u32) -> Option<String> {
     found
 }
 
+#[cfg(unix)]
+fn is_mobile_executable(executable: &str) -> bool {
+    executable.contains("SpringBoard")
+        || executable.contains("PosterBoard")
+        || executable.contains("WidgetRenderer")
+        || executable.contains("chronod")
+        || executable.contains("iconservicesagent")
+        || executable.ends_with("/lsd")
+        || executable.contains("liveactivitiesd")
+        || executable.contains("weatherd")
+        || executable.contains("calaccessd")
+        || executable.contains("remindd")
+        || executable.starts_with("/Applications/")
+        || executable.contains(".appex/")
+}
+
 pub fn snapshot_pid(pid: u32) -> Option<VpmProcEntry> {
-    {
+    let local_entry = {
         let t = kernel()
             .proc_table
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = t.procs.get(&pid).filter(|e| !e.reaped).cloned() {
+        t.procs.get(&pid).filter(|e| !e.reaped).cloned()
+    };
+    #[cfg(not(target_os = "macos"))]
+    if let Some(entry) = local_entry {
+        return Some(entry);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(mut entry) = local_entry.clone() {
+        if entry.executable != "/usr/libexec/xpcproxy" {
+            if entry.cred.euid == 0 && is_mobile_executable(&entry.executable) {
+                entry.cred = VpmCred::mobile();
+            }
             return Some(entry);
         }
     }
     #[cfg(unix)]
     if let Some(sock) = crate::mach_hub::hub_sock_path() {
-        let name = hub_lookup_process_name(&sock, pid)?;
-        let base = name.strip_suffix("-exec").unwrap_or(name.as_str());
-        let executable = match base {
-            "SpringBoard" => "/System/Library/CoreServices/SpringBoard.app/SpringBoard".to_string(),
-            "launchd" => "/sbin/launchd".to_string(),
-            "notifyd" | "cfprefsd" | "distnoted" => format!("/usr/sbin/{base}"),
-            other if other.starts_with('/') => other.to_string(),
-            other => format!("/usr/libexec/{other}"),
-        };
-        let ppid = if pid == 1 { 0 } else { 1 };
-        let is_mobile = executable.contains("SpringBoard")
-            || executable.contains("PosterBoard")
-            || executable.contains("WidgetRenderer")
-            || executable.contains("chronod")
-            || executable.contains("iconservicesagent")
-            || executable.ends_with("/lsd")
-            || executable.starts_with("/Applications/")
-            || executable.contains(".appex/");
-        let cred = if is_mobile {
-            VpmCred::mobile()
-        } else {
-            VpmCred::root()
-        };
-        return Some(VpmProcEntry::new(pid, ppid, cred, &executable));
+        if let Some(name) = hub_lookup_process_name(&sock, pid) {
+            let base = name.strip_suffix("-exec").unwrap_or(name.as_str());
+            let executable = match base {
+                "SpringBoard" => {
+                    "/System/Library/CoreServices/SpringBoard.app/SpringBoard".to_string()
+                }
+                "launchd" => "/sbin/launchd".to_string(),
+                "notifyd" | "cfprefsd" | "distnoted" => format!("/usr/sbin/{base}"),
+                other if other.starts_with('/') => other.to_string(),
+                other => format!("/usr/libexec/{other}"),
+            };
+            let cred = if is_mobile_executable(&executable) {
+                VpmCred::mobile()
+            } else {
+                VpmCred::root()
+            };
+            if let Some(mut entry) = local_entry {
+                if executable != "/usr/libexec/xpcproxy" {
+                    entry.executable = executable;
+                    entry.cred = cred;
+                }
+                return Some(entry);
+            }
+            let ppid = if pid == 1 { 0 } else { 1 };
+            return Some(VpmProcEntry::new(pid, ppid, cred, &executable));
+        }
     }
-    None
+    local_entry
 }
 
 pub fn cred_of_pid(pid: u32) -> Option<(u32, u32, u32, u32, u32, u32)> {
@@ -965,14 +998,22 @@ pub fn cred_of_pid(pid: u32) -> Option<(u32, u32, u32, u32, u32, u32)> {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(e) = t.procs.get(&pid).filter(|e| !e.reaped) {
-            return Some((
-                e.ppid,
-                e.cred.euid,
-                e.cred.egid,
-                e.cred.ruid,
-                e.cred.rgid,
-                e.asid as u32,
-            ));
+            #[cfg(target_os = "macos")]
+            let is_stale_xpcproxy = (e.executable == "/usr/libexec/xpcproxy"
+                || (e.cred.euid == 0 && is_mobile_executable(&e.executable)))
+                && crate::mach_hub::hub_sock_path().is_some();
+            #[cfg(not(target_os = "macos"))]
+            let is_stale_xpcproxy = false;
+            if !is_stale_xpcproxy {
+                return Some((
+                    e.ppid,
+                    e.cred.euid,
+                    e.cred.egid,
+                    e.cred.ruid,
+                    e.cred.rgid,
+                    e.asid as u32,
+                ));
+            }
         }
     }
     #[cfg(target_os = "macos")]

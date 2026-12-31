@@ -1551,13 +1551,18 @@ fn run_vpm_worker(worker_name: &str, options: &Options) -> Result<bool, String> 
         )
     {
         let cm_wait = std::time::Instant::now();
-        while cm_wait.elapsed() < std::time::Duration::from_secs(10) {
+        while cm_wait.elapsed() < std::time::Duration::from_secs(12) {
             let cm_ok = client
                 .lookup_service("svc_owner:com.apple.containermanagerd")
                 .ok()
                 .flatten()
                 .is_some();
-            if cm_ok {
+            let um_ok = client
+                .lookup_service("svc_owner:com.apple.mobile.usermanagerd.xpc")
+                .ok()
+                .flatten()
+                .is_some();
+            if cm_ok && um_ok {
                 std::thread::sleep(std::time::Duration::from_millis(300));
                 break;
             }
