@@ -1,3 +1,19 @@
+### 2026-12-31 修复 `libpag` `glGetStringi` 空指针与 GLES3 同步接口，QQ 音乐主页推荐流真机成功加载（`v1001748`）
+
+- **提交**：`d8e7a7a3`（`fix(gles): hook glGetStringi with non-null fallback`）、`27a36593`（`fix(gles): hook libpag sync and internalformat`）。
+- **根因与修复**：
+  - `v1001746` 中 `QQMusic`（`pid=241`）在渲染全部 6 个顶部 Tab 与底部 mini 播放器后，于 `libpag` 内调用未 hook 的 `glGetStringi(GL_EXTENSIONS, i)` 返回 `NULL`，导致 `std::string(NULL)` → `strlen(NULL)` 触发 `SIGSEGV`（`address=0x0`）。
+  - 在 [opengles_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/opengles/opengles_kit.cpp) 新增 `Thunk_glGetStringi`（安全回退 `""`）、`glGetInternalformativ`、`glFenceSync`、`glWaitSync`、`glDeleteSync` 及 `gl*VertexArray*APPLE` 别名。离线审计 `/tmp/libpag` 全部 144 个 `gl*` 符号，核心 GLES3 已 100% 覆盖。
+- **真机验证（`MRT-AL10` / `v1001748` / `hmruntime payloadSha256: 8701af8d66b2ebbe`）**：
+  - `BOOT_READY firstBoot=0 elapsedMs=15938 frames=90 flags=0x1`（15.9s）；**`Workqueue SIGTRAP: 0`**；**零 `libpag` 崩溃**；**零 `pressure-bg-app` 误杀**。
+  - `QQMusic`（`pid=103`）流畅进入「我的」页（`一路向北 本周热搜` / `立即登录` / `会员中心` / `新建/导入歌单`），点击「首页」后以 **`116.0 fps`** 稳定加载完整主页推荐流：
+    - 实时轮播搜索框（`张艺兴L手势源自成都粉丝来信` → `薛之谦 朋友圈刷屏神曲`）与 6 个顶部 Tab（`推荐`/`乐馆`/`儿童`/`刷歌`/`AI作歌`/`AI唱`）。
+    - 卡片区：`For You / 猜你喜欢`、`Daily 30 / 每日30首`（跑马灯滚动正常）。
+    - `Hi，终于等到你` 推荐歌曲列表：`You Raise Me Up`（`Anthem Lights`, `15w+`）、`地铁等待 (正版)`（`张紫豪`, `160w+`）、`几许风雨`（`陈奕迅`, `40w+`）。
+- **后续可优化项**：
+  - 推荐流文字与卡片均已正常加载，但专辑封面图仍显示占位灰块（需后续排查图片 CDN / `ImageIO` / `WebP` 解码链路）；另 `libpag` 导入了 5 个 `CVOpenGLESTextureCache*` 符号，当前 `kits/` 尚未实现。
+  - 无线 `hdc` 通道避免执行大文件 `hdc file recv` 拉取数 MB `hilog`，改为手机端 `grep`/`tail` 仅回传摘要，防止阻塞掉线。
+
 ### 2026-12-31 根治时间片守护进程 `BUG IN LIBDISPATCH` 崩溃循环，QQ 音乐突破死锁（`v1001738`–`v1001746`）
 
 - **提交**：`d9e43cd4`（`fix(vpm): remove underPressure and guard fg pid`）、`f8fa7554`（`fix(workers): hold timeshare slot during upcall`）。
