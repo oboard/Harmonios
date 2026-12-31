@@ -458,13 +458,7 @@ fn poll_sock_fd(
     }
     extern "C" {
         fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
-        fn getsockopt(
-            fd: i32,
-            level: i32,
-            optname: i32,
-            optval: *mut std::ffi::c_void,
-            optlen: *mut u32,
-        ) -> i32;
+        fn getpeername(fd: i32, addr: *mut u8, len: *mut u32) -> i32;
     }
     let mut pfd = PollFd {
         fd: host_fd,
@@ -480,27 +474,12 @@ fn poll_sock_fd(
         && (pfd.revents & 0x0004) != 0
         && (pfd.revents & 0x0008) == 0
     {
-        #[cfg(target_os = "macos")]
-        const SOL_SOCKET: i32 = 0xffff;
-        #[cfg(target_os = "macos")]
-        const SO_ERROR: i32 = 0x1007;
-        #[cfg(not(target_os = "macos"))]
-        const SOL_SOCKET: i32 = 1;
-        #[cfg(not(target_os = "macos"))]
-        const SO_ERROR: i32 = 4;
-        let mut so_err: i32 = 0;
-        let mut optlen: u32 = std::mem::size_of::<i32>() as u32;
-        if unsafe {
-            getsockopt(
-                host_fd,
-                SOL_SOCKET,
-                SO_ERROR,
-                (&mut so_err as *mut i32).cast::<std::ffi::c_void>(),
-                &mut optlen,
-            )
-        } == 0
-            && so_err == 0
-        {
+        // POLLOUT also occurs on a fresh socket or after a failed connect.
+        // SO_ERROR == 0 does not prove a peer, and querying it can clear
+        // the pending error before the guest explicitly reads it.
+        let mut peer = [0u64; 16]; // Aligned host sockaddr_storage.
+        let mut len = std::mem::size_of_val(&peer) as u32;
+        if unsafe { getpeername(host_fd, peer.as_mut_ptr().cast(), &mut len) } == 0 {
             matched |= NOTE_CONNECTED;
         }
     }
