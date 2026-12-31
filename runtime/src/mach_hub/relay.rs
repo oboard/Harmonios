@@ -406,16 +406,24 @@ pub fn start_ipc_poll_pump(
                                         port_destroyed_notify: None,
                                     },
                                 );
+                                let is_send_once = orig_local_disp == 21 || orig_local_disp == 18;
                                 state.bindings.insert(
                                     (pid, proxy_reply),
                                     PortBinding {
                                         global_id: gid,
-                                        is_send_once: orig_local_disp == 21 || orig_local_disp == 18,
+                                        is_send_once,
                                     },
                                 );
                                 state.remote_services.insert(
                                     gid,
-                                    (msg.from_pid, format!("reply:{orig_local:#x}")),
+                                    (
+                                        msg.from_pid,
+                                        if is_send_once {
+                                            format!("reply:{orig_local:#x}")
+                                        } else {
+                                            format!("port:{orig_local:#x}")
+                                        },
+                                    ),
                                 );
                                 rx_remote_port = proxy_reply;
                                 rx_remote_disp = match orig_local_disp {

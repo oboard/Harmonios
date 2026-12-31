@@ -698,6 +698,40 @@ impl MachHub {
         }
     }
 
+    #[cfg(unix)]
+    fn send_remote_send_once_notification(target_pid: u32, target_svc: &str, owner_port: u32) {
+        if target_pid == 0 {
+            return;
+        }
+        // Only deliver cross-process `MACH_NOTIFY_SEND_ONCE` (71) for
+        // descriptor-transferred `SEND_ONCE` ports (`port:<hex>`, e.g.
+        // `BKSAnimationFence` / `CA::Fence`), NOT reused thread-local XPC
+        // `reply:<hex>` ports where a late `from_pid=0` notification could
+        // collide with a `launchd` (`pid=1`) call and trip libxpc's
+        // "reply must be from PID 1" check.
+        if target_svc.starts_with("reply:") {
+            return;
+        }
+        let Some(transport) = super::relay::ipc_transport() else {
+            return;
+        };
+        let svc = if !target_svc.is_empty() {
+            target_svc.to_string()
+        } else if owner_port != 0 {
+            format!("port:{owner_port:#x}")
+        } else {
+            return;
+        };
+        let mut msg = vec![0u8; 24];
+        write_u32(&mut msg, 0, 0x12); // MACH_MSG_TYPE_MOVE_SEND_ONCE in remote_disp
+        write_u32(&mut msg, 4, 24);
+        write_u32(&mut msg, 8, owner_port);
+        write_u32(&mut msg, 12, 0);
+        write_u32(&mut msg, 16, 0);
+        write_u32(&mut msg, 20, 71); // MACH_NOTIFY_SEND_ONCE
+        let _ = transport.send_mach_msg(0, target_pid, &svc, 71, msg);
+    }
+
     // SEND_ONCE rights are independent of the ordinary send rights counted by
     // MACH_PORT_RECEIVE_STATUS and MACH_NOTIFY_NO_SENDERS.
     pub(super) fn has_remote_senders(state: &HubState, owner: &Process, port: u32) -> bool {
@@ -780,12 +814,25 @@ impl MachHub {
         if !binding.is_send_once {
             Self::check_owner_no_senders(&state, binding.global_id);
         }
+        let mut remote_notify: Option<(u32, String, u32)> = None;
         if let Some((owner_pid, owner_port)) = notify_target {
             if let Some(&owner_addr) = state.processes.get(&owner_pid) {
                 if owner_addr != 0 {
                     Self::enqueue_send_once_notification(owner_addr, owner_port);
                 }
+            } else {
+                let (tpid, tsvc) = state
+                    .remote_services
+                    .get(&binding.global_id)
+                    .cloned()
+                    .unwrap_or_else(|| (owner_pid, format!("port:{owner_port:#x}")));
+                remote_notify = Some((tpid, tsvc, owner_port));
             }
+        }
+        drop(state);
+        #[cfg(unix)]
+        if let Some((tpid, tsvc, oport)) = remote_notify {
+            Self::send_remote_send_once_notification(tpid, &tsvc, oport);
         }
     }
 
@@ -795,6 +842,7 @@ impl MachHub {
         if name == 0 || name == u32::MAX {
             return None;
         }
+        let mut remote_notify: Option<(u32, String, u32)> = None;
         {
             let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let binding = state.bindings.get(&(process.pid, name)).copied()?;
@@ -815,8 +863,19 @@ impl MachHub {
                     if owner_addr != 0 {
                         Self::enqueue_send_once_notification(owner_addr, owner_port);
                     }
+                } else {
+                    let (tpid, tsvc) = state
+                        .remote_services
+                        .get(&binding.global_id)
+                        .cloned()
+                        .unwrap_or_else(|| (owner_pid, format!("port:{owner_port:#x}")));
+                    remote_notify = Some((tpid, tsvc, owner_port));
                 }
             }
+        }
+        #[cfg(unix)]
+        if let Some((tpid, tsvc, oport)) = remote_notify {
+            Self::send_remote_send_once_notification(tpid, &tsvc, oport);
         }
         let _ = process.ports.deallocate(name);
         Some(0)
