@@ -79,6 +79,13 @@ fn start_vsync_thread() {
 static CACHE_BASE: AtomicU64 = AtomicU64::new(0);
 static CACHE_SLIDE: AtomicU64 = AtomicU64::new(0);
 static CURRENT_PID: AtomicU32 = AtomicU32::new(0);
+static WANT_METAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WANT_DISABLE_ICON_GLASS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static WANT_POSTER_PNG_GUARD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static WANT_CHRONOD_DEV_MODE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 static MAIN_HOOK_PC: AtomicU64 = AtomicU64::new(0);
 static MAIN_HOOK_ORIG_INSN: AtomicU32 = AtomicU32::new(0);
@@ -92,7 +99,15 @@ pub fn init_for_process(cache: &LoadedSharedCache, pid: u32, guest_exe_path: &st
     if let Ok(c_path) = CString::new(guest_exe_path) {
         unsafe { hm_emulator_set_metal_process_info(pid, c_path.as_ptr()) };
     }
-    if should_register_metal(guest_exe_path) {
+    let want_metal = should_register_metal(guest_exe_path);
+    let want_disable_glass = should_disable_icon_glass(guest_exe_path);
+    let want_poster_png = should_install_poster_png_guard(guest_exe_path);
+    let want_chronod_dev = should_enable_chronod_dev_mode(guest_exe_path);
+    WANT_METAL.store(want_metal, Ordering::Release);
+    WANT_DISABLE_ICON_GLASS.store(want_disable_glass, Ordering::Release);
+    WANT_POSTER_PNG_GUARD.store(want_poster_png, Ordering::Release);
+    WANT_CHRONOD_DEV_MODE.store(want_chronod_dev, Ordering::Release);
+    if want_metal {
         // Pre-warm the MoltenVK VkDevice + command shaders on the clean host
         // stack before guest dyld runs (avoids MTLLibraryErrorCompileFailure
         // when SpringBoard invokes MoltenVK from the guest stack at LC_MAIN).
@@ -124,8 +139,254 @@ pub fn should_register_metal(guest_exe_path: &str) -> bool {
             | "PineBoard"
             | "mediaserverd"
             | "PosterBoard"
+            | "SBRendererService"
+            | "MercuryPosterExtension"
+            | "CollectionsPoster"
+            | "WidgetRenderer_Default"
+            | "WidgetRenderer_Snapshots"
+            | "chronod"
             | "ChronoCore"
     )
+}
+
+/// Returns true if `guest_exe_path` should swizzle iOS 27 `ISDefaults` /
+/// `ISCompositor` Liquid Glass / Solarium icon flags to `NO` (matching
+/// HarmonyOS `scene_guard.cpp::DisableIconServicesGlassInGuest`) so
+/// `iconservicesagent` and `SpringBoard` render crisp colorful standard icons
+/// instead of stalling or hitting NULL colorspace in CPU CoreImage shaders.
+pub fn should_disable_icon_glass(guest_exe_path: &str) -> bool {
+    if std::env::var("HM_DISABLE_ICON_GLASS").as_deref() == Ok("0") {
+        return false;
+    }
+    let name = guest_exe_path.rsplit('/').next().unwrap_or(guest_exe_path);
+    matches!(name, "iconservicesagent" | "SpringBoard")
+}
+
+pub fn should_install_poster_png_guard(guest_exe_path: &str) -> bool {
+    let name = guest_exe_path.rsplit('/').next().unwrap_or(guest_exe_path);
+    name == "SpringBoard" || name.contains("Poster")
+}
+
+pub fn should_enable_chronod_dev_mode(guest_exe_path: &str) -> bool {
+    guest_exe_path.ends_with("/chronod")
+}
+
+pub fn should_hook_main_entry(guest_exe_path: &str) -> bool {
+    should_register_metal(guest_exe_path)
+        || should_disable_icon_glass(guest_exe_path)
+        || should_install_poster_png_guard(guest_exe_path)
+        || should_enable_chronod_dev_mode(guest_exe_path)
+}
+
+extern "C" fn sim_iconservices_return_false(
+    _self: *mut libc::c_void,
+    _cmd: *mut libc::c_void,
+) -> bool {
+    false
+}
+
+fn disable_iconservices_glass_in_guest() -> u32 {
+    let resolve = |sym: &str| -> u64 {
+        let Ok(c) = CString::new(sym) else {
+            return 0;
+        };
+        hm_emulator_resolve_guest_symbol(c.as_ptr())
+    };
+    let get_class_addr = resolve("_objc_getClass");
+    let sel_reg_addr = resolve("_sel_registerName");
+    let get_method_addr = resolve("_class_getInstanceMethod");
+    let set_imp_addr = resolve("_method_setImplementation");
+    if get_class_addr == 0 || sel_reg_addr == 0 || get_method_addr == 0 || set_imp_addr == 0 {
+        return 0;
+    }
+    type GetClassFn = unsafe extern "C" fn(*const c_char) -> *mut libc::c_void;
+    type SelRegFn = unsafe extern "C" fn(*const c_char) -> *mut libc::c_void;
+    type GetMethodFn =
+        unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void) -> *mut libc::c_void;
+    type SetImpFn =
+        unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void) -> *mut libc::c_void;
+    let get_class: GetClassFn = unsafe { std::mem::transmute(get_class_addr as usize) };
+    let sel_reg: SelRegFn = unsafe { std::mem::transmute(sel_reg_addr as usize) };
+    let get_method: GetMethodFn = unsafe { std::mem::transmute(get_method_addr as usize) };
+    let set_imp: SetImpFn = unsafe { std::mem::transmute(set_imp_addr as usize) };
+
+    const TARGETS: &[(&str, &str)] = &[
+        ("ISDefaults", "isEnhancedGlassEnabled"),
+        ("ISDefaults", "isSolariumEnabled"),
+        ("ISDefaults", "isSolariumCornerRadiusEnabled"),
+        ("ISDefaults", "iconStackAppIconsAllowed"),
+        ("ISDefaults", "isDarkIconSegmentationEnabled"),
+        ("ISDefaults", "isIconSegmentationAnalyticsForAllIconsEnabled"),
+        ("ISCompositor", "canUseCoreImage"),
+        ("ISCompositor", "canUseCoreImageForEffects"),
+    ];
+    let mut swizzled = 0u32;
+    for &(cls_name, sel_name) in TARGETS {
+        let (Ok(c_cls), Ok(c_sel)) = (CString::new(cls_name), CString::new(sel_name)) else {
+            continue;
+        };
+        unsafe {
+            let cls = get_class(c_cls.as_ptr());
+            if cls.is_null() {
+                continue;
+            }
+            let sel = sel_reg(c_sel.as_ptr());
+            if sel.is_null() {
+                continue;
+            }
+            let method = get_method(cls, sel);
+            if method.is_null() {
+                continue;
+            }
+            set_imp(
+                method,
+                sim_iconservices_return_false as *const () as *mut libc::c_void,
+            );
+            swizzled += 1;
+        }
+    }
+    swizzled
+}
+
+/// Force `PUIImageOnDiskFormat` to save/load wallpaper snapshots as PNG
+/// instead of pre-twiddled ATX/ASTC (matching HarmonyOS `scene_guard.cpp:967`).
+fn install_poster_png_snapshot_guard() -> u32 {
+    let resolve = |sym: &str| -> u64 {
+        let Ok(c) = CString::new(sym) else { return 0 };
+        hm_emulator_resolve_guest_symbol(c.as_ptr())
+    };
+    let get_class_addr = resolve("_objc_getClass");
+    let sel_reg_addr = resolve("_sel_registerName");
+    let get_class_method_addr = resolve("_class_getClassMethod");
+    let get_imp_addr = resolve("_method_getImplementation");
+    let set_imp_addr = resolve("_method_setImplementation");
+    if get_class_addr == 0
+        || sel_reg_addr == 0
+        || get_class_method_addr == 0
+        || get_imp_addr == 0
+        || set_imp_addr == 0
+    {
+        return 0;
+    }
+    type GetClassFn = unsafe extern "C" fn(*const c_char) -> *mut libc::c_void;
+    type SelRegFn = unsafe extern "C" fn(*const c_char) -> *mut libc::c_void;
+    type GetMethodFn =
+        unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void) -> *mut libc::c_void;
+    type GetImpFn = unsafe extern "C" fn(*mut libc::c_void) -> *mut libc::c_void;
+    type SetImpFn =
+        unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void) -> *mut libc::c_void;
+    let get_class: GetClassFn = unsafe { std::mem::transmute(get_class_addr as usize) };
+    let sel_reg: SelRegFn = unsafe { std::mem::transmute(sel_reg_addr as usize) };
+    let get_class_method: GetMethodFn =
+        unsafe { std::mem::transmute(get_class_method_addr as usize) };
+    let get_imp: GetImpFn = unsafe { std::mem::transmute(get_imp_addr as usize) };
+    let set_imp: SetImpFn = unsafe { std::mem::transmute(set_imp_addr as usize) };
+
+    let (Ok(c_cls), Ok(c_png)) = (CString::new("PUIImageOnDiskFormat"), CString::new("png")) else {
+        return 0;
+    };
+    let mut swizzled = 0u32;
+    unsafe {
+        let cls = get_class(c_cls.as_ptr());
+        if cls.is_null() {
+            return 0;
+        }
+        let png_sel = sel_reg(c_png.as_ptr());
+        if png_sel.is_null() {
+            return 0;
+        }
+        let png_method = get_class_method(cls, png_sel);
+        if png_method.is_null() {
+            return 0;
+        }
+        let png_imp = get_imp(png_method);
+        if png_imp.is_null() {
+            return 0;
+        }
+        for name in ["defaultFormat", "defaultATX", "atxWithBlockSize:twiddling:"] {
+            let Ok(c_name) = CString::new(name) else { continue };
+            let sel = sel_reg(c_name.as_ptr());
+            if sel.is_null() {
+                continue;
+            }
+            let m = get_class_method(cls, sel);
+            if !m.is_null() {
+                set_imp(m, png_imp);
+                swizzled += 1;
+            }
+        }
+    }
+    swizzled
+}
+
+/// Set `widgetKitDeveloperModeEnabled = YES` in `chronod`'s `NSUserDefaults`
+/// (matching HarmonyOS `scene_guard.cpp:1258`) so ChronoCore bypasses DASD
+/// budget throttling when refreshing widget timelines.
+fn enable_chronod_widget_dev_mode() -> bool {
+    let resolve = |sym: &str| -> u64 {
+        let Ok(c) = CString::new(sym) else { return 0 };
+        hm_emulator_resolve_guest_symbol(c.as_ptr())
+    };
+    let get_class_addr = resolve("_objc_getClass");
+    let sel_reg_addr = resolve("_sel_registerName");
+    let msg_send_addr = resolve("_objc_msgSend");
+    if get_class_addr == 0 || sel_reg_addr == 0 || msg_send_addr == 0 {
+        return false;
+    }
+    type GetClassFn = unsafe extern "C" fn(*const c_char) -> *mut libc::c_void;
+    type SelRegFn = unsafe extern "C" fn(*const c_char) -> *mut libc::c_void;
+    type MsgObj0Fn = unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void) -> *mut libc::c_void;
+    type MsgObj1Fn = unsafe extern "C" fn(
+        *mut libc::c_void,
+        *mut libc::c_void,
+        *mut libc::c_void,
+    ) -> *mut libc::c_void;
+    type MsgSetBoolFn =
+        unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void, u8, *mut libc::c_void);
+    let get_class: GetClassFn = unsafe { std::mem::transmute(get_class_addr as usize) };
+    let sel_reg: SelRegFn = unsafe { std::mem::transmute(sel_reg_addr as usize) };
+    let msg0: MsgObj0Fn = unsafe { std::mem::transmute(msg_send_addr as usize) };
+    let msg1: MsgObj1Fn = unsafe { std::mem::transmute(msg_send_addr as usize) };
+    let msg_set_bool: MsgSetBoolFn = unsafe { std::mem::transmute(msg_send_addr as usize) };
+    unsafe {
+        let ud_cls = get_class(c"NSUserDefaults".as_ptr());
+        let str_cls = get_class(c"NSString".as_ptr());
+        if ud_cls.is_null() || str_cls.is_null() {
+            return false;
+        }
+        let sel_str = sel_reg(c"stringWithUTF8String:".as_ptr());
+        let sel_set_bool = sel_reg(c"setBool:forKey:".as_ptr());
+        let sel_std = sel_reg(c"standardUserDefaults".as_ptr());
+        let sel_alloc = sel_reg(c"alloc".as_ptr());
+        let sel_init_suite = sel_reg(c"initWithSuiteName:".as_ptr());
+        let key = msg1(
+            str_cls,
+            sel_str,
+            c"widgetKitDeveloperModeEnabled".as_ptr() as *mut libc::c_void,
+        );
+        if key.is_null() {
+            return false;
+        }
+        let std_ud = msg0(ud_cls, sel_std);
+        if !std_ud.is_null() {
+            msg_set_bool(std_ud, sel_set_bool, 1, key);
+        }
+        let suite = msg1(
+            str_cls,
+            sel_str,
+            c"com.apple.chrono".as_ptr() as *mut libc::c_void,
+        );
+        if !suite.is_null() {
+            let alloc_ud = msg0(ud_cls, sel_alloc);
+            if !alloc_ud.is_null() {
+                let suite_ud = msg1(alloc_ud, sel_init_suite, suite);
+                if !suite_ud.is_null() {
+                    msg_set_bool(suite_ud, sel_set_bool, 1, key);
+                }
+            }
+        }
+        true
+    }
 }
 
 /// Patch a 1-shot `BRK_MAIN_ENTRY` at `main_pc` so `signals.rs` intercepts
@@ -205,21 +466,46 @@ pub fn consume_main_entry_hook(pc: u64) -> bool {
 #[no_mangle]
 pub extern "C" fn hm_emulator_on_main_entry() {
     let pid = CURRENT_PID.load(Ordering::Acquire);
-    let ok = unsafe { hm_ca_renderer_register_default_metal_device() };
-    if ok {
+    if WANT_DISABLE_ICON_GLASS.load(Ordering::Acquire) {
+        let swizzled = disable_iconservices_glass_in_guest();
         eprintln!(
-            "[metal_bridge] pid={pid} os_pid={} register_default_metal_device -> true",
+            "[iconservices] pid={pid} os_pid={} disabled IconServices EnhancedGlass/Solarium (swizzled={swizzled})",
             std::process::id()
         );
-        start_vsync_thread();
-    } else {
-        let err_ptr = unsafe { hm_metal_objc_last_error() };
-        let err = if !err_ptr.is_null() {
-            unsafe { CStr::from_ptr(err_ptr) }.to_string_lossy()
+    }
+    if WANT_POSTER_PNG_GUARD.load(Ordering::Acquire) {
+        let swizzled = install_poster_png_snapshot_guard();
+        if swizzled > 0 {
+            eprintln!(
+                "[poster] pid={pid} os_pid={} installed PUIImageOnDiskFormat PNG guard (swizzled={swizzled})",
+                std::process::id()
+            );
+        }
+    }
+    if WANT_CHRONOD_DEV_MODE.load(Ordering::Acquire) {
+        let ok = enable_chronod_widget_dev_mode();
+        eprintln!(
+            "[chronod] pid={pid} os_pid={} enabled widgetKitDeveloperModeEnabled={ok}",
+            std::process::id()
+        );
+    }
+    if WANT_METAL.load(Ordering::Acquire) {
+        let ok = unsafe { hm_ca_renderer_register_default_metal_device() };
+        if ok {
+            eprintln!(
+                "[metal_bridge] pid={pid} os_pid={} register_default_metal_device -> true",
+                std::process::id()
+            );
+            start_vsync_thread();
         } else {
-            std::borrow::Cow::Borrowed("")
-        };
-        eprintln!("[metal_bridge] pid={pid} register_default_metal_device -> false err={err:?}");
+            let err_ptr = unsafe { hm_metal_objc_last_error() };
+            let err = if !err_ptr.is_null() {
+                unsafe { CStr::from_ptr(err_ptr) }.to_string_lossy()
+            } else {
+                std::borrow::Cow::Borrowed("")
+            };
+            eprintln!("[metal_bridge] pid={pid} register_default_metal_device -> false err={err:?}");
+        }
     }
 }
 

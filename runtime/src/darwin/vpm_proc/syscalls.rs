@@ -909,7 +909,13 @@ pub fn dispatch_terminate_with_payload(
                 || target_exe.contains("MercuryPoster")
                 || target_exe.contains("CollectionsPoster")
                 || target_exe.contains("DockFolderViewService")
-                || target_exe.contains("Spotlight");
+                || target_exe.contains("Spotlight")
+                || reason.contains("WidgetRenderer")
+                || reason.contains("PosterBoard")
+                || reason.contains("MercuryPoster")
+                || reason.contains("CollectionsPoster")
+                || reason.contains("Spotlight")
+                || reason.contains("InputUI");
             let is_watchdog = code == 0x8bad_f00d || reason.contains("scene-create") || reason.contains("watchdog");
             if is_boot_ui_helper && is_watchdog {
                 xpc::console_line(

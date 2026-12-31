@@ -133,6 +133,52 @@ pub(super) fn mmap(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
             let error = mach_map_error(result);
             return Some(if error == 0 { Ok(address) } else { Err(error) });
         }
+        // On desktop macOS, allow non-executable `MAP_SHARED | MAP_FIXED` file
+        // mappings (e.g. `iconservicesagent` remapping its `store.index.tmp`
+        // buffer onto the backing file). Keep `MAP_PRIVATE | MAP_FIXED` routed
+        // through `aot_map_file` so `dyld` image loading stays unchanged.
+        #[cfg(target_os = "macos")]
+        if protection & 4 == 0
+            && flags & MAP_FIXED != 0
+            && flags & MAP_ANON == 0
+            && (flags & 3) == MAP_SHARED
+        {
+            let sharing = MAP_SHARED;
+            let allowed = MAP_SHARED
+                | MAP_PRIVATE
+                | MAP_FIXED
+                | MAP_NORESERVE
+                | MAP_NOCACHE
+                | MAP_RESILIENT_CODESIGN
+                | MAP_RESILIENT_MEDIA
+                | MAP_UNIX03
+                | MAP_TPRO;
+            if flags & !allowed != 0 {
+                return Some(Err(Errno::Enotsup.code()));
+            }
+            let mut address = a[0];
+            if address == 0 || address & PAGE_MASK != 0 {
+                return Some(Err(Errno::Einval.code()));
+            }
+            let Some(host_fd) = process.files.host(descriptor) else {
+                return Some(Err(Errno::Ebadf.code()));
+            };
+            let Some(map_file) = process.map_file else {
+                return Some(Err(Errno::Enotsup.code()));
+            };
+            let error = unsafe {
+                map_file(
+                    process.host_context,
+                    &mut address,
+                    size,
+                    protection,
+                    sharing | MAP_FIXED,
+                    host_fd,
+                    offset,
+                )
+            };
+            return Some(if error == 0 { Ok(address) } else { Err(error) });
+        }
         // No executable mmap is performed here. The native callback may only
         // identify an existing immutable mapping from the signed HAP.
         let allowed = MAP_PRIVATE

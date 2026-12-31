@@ -709,6 +709,7 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         "LauncherControlExtension.appex",
         "BarcodeScannerWidgetExtension.appex",
         "WeatherWidget.appex",
+        "CalendarWidgetExtension.appex",
     ];
     const PRUNED_BOOT_APPEX_SUBSTRINGS: &[&str] = &[
         "UnityPosterApp.app/Extensions/",
@@ -753,9 +754,12 @@ pub unsafe extern "C" fn hm_vpm_prune_uncompiled_launchd_jobs(ios_root_c: *const
         {
             let keys: Vec<String> = exts.keys().cloned().collect();
             for key in keys {
-                let kept_cc = KEPT_CONTROL_CENTER_APPEX_SUBSTRINGS
-                    .iter()
-                    .any(|pat| key.contains(pat) && (widgets_enabled || *pat != "WeatherWidget.appex"));
+                let kept_cc = KEPT_CONTROL_CENTER_APPEX_SUBSTRINGS.iter().any(|pat| {
+                    key.contains(pat)
+                        && (widgets_enabled
+                            || (*pat != "WeatherWidget.appex"
+                                && *pat != "CalendarWidgetExtension.appex"))
+                });
                 if !kept_cc
                     && PRUNED_BOOT_APPEX_SUBSTRINGS
                         .iter()

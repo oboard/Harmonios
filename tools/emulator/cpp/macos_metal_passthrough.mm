@@ -331,6 +331,22 @@ static uint64_t nm_device_new_texture_ex2(
     }
 }
 
+// Metal aborts (instead of returning nil) for incompatible views. In
+// particular, CoreAnimation can request both two-plane RGB10A8 and packed
+// BGR10_XR for the same surface. Only alias known compatible sRGB pairs.
+static bool compatible_surface_view(MTLPixelFormat a, MTLPixelFormat b) {
+    auto pair = [a, b](MTLPixelFormat linear, MTLPixelFormat srgb) {
+        return (a == linear && b == srgb) || (a == srgb && b == linear);
+    };
+    return pair(MTLPixelFormatBGRA8Unorm, MTLPixelFormatBGRA8Unorm_sRGB)
+        || pair(MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA8Unorm_sRGB)
+        || pair(MTLPixelFormatBGR10_XR, MTLPixelFormatBGR10_XR_sRGB)
+        || pair(MTLPixelFormatBGRA10_XR, MTLPixelFormatBGRA10_XR_sRGB);
+}
+
+extern "C" bool hm_iosurface_get_shared_backing(
+    uint32_t surface_id, uint8_t **out_ptr, size_t *out_alloc_size, uint32_t *out_bytes_per_row);
+
 static uint64_t nm_iosurface_ensure_texture(
     uint64_t dev, uint32_t surface_id, uint64_t w, uint64_t h,
     uint64_t fmt, uint32_t usage, uint64_t storage, uint32_t owner_pid
@@ -349,8 +365,10 @@ static uint64_t nm_iosurface_ensure_texture(
                     if (existing.pixelFormat == pf) {
                         return retain_handle(existing);
                     }
-                    id<MTLTexture> view = [existing newTextureViewWithPixelFormat:pf];
-                    if (view) return retain_handle(view);
+                    if (compatible_surface_view(existing.pixelFormat, pf)) {
+                        id<MTLTexture> view = [existing newTextureViewWithPixelFormat:pf];
+                        if (view) return retain_handle(view);
+                    }
                 }
             }
         }
@@ -369,11 +387,43 @@ static uint64_t nm_iosurface_ensure_texture(
             : ((MTLTextureUsage)usage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView);
         desc.storageMode = MTLStorageModeShared;
 
-        id<MTLTexture> tex = [d newTextureWithDescriptor:desc];
+        // Zero-copy cross-process IOSurface backing: wrap the shared mmap pixel
+        // pages directly via newBufferWithBytesNoCopy so CPU writes (IOSurfaceLock)
+        // and GPU renders in SpringBoard / PosterBoard / WidgetRenderer / backboardd
+        // all share the exact same physical memory.
+        id<MTLTexture> tex = nil;
+        uint8_t *backing_ptr = nullptr;
+        size_t backing_len = 0;
+        uint32_t backing_bpr = 0;
+        if (!is_astc
+            && hm_iosurface_get_shared_backing(surface_id, &backing_ptr, &backing_len, &backing_bpr)
+            && backing_ptr != nullptr
+            && backing_len >= 16384
+            && ((uintptr_t)backing_ptr % 16384) == 0
+            && (backing_len % 16384) == 0
+            && backing_bpr > 0
+            && (size_t)backing_bpr * (size_t)h <= backing_len) {
+            NSUInteger min_align = [d minimumLinearTextureAlignmentForPixelFormat:pf];
+            if (min_align == 0 || ((NSUInteger)backing_bpr % min_align) == 0) {
+                id<MTLBuffer> buf = [d newBufferWithBytesNoCopy:backing_ptr
+                                                         length:backing_len
+                                                        options:MTLResourceStorageModeShared
+                                                    deallocator:nil];
+                if (buf) {
+                    tex = [buf newTextureWithDescriptor:desc
+                                                 offset:0
+                                            bytesPerRow:(NSUInteger)backing_bpr];
+                }
+            }
+        }
+        if (!tex) {
+            tex = [d newTextureWithDescriptor:desc];
+        }
         if (!tex) return 0;
         {
             std::lock_guard<std::mutex> lk(g_state_mu);
             g_iosurface_textures[surface_id] = tex;
+            if(w>1000) fprintf(stderr,"ML new %u %p fmt=%lu %lux%lu shared=%d\n",surface_id,tex,pf,w,h,tex.buffer!=nil);
         }
         return retain_handle(tex);
     }
@@ -400,8 +450,12 @@ static bool nm_sync_iosurface_to_cpu(
             cb = g_last_committed_cb;
         }
         if (!tex) return false;
+        if(width>1000) fprintf(stderr,"ML read %u %p fmt=%lu state=%ld\n",surface_id,tex,tex.pixelFormat,cb.status);
         if (cb && cb.status < MTLCommandBufferStatusCompleted) {
             [cb waitUntilCompleted];
+        }
+        if (tex.buffer != nil && tex.buffer.contents == dst_ptr) {
+            return true;
         }
         NSUInteger copyW = std::min<NSUInteger>(width, tex.width);
         NSUInteger copyH = std::min<NSUInteger>(height, tex.height);
@@ -1049,6 +1103,7 @@ static int32_t nm_command_buffer_commit(uint64_t cb_h) {
     @autoreleasepool {
         id<MTLCommandBuffer> cb = borrow_handle<id<MTLCommandBuffer>>(cb_h);
         if (!cb) return 1;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done){if(done.error)fprintf(stderr,"ML error %s\n",done.error.localizedDescription.UTF8String);}];
         [cb commit];
         {
             std::lock_guard<std::mutex> lk(g_state_mu);
@@ -1102,6 +1157,7 @@ static uint64_t nm_command_buffer_render_encoder_ex(uint64_t cb_h, const HmMetal
             if (c.base.texture == 0) continue;
             MTLRenderPassColorAttachmentDescriptor *ca = rpd.colorAttachments[i];
             ca.texture = borrow_handle<id<MTLTexture>>(c.base.texture);
+            if(ca.texture.width>1000) fprintf(stderr,"ML render %u %p fmt=%lu %lux%lu load=%lu store=%lu\n",hm_gpu_texture_get_iosurface_id(c.base.texture),ca.texture,ca.texture.pixelFormat,ca.texture.width,ca.texture.height,c.base.load_action,c.base.store_action);
             ca.level = (NSUInteger)c.base.level;
             ca.slice = (NSUInteger)c.base.slice;
             ca.depthPlane = (NSUInteger)c.base.depth_plane;

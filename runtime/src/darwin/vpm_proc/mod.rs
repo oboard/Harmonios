@@ -940,34 +940,70 @@ pub fn snapshot_pid(pid: u32) -> Option<VpmProcEntry> {
             other => format!("/usr/libexec/{other}"),
         };
         let ppid = if pid == 1 { 0 } else { 1 };
-        return Some(VpmProcEntry::new(pid, ppid, VpmCred::root(), &executable));
+        let is_mobile = executable.contains("SpringBoard")
+            || executable.contains("PosterBoard")
+            || executable.contains("WidgetRenderer")
+            || executable.contains("chronod")
+            || executable.contains("iconservicesagent")
+            || executable.ends_with("/lsd")
+            || executable.starts_with("/Applications/")
+            || executable.contains(".appex/");
+        let cred = if is_mobile {
+            VpmCred::mobile()
+        } else {
+            VpmCred::root()
+        };
+        return Some(VpmProcEntry::new(pid, ppid, cred, &executable));
     }
     None
 }
 
 pub fn cred_of_pid(pid: u32) -> Option<(u32, u32, u32, u32, u32, u32)> {
-    let t = kernel()
-        .proc_table
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    t.procs.get(&pid).filter(|e| !e.reaped).map(|e| {
-        (
+    {
+        let t = kernel()
+            .proc_table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = t.procs.get(&pid).filter(|e| !e.reaped) {
+            return Some((
+                e.ppid,
+                e.cred.euid,
+                e.cred.egid,
+                e.cred.ruid,
+                e.cred.rgid,
+                e.asid as u32,
+            ));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(e) = snapshot_pid(pid) {
+        return Some((
             e.ppid,
             e.cred.euid,
             e.cred.egid,
             e.cred.ruid,
             e.cred.rgid,
             e.asid as u32,
-        )
-    })
+        ));
+    }
+    None
 }
 
 pub fn pid_exists(pid: u32) -> bool {
-    let t = kernel()
-        .proc_table
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    t.procs.get(&pid).is_some_and(|e| !e.reaped)
+    {
+        let t = kernel()
+            .proc_table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if t.procs.get(&pid).is_some_and(|e| !e.reaped) {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    if let Some(sock) = crate::mach_hub::hub_sock_path() {
+        return hub_lookup_process_name(&sock, pid).is_some();
+    }
+    false
 }
 
 /// Poll `EVFILT_PROC` state for `target_pid` against a watcher's last observed counters.

@@ -72,9 +72,9 @@ fn prune_deferred_mem_entry_shms() {
     let now = Instant::now();
     let mut to_remove = Vec::new();
     if let Ok(mut q) = deferred_mem_entry_unlink_queue().lock() {
-        while q.len() > 16
+        while q.len() > 512
             || q.front()
-                .is_some_and(|(t, _)| now.duration_since(*t) >= Duration::from_secs(5))
+                .is_some_and(|(t, _)| now.duration_since(*t) >= Duration::from_secs(60))
         {
             if let Some((_, old)) = q.pop_front() {
                 to_remove.push(old);
@@ -92,9 +92,9 @@ fn defer_unlink_mem_entry_shm(path: String) {
     let mut to_remove = Vec::new();
     if let Ok(mut q) = deferred_mem_entry_unlink_queue().lock() {
         q.push_back((now, path));
-        while q.len() > 16
+        while q.len() > 512
             || q.front()
-                .is_some_and(|(t, _)| now.duration_since(*t) >= Duration::from_secs(5))
+                .is_some_and(|(t, _)| now.duration_since(*t) >= Duration::from_secs(60))
         {
             if let Some((_, old)) = q.pop_front() {
                 to_remove.push(old);
@@ -115,11 +115,11 @@ fn track_created_mem_entry_shm(path: String) {
         // Unlinking an already-opened/mmapped .shm file on macOS keeps existing
         // fds & mappings valid while guaranteeing disk space is freed as soon as
         // holders close it, even if a daemon leaks Mach port references.
-        while ring.len() > 48
-            || (ring.len() > 16
+        while ring.len() > 512
+            || (ring.len() > 256
                 && ring
                     .front()
-                    .is_some_and(|(t, _)| now.duration_since(*t) >= Duration::from_secs(20)))
+                    .is_some_and(|(t, _)| now.duration_since(*t) >= Duration::from_secs(120)))
         {
             if let Some((_, old)) = ring.pop_front() {
                 to_remove.push(old);

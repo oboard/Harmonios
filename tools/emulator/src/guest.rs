@@ -448,7 +448,7 @@ fn run_dyld_inner(
     signals::register_region(app_base, app_base + span, true);
 
     crate::metal_bridge::init_for_process(cache, backend.pid(), guest_exe_path);
-    if crate::metal_bridge::should_register_metal(guest_exe_path) {
+    if crate::metal_bridge::should_hook_main_entry(guest_exe_path) {
         let main_pc = parsed
             .entry_vm_address
             .map(|vm| app_base + (vm - pref))
@@ -560,11 +560,32 @@ fn run_dyld_inner(
     }
 
     let stop_workers = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (dyn_count, wq_count) = if guest_exe_path == "/usr/libexec/xpcproxy" {
+        (0u32, 0u32)
+    } else if guest_exe_path.contains("SpringBoard")
+        || guest_exe_path.contains("backboardd")
+        || guest_exe_path.contains("PosterBoard")
+        || guest_exe_path.contains("WidgetRenderer")
+        || guest_exe_path.contains("chronod")
+        || guest_exe_path.ends_with("/launchd")
+        || guest_exe_path.ends_with("/runningboardd")
+        || guest_exe_path.ends_with("/lsd")
+        || guest_exe_path.contains("containermanagerd")
+        || guest_exe_path.ends_with("/installd")
+        || guest_exe_path.contains("iconservicesagent")
+        || guest_exe_path.ends_with("/dasd")
+        || guest_exe_path.starts_with("/Applications/")
+    {
+        (16u32, 12u32)
+    } else {
+        (8u32, 4u32)
+    };
     let mut worker_handles =
-        spawn_dynamic_workers(backend.process() as usize, stop_workers.clone());
+        spawn_dynamic_workers(backend.process() as usize, stop_workers.clone(), dyn_count);
     worker_handles.extend(spawn_workqueue_workers(
         backend.process() as usize,
         stop_workers.clone(),
+        wq_count,
     ));
     #[cfg(unix)]
     if let Some(pump) = harmonios_runtime::mach_hub::start_ipc_poll_pump(
@@ -617,8 +638,12 @@ fn run_dyld_inner(
             signals::trap_count(),
         );
     }
-    if run_ms > 0 {
-        std::thread::sleep(std::time::Duration::from_millis(run_ms));
+    if run_ms > 0 && !signals::guest_exited() && signals::stop() == Stop::None {
+        let sleep_deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(run_ms);
+        while !signals::guest_exited() && std::time::Instant::now() < sleep_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
     }
     stop_workers.store(true, Ordering::Release);
     // Avoid blocking forever on a worker parked inside mach_msg/kevent after
@@ -849,18 +874,22 @@ extern "C" {
 fn spawn_workqueue_workers(
     proc_addr: usize,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    default_count: u32,
 ) -> Vec<std::thread::JoinHandle<()>> {
+    let mut handles = Vec::new();
+    if default_count == 0 {
+        return handles;
+    }
     let anon_mutex = std::sync::Arc::new(std::sync::Mutex::new(()));
     let pop_mutex = std::sync::Arc::new(std::sync::Mutex::new(()));
     let active_workloops = std::sync::Arc::new((
         std::sync::Mutex::new(std::collections::HashSet::<u64>::new()),
         std::sync::Condvar::new(),
     ));
-    let mut handles = Vec::new();
     let count: u32 = std::env::var("HM_WQ_THREADS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(16)
+        .unwrap_or(default_count)
         .clamp(1, 24);
     for slot in 0..count {
         let stop = stop.clone();
@@ -1175,9 +1204,10 @@ fn spawn_workqueue_workers(
 fn spawn_dynamic_workers(
     proc_addr: usize,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    count: u32,
 ) -> Vec<std::thread::JoinHandle<()>> {
     let mut handles = Vec::new();
-    for slot in 0..32u32 {
+    for slot in 0..count {
         let stop = stop.clone();
         let handle = std::thread::Builder::new()
             .name(format!("hm-dyn-{slot}"))

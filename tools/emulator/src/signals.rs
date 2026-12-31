@@ -54,9 +54,65 @@ struct ThreadState {
 /// CPSR carry flag. Darwin syscalls report failure by setting it.
 const CARRY: u32 = 1 << 29;
 
+// Existing completeAllImageInfoTransition workaround, validated on this cache
+// only. Resolve the opt-in once, outside the signal handler and before fork.
+static DYLD_TRANSITION_PROBE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn configure_dyld_probe(uuid: Option<&str>) {
+    let enabled = std::env::var_os("HM_PROBE_4CC664").is_some()
+        && uuid == Some("3530c0a00a3e381199eee499e34f2e4c");
+    DYLD_TRANSITION_PROBE.store(enabled, std::sync::atomic::Ordering::Release);
+}
+
+static ORIG:std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(0);
+fn twrite(addr:u64, op:u32){
+    use harmonios_runtime::host::memory::*;
+    unsafe{
+        protect(addr as *mut _,4,false,true).unwrap();
+        (addr as *mut u32).write_volatile(op);
+        protect(addr as *mut _,4,true,false).unwrap();
+        flush_instruction_cache(addr,addr+4);
+    }
+}
+pub fn watch_throw(addr:u64){
+    let op=unsafe{(addr as *const u32).read_volatile()};
+    ORIG.store(op,std::sync::atomic::Ordering::Relaxed);
+    eprintln!("THROW watch {addr:x} {op:x}");
+    twrite(addr,0xd43babc0);
+}
+fn tread(addr:u64)->[u64;16]{
+    let mut out=[0u64;16];
+    unsafe{
+      extern "C" {fn mach_vm_read_overwrite(t:u32,a:u64,s:u64,out:u64,len:*mut u64)->i32; static mach_task_self_:u32;}
+      let mut len=0;
+      mach_vm_read_overwrite(mach_task_self_,addr,128,out.as_mut_ptr() as u64,&mut len);
+    }
+    out
+}
+fn tstr(addr:u64)->String{
+    let d=tread(addr);
+    let raw=unsafe{std::slice::from_raw_parts(d.as_ptr() as *const u8,128)};
+    raw.iter().map(|&c| if c.is_ascii_graphic()||c==32{c as char}else{'.'}).collect()
+}
 static REGIONS: RegionTable = RegionTable::new();
 static TRAPS: TrapTable = TrapTable::new();
 static INPROC_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GUEST_EXITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GUEST_EXIT_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+pub fn guest_exited() -> bool {
+    GUEST_EXITED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn guest_exit_code() -> i32 {
+    GUEST_EXIT_CODE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn reset_guest_exit() {
+    GUEST_EXITED.store(false, std::sync::atomic::Ordering::Release);
+    GUEST_EXIT_CODE.store(0, std::sync::atomic::Ordering::Release);
+}
 
 thread_local! {
     static THREAD_STOP: std::cell::Cell<Stop> = const { std::cell::Cell::new(Stop::None) };
@@ -216,7 +272,7 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
         };
         if in_image {
             let insn = unsafe { (pc as *const u32).read_volatile() };
-            if std::env::var_os("HM_PROBE_4CC664").is_some()
+            if DYLD_TRANSITION_PROBE.load(std::sync::atomic::Ordering::Acquire)
                 && pc.wrapping_sub(base) == 0x4cc664
                 && fault_addr == 0x20
             {
@@ -224,7 +280,7 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
                 state.pc = pc + 8;
                 return;
             }
-            if std::env::var_os("HM_TRACE_TRAPS").is_some()
+            if std::env::var_os("HM_THROW").is_some() || std::env::var_os("HM_TRACE_TRAPS").is_some()
                 || std::env::var_os("HM_TRACE_BOOTSTRAP").is_some()
             {
                 eprintln!(
@@ -305,7 +361,7 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
                 return;
             }
         }
-        if std::env::var_os("HM_TRACE_TRAPS").is_some() {
+        if std::env::var_os("HM_THROW").is_some() || std::env::var_os("HM_TRACE_TRAPS").is_some() {
             let insn = if pc >= 0x1000_0000 && pc < 0x8000_0000_0000 {
                 unsafe { (pc as *const u32).read_volatile() }
             } else {
@@ -322,6 +378,13 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
     }
 
     let instruction = unsafe { (pc as *const u32).read_volatile() };
+    if instruction==0xd43babc0{
+      if ORIG.load(std::sync::atomic::Ordering::Relaxed)==0xd503201f{state.pc=pc+4;}else{twrite(pc,ORIG.load(std::sync::atomic::Ordering::Relaxed));}
+      let obj=tread(state.x[0]); eprintln!("THROW lr={:x} object {obj:x?}",state.lr);
+      for &a in &obj[1..3] {if a>4096 {eprintln!("THROW {:x} {}{}{} {}",a,tstr(a),tstr(a+128),tstr(a+256),tstr(tread(a)[2]));}}
+      let mut fp=state.fp; for _ in 0..20{let frame=tread(fp); if frame[1]==0{break;} eprintln!("THROW bt {:x}",frame[1]);fp=frame[0];}
+      return;
+    }
     // Ultra-fast path for guest TLS reads (`mrs xN, tpidrro_el0` -> `brk #0x484d`):
     // skip `clock_gettime` and trap-site hashing so hot `libobjc`/`libmalloc` loops
     // spend minimum time inside `_sigtramp`.
@@ -685,7 +748,15 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
         // errno/carry result (e.g. ENOSYS) back and resume so dyld can probe
         // optional syscalls without terminating the run.
         TRAPS.record_site(pc, instruction, 4, now_nanos().saturating_sub(entered));
-        if frame.number == 361 && carry == 0 {
+        if frame.number == 1 {
+        // Darwin SYS_exit(status): mark the guest process exited so run_dyld_inner
+        // stops waiting immediately and notifies launchd via the supervisor.
+        GUEST_EXIT_CODE.store(state.x[0] as i32, std::sync::atomic::Ordering::Release);
+        GUEST_EXITED.store(true, std::sync::atomic::Ordering::Release);
+        TRAPS.record_site(pc, instruction, 1, now_nanos().saturating_sub(entered));
+        unsafe { crate::recover::escape(pc) };
+    }
+    if frame.number == 361 && carry == 0 {
         eprintln!("BsdthreadTerminate unwind pc=+{:#x}", pc.wrapping_sub(base));
         // BsdthreadTerminate (e.g. main thread calling dispatch_main() or a
         // worker pthread exiting): unwind cleanly back to the host frame.
@@ -729,6 +800,14 @@ extern "C" fn handler(signal: i32, info: *mut c_void, context: *mut c_void) {
         }
         state.pc = pc + 4;
         return;
+    }
+    if frame.number == 1 {
+        // Darwin SYS_exit(status): mark the guest process exited so run_dyld_inner
+        // stops waiting immediately and notifies launchd via the supervisor.
+        GUEST_EXIT_CODE.store(state.x[0] as i32, std::sync::atomic::Ordering::Release);
+        GUEST_EXITED.store(true, std::sync::atomic::Ordering::Release);
+        TRAPS.record_site(pc, instruction, 1, now_nanos().saturating_sub(entered));
+        unsafe { crate::recover::escape(pc) };
     }
     if frame.number == 361 && carry == 0 {
         eprintln!("BsdthreadTerminate unwind pc=+{:#x}", pc.wrapping_sub(base));

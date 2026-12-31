@@ -12,13 +12,100 @@ use crate::darwin::{
     hm_process_set_vm_map, hm_process_set_vm_reallocate, hm_process_set_vm_remap, Process,
 };
 use crate::host::{darwin_errno, darwin_error, fill_darwin_stat, host_protection};
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 static ROOTFS_OVERLAYS: OnceLock<RwLock<Vec<PathBuf>>> = OnceLock::new();
+
+/// Optional auto-removable wallpaper proxy apps pruned on HarmonyOS so
+/// PosterBoard does not spawn a 7-extension boot burst while keeping
+/// `CollectionsPoster` and `MercuryPoster` for the default iOS 27 wallpaper.
+const PRUNED_POSTER_APPS: &[&str] = &[
+    "AegirProxyApp.app",
+    "EmojiPoster.app",
+    "GradientPoster.app",
+    "KaleidoscopePosterApp.app",
+    "PridePosterApp.app",
+    "UnityPosterApp.app",
+    "WeatherPosterApp.app",
+];
+
+/// Mirror HarmonyOS's `vpm_seed.rs` (Section 7d) background-widget pruning for
+/// virtual `/Applications/*.app/PlugIns` and `System/Applications/*.app/PlugIns`
+/// so `chronod` does not trigger a 46-widget launch storm against `runningboardd`
+/// during boot while keeping Home Screen widgets (`WeatherWidget`,
+/// `CalendarWidgetExtension`), Control Center controls, and Poster extensions.
+fn is_pruned_bg_widget(plugin_name: &str) -> bool {
+    if !plugin_name.ends_with(".appex") {
+        return false;
+    }
+    const KEPT_APP_PLUGINS: &[&str] = &[
+        "WeatherWidget.appex",
+        "CalendarWidgetExtension.appex",
+        "BarcodeScannerWidgetExtension.appex",
+    ];
+    if KEPT_APP_PLUGINS.contains(&plugin_name)
+        || plugin_name.contains("Poster")
+        || (plugin_name.contains("Control")
+            && !plugin_name.contains("AdaptiveMusic")
+            && !plugin_name.contains("LauncherControl"))
+        || plugin_name.contains("Toggle")
+    {
+        return false;
+    }
+    let lower = plugin_name.to_ascii_lowercase();
+    lower.contains("widget")
+        || lower.contains("launchercontrol")
+        || lower.contains("tipsswift")
+        || lower.contains("newstag")
+        || lower.contains("newstoday")
+        || lower.contains("adaptivemusic")
+        || lower.contains("incallactivities")
+        || lower.contains("findmy")
+}
+
+fn is_pruned_app_plugin_rel(rel: &str) -> bool {
+    let rest = rel
+        .strip_prefix("Applications/")
+        .or_else(|| rel.strip_prefix("System/Applications/"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let Some(app) = parts.next() else {
+        return false;
+    };
+    if !app.ends_with(".app") {
+        return false;
+    }
+    if parts.next() != Some("PlugIns") {
+        return false;
+    }
+    let Some(plugin) = parts.next() else {
+        return false;
+    };
+    is_pruned_bg_widget(plugin)
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct VirtualDir {
+    /// `(d_ino, d_type, name_bytes)`
+    entries: Vec<(u64, u8, Vec<u8>)>,
+    cursor: usize,
+}
+
+#[cfg(target_os = "macos")]
+static VIRTUAL_DIRS: OnceLock<Mutex<HashMap<i32, VirtualDir>>> = OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn virtual_dirs() -> &'static Mutex<HashMap<i32, VirtualDir>> {
+    VIRTUAL_DIRS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn overlays() -> &'static RwLock<Vec<PathBuf>> {
     ROOTFS_OVERLAYS.get_or_init(|| RwLock::new(Vec::new()))
@@ -33,26 +120,225 @@ pub fn set_rootfs(path: impl Into<PathBuf>) {
     }
 }
 
+fn normalize_guest_rel(guest: &str) -> String {
+    let mut parts = Vec::new();
+    for seg in guest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    if let Some(&first) = parts.first() {
+        if matches!(first, "var" | "etc" | "tmp") {
+            parts.insert(0, "private");
+        }
+    }
+    parts.join("/")
+}
+
+/// Resolve a guest path into the writable upper overlay (`overlays[0]`),
+/// creating missing parent directories in the upper overlay when the parent
+/// exists in any lower read-only overlay (unionfs copy-up).
+fn resolve_writable_guest_path(guest: &str, copy_existing_file: bool) -> PathBuf {
+    if !guest.starts_with('/') || guest.starts_with("/dev/") {
+        return PathBuf::from(guest);
+    }
+    let Ok(list) = overlays().read() else {
+        return PathBuf::from(guest);
+    };
+    let Some(upper) = list.first() else {
+        return PathBuf::from(guest);
+    };
+    let rel = normalize_guest_rel(guest);
+    let upper_path = upper.join(&rel);
+    if upper_path.symlink_metadata().is_ok() {
+        return upper_path;
+    }
+    if let Some(parent_rel) = std::path::Path::new(&rel).parent() {
+        if !parent_rel.as_os_str().is_empty() {
+            let parent_exists_in_any = list.iter().any(|r| r.join(parent_rel).is_dir());
+            if parent_exists_in_any {
+                let _ = std::fs::create_dir_all(upper.join(parent_rel));
+            }
+        }
+    }
+    if copy_existing_file {
+        for lower in list.iter().skip(1) {
+            let lower_path = lower.join(&rel);
+            if lower_path.is_file() {
+                if let Some(p) = upper_path.parent() {
+                    let _ = std::fs::create_dir_all(p);
+                }
+                let _ = std::fs::copy(&lower_path, &upper_path);
+                break;
+            }
+        }
+    }
+    upper_path
+}
+
 /// Resolve a guest path against the configured `rootfs` overlays when present.
 /// For paths that do not yet exist in any overlay (e.g. `mkdir` or
 /// `open(O_CREAT)` under `/var` or `/tmp`), fall back to the first overlay so
 /// guest writes never escape onto the macOS host filesystem.
+///
+/// Preinstalled removable apps inside read-only OS images live under
+/// `private/var/staged_system_apps/*.app`; remap lookups under
+/// `/Applications/<App>.app/...` seamlessly to `private/var/staged_system_apps`
+/// so `installd`, `lsd`, `iconservicesagent`, and `SpringBoard` see every
+/// preinstalled app without duplicating gigabytes onto disk.
 pub fn resolve_guest_path(guest: &str) -> PathBuf {
     if guest.starts_with('/') && !guest.starts_with("/dev/") {
         if let Ok(list) = overlays().read() {
-            let rel = guest.trim_start_matches('/');
+            let rel = normalize_guest_rel(guest);
+            // Hide pruned wallpaper proxy apps under `/Applications` and
+            // pruned background widget `.appex` plugins under `PlugIns/`.
+            if let Some(rest) = rel.strip_prefix("Applications/") {
+                let first = rest.split('/').next().unwrap_or("");
+                if PRUNED_POSTER_APPS.contains(&first) {
+                    if let Some(upper) = list.first() {
+                        return upper.join("__hm_pruned__").join(&rel);
+                    }
+                }
+            }
+            if is_pruned_app_plugin_rel(&rel) {
+                if let Some(upper) = list.first() {
+                    return upper.join("__hm_pruned__").join(&rel);
+                }
+            }
             for root in list.iter() {
-                let candidate = root.join(rel);
+                let candidate = root.join(&rel);
                 if candidate.symlink_metadata().is_ok() {
                     return candidate;
                 }
             }
+            // Remap `/Applications/<App>.app/...` -> `private/var/staged_system_apps/<App>.app/...`
+            if let Some(rest) = rel.strip_prefix("Applications/") {
+                let staged_rel = format!("private/var/staged_system_apps/{rest}");
+                for root in list.iter() {
+                    let candidate = root.join(&staged_rel);
+                    if candidate.symlink_metadata().is_ok() {
+                        return candidate;
+                    }
+                }
+            }
             if let Some(first) = list.first() {
-                return first.join(rel);
+                return first.join(&rel);
             }
         }
     }
     PathBuf::from(guest)
+}
+
+#[cfg(target_os = "macos")]
+fn build_virtual_dir(guest: &str) -> Option<VirtualDir> {
+    if !guest.starts_with('/') || guest.starts_with("/dev/") {
+        return None;
+    }
+    let list = overlays().read().ok()?;
+    if list.is_empty() {
+        return None;
+    }
+    let rel = normalize_guest_rel(guest);
+    let is_apps = rel == "Applications";
+    let is_staged = rel == "private/var/staged_system_apps" || rel == "var/staged_system_apps";
+    let is_app_plugins = (rel.starts_with("Applications/") || rel.starts_with("System/Applications/"))
+        && rel.ends_with("/PlugIns");
+
+    let mut host_dirs: Vec<(PathBuf, bool)> = Vec::new();
+    for root in list.iter() {
+        let dir = if rel.is_empty() {
+            root.clone()
+        } else {
+            root.join(&rel)
+        };
+        if dir.is_dir() {
+            host_dirs.push((dir, false));
+        }
+    }
+    if is_apps {
+        for root in list.iter() {
+            let staged = root.join("private/var/staged_system_apps");
+            if staged.is_dir() {
+                host_dirs.push((staged, true));
+            }
+        }
+    } else if is_app_plugins {
+        if let Some(rest) = rel.strip_prefix("Applications/") {
+            let staged_rel = format!("private/var/staged_system_apps/{rest}");
+            for root in list.iter() {
+                let staged = root.join(&staged_rel);
+                if staged.is_dir() {
+                    host_dirs.push((staged, true));
+                }
+            }
+        }
+    }
+    // Only create a virtual merged directory when there are multiple overlay
+    // directories to union, or when special filtering applies (`Applications`,
+    // `staged_system_apps`, or app `PlugIns`).
+    if host_dirs.len() < 2 && !is_apps && !is_staged && !is_app_plugins {
+        return None;
+    }
+    if host_dirs.is_empty() {
+        return None;
+    }
+
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    let mut entries: Vec<(u64, u8, Vec<u8>)> = Vec::new();
+    seen.insert(b".".to_vec());
+    seen.insert(b"..".to_vec());
+    entries.push((1, libc::DT_DIR, b".".to_vec()));
+    entries.push((2, libc::DT_DIR, b"..".to_vec()));
+
+    let mut synth_ino: u64 = 100;
+    for (dir, from_staged) in host_dirs {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let name_os = ent.file_name();
+            let name = name_os.to_string_lossy();
+            if is_apps {
+                if PRUNED_POSTER_APPS.contains(&name.as_ref()) || name.starts_with(".pruned") {
+                    continue;
+                }
+                if from_staged && !name.ends_with(".app") {
+                    continue;
+                }
+            } else if is_staged && name.ends_with(".app") && !PRUNED_POSTER_APPS.contains(&name.as_ref()) {
+                // Non-pruned staged system apps are virtually mounted under `/Applications`,
+                // so hide them from `staged_system_apps` to prevent `installd` from trying
+                // to `rename()` them out of the read-only OS image.
+                continue;
+            } else if is_app_plugins && is_pruned_bg_widget(&name) {
+                continue;
+            }
+            let name_bytes = name.as_bytes().to_vec();
+            if !seen.insert(name_bytes.clone()) {
+                continue;
+            }
+            let (ino, dtype) = match ent.metadata() {
+                Ok(meta) => {
+                    use std::os::unix::fs::MetadataExt;
+                    let dt = if meta.is_dir() {
+                        libc::DT_DIR
+                    } else if meta.is_symlink() {
+                        libc::DT_LNK
+                    } else if meta.is_file() {
+                        libc::DT_REG
+                    } else {
+                        libc::DT_UNKNOWN
+                    };
+                    (meta.ino().max(synth_ino), dt)
+                }
+                Err(_) => (synth_ino, libc::DT_UNKNOWN),
+            };
+            synth_ino += 1;
+            entries.push((ino, dtype, name_bytes));
+        }
+    }
+    Some(VirtualDir { entries, cursor: 0 })
 }
 
 /// Install the standard POSIX host callbacks (clock, files, file I/O,
@@ -195,7 +481,12 @@ pub unsafe extern "C" fn open(
         options.custom_flags(custom);
     }
     let _ = (parent, mode);
-    let resolved = resolve_guest_path(&text);
+    let wants_write = (flags & 3) != 0 || (flags & (0x0008 | 0x0200 | 0x0400)) != 0;
+    let resolved = if wants_write {
+        resolve_writable_guest_path(&text, true)
+    } else {
+        resolve_guest_path(&text)
+    };
     let result = options.open(&resolved);
     if std::env::var_os("HM_TRACE_OPEN").is_some() {
         let tag = match &result {
@@ -208,6 +499,19 @@ pub unsafe extern "C" fn open(
         Ok(file) => {
             let fd = file.as_raw_fd();
             std::mem::forget(file);
+            #[cfg(target_os = "macos")]
+            {
+                let mut info: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::fstat(fd, &mut info) } == 0
+                    && (info.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                {
+                    if let Some(vdir) = build_virtual_dir(&text) {
+                        if let Ok(mut map) = virtual_dirs().lock() {
+                            map.insert(fd, vdir);
+                        }
+                    }
+                }
+            }
             unsafe { descriptor.write(fd) };
             0
         }
@@ -216,6 +520,10 @@ pub unsafe extern "C" fn open(
 }
 
 pub unsafe extern "C" fn close(_context: *const c_void, descriptor: i32) -> u32 {
+    #[cfg(target_os = "macos")]
+    if let Ok(mut map) = virtual_dirs().lock() {
+        map.remove(&descriptor);
+    }
     if unsafe { libc::close(descriptor) } == 0 {
         0
     } else {
@@ -234,6 +542,12 @@ pub unsafe extern "C" fn duplicate(
     let copy = unsafe { libc::dup(descriptor) };
     if copy < 0 {
         return darwin_errno();
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(mut map) = virtual_dirs().lock() {
+        if let Some(existing) = map.get(&descriptor).cloned() {
+            map.insert(copy, existing);
+        }
     }
     unsafe { output.write(copy) };
     0
@@ -309,6 +623,16 @@ pub unsafe extern "C" fn seek(
 ) -> u32 {
     if out.is_null() {
         return 22;
+    }
+    #[cfg(target_os = "macos")]
+    if whence == 0 {
+        if let Ok(mut map) = virtual_dirs().lock() {
+            if let Some(vdir) = map.get_mut(&descriptor) {
+                vdir.cursor = (offset.max(0) as usize).min(vdir.entries.len());
+                unsafe { out.write(vdir.cursor as i64) };
+                return 0;
+            }
+        }
     }
     let result = unsafe { libc::lseek(descriptor, offset, whence as i32) };
     if result < 0 {
@@ -401,6 +725,57 @@ pub unsafe extern "C" fn read_directory(
     }
     #[cfg(target_os = "macos")]
     {
+        if let Ok(mut map) = virtual_dirs().lock() {
+            if let Some(vdir) = map.get_mut(&descriptor) {
+                let mut written = 0usize;
+                while vdir.cursor < vdir.entries.len() {
+                    let (ino, dtype, ref name) = vdir.entries[vdir.cursor];
+                    let namlen = name.len().min(1023);
+                    // macOS 64-bit `struct dirent` layout:
+                    //   0..8:   d_ino (u64)
+                    //   8..16:  d_seekoff (u64)
+                    //   16..18: d_reclen (u16)
+                    //   18..20: d_namlen (u16)
+                    //   20:     d_type (u8)
+                    //   21..:   d_name (NUL-terminated, padded to 8-byte boundary)
+                    let raw_len = 21 + namlen + 1;
+                    let reclen = (raw_len + 7) & !7;
+                    if written + reclen > size {
+                        break;
+                    }
+                    let next_off = (vdir.cursor + 1) as u64;
+                    unsafe {
+                        let dst = output.add(written);
+                        std::ptr::write_bytes(dst, 0, reclen);
+                        std::ptr::copy_nonoverlapping(ino.to_le_bytes().as_ptr(), dst, 8);
+                        std::ptr::copy_nonoverlapping(
+                            next_off.to_le_bytes().as_ptr(),
+                            dst.add(8),
+                            8,
+                        );
+                        std::ptr::copy_nonoverlapping(
+                            (reclen as u16).to_le_bytes().as_ptr(),
+                            dst.add(16),
+                            2,
+                        );
+                        std::ptr::copy_nonoverlapping(
+                            (namlen as u16).to_le_bytes().as_ptr(),
+                            dst.add(18),
+                            2,
+                        );
+                        *dst.add(20) = dtype;
+                        std::ptr::copy_nonoverlapping(name.as_ptr(), dst.add(21), namlen);
+                    }
+                    written += reclen;
+                    vdir.cursor += 1;
+                }
+                unsafe {
+                    count.write(written);
+                    position.write(vdir.cursor as i64);
+                }
+                return 0;
+            }
+        }
         let mut base: libc::off_t = 0;
         let result = unsafe {
             __getdirentries64(descriptor, output as *mut libc::c_char, size, &mut base)
@@ -504,9 +879,10 @@ pub unsafe extern "C" fn mutate(
             }
         }
         128 => {
-            let Some(destination) = path(to, to_size) else {
+            let Some(dst_str) = raw_str(to, to_size) else {
                 return 22;
             };
+            let destination = resolve_writable_guest_path(&dst_str, false);
             #[cfg(target_os = "macos")]
             if (argument & 2) != 0 {
                 // RENAME_SWAP (renameatx_np / renamex_np / exchangedata)
@@ -534,7 +910,13 @@ pub unsafe extern "C" fn mutate(
             }
             std::fs::rename(&source, &destination).map_or_else(|e| darwin_error(&e), |()| 0)
         }
-        136 => std::fs::create_dir(&source).map_or_else(|e| darwin_error(&e), |()| 0),
+        136 => {
+            let Some(src_str) = raw_str(from, from_size) else {
+                return 22;
+            };
+            let target = resolve_writable_guest_path(&src_str, false);
+            std::fs::create_dir(&target).map_or_else(|e| darwin_error(&e), |()| 0)
+        }
         _ => 45,
     }
 }

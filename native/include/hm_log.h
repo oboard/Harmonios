@@ -101,10 +101,28 @@ static inline int OH_LOG_Print(int /*type*/, int /*level*/, unsigned int /*domai
     const char *tag, const char *fmt, ...)
 {
     if (!fmt) return 0;
+    // Strip HarmonyOS hilog `{public}` / `{private}` format qualifiers on desktop.
+    char clean[1024];
+    size_t out = 0;
+    for (size_t i = 0; fmt[i] != '\0' && out + 1 < sizeof(clean);) {
+        if (fmt[i] == '%') {
+            clean[out++] = fmt[i++];
+            if (fmt[i] == '{') {
+                size_t j = i + 1;
+                while (fmt[j] != '\0' && fmt[j] != '}') ++j;
+                if (fmt[j] == '}') {
+                    i = j + 1;
+                }
+            }
+        } else {
+            clean[out++] = fmt[i++];
+        }
+    }
+    clean[out] = '\0';
     va_list ap;
     va_start(ap, fmt);
     std::fprintf(stderr, "[%s] ", (tag && tag[0]) ? tag : "Harmonios");
-    int rc = std::vfprintf(stderr, fmt, ap);
+    int rc = std::vfprintf(stderr, clean, ap);
     std::fprintf(stderr, "\n");
     va_end(ap);
     return rc;

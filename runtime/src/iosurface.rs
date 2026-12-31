@@ -329,6 +329,141 @@ pub unsafe extern "C" fn hm_set_shared_fd_dir(dir: *const c_char) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn encode_surface_meta(props: &IoSurfaceProps, total_len: usize) -> Vec<u8> {
+    let mut b = Vec::with_capacity(224);
+    b.extend_from_slice(&0x484d_5346_u32.to_le_bytes()); // "HMSF"
+    b.extend_from_slice(&(total_len as u64).to_le_bytes());
+    b.extend_from_slice(&props.width.to_le_bytes());
+    b.extend_from_slice(&props.height.to_le_bytes());
+    b.extend_from_slice(&props.bytes_per_row.to_le_bytes());
+    b.extend_from_slice(&props.alloc_size.to_le_bytes());
+    b.extend_from_slice(&props.pixel_format.to_le_bytes());
+    b.extend_from_slice(&props.plane_count.to_le_bytes());
+    b.extend_from_slice(&props.cache_mode.to_le_bytes());
+    b.extend_from_slice(&props.bytes_per_element.to_le_bytes());
+    b.push(props.element_width);
+    b.push(props.element_height);
+    for pl in &props.planes {
+        b.extend_from_slice(&pl.width.to_le_bytes());
+        b.extend_from_slice(&pl.height.to_le_bytes());
+        b.extend_from_slice(&pl.offset.to_le_bytes());
+        b.extend_from_slice(&pl.bytes_per_row.to_le_bytes());
+        b.extend_from_slice(&pl.size.to_le_bytes());
+        b.extend_from_slice(&pl.bytes_per_element.to_le_bytes());
+        b.push(pl.element_width);
+        b.push(pl.element_height);
+    }
+    b
+}
+
+#[cfg(target_os = "macos")]
+fn decode_surface_meta(b: &[u8]) -> Option<(IoSurfaceProps, usize)> {
+    if b.len() < 4 + 8 + 8 * 4 + 4 * 3 + 4 + 4 * (8 * 5 + 4) {
+        return None;
+    }
+    let mut off = 0usize;
+    let r_u32 = |o: &mut usize| -> u32 {
+        let v = u32::from_le_bytes(b[*o..*o + 4].try_into().unwrap());
+        *o += 4;
+        v
+    };
+    let r_u64 = |o: &mut usize| -> u64 {
+        let v = u64::from_le_bytes(b[*o..*o + 8].try_into().unwrap());
+        *o += 8;
+        v
+    };
+    let r_u16 = |o: &mut usize| -> u16 {
+        let v = u16::from_le_bytes(b[*o..*o + 2].try_into().unwrap());
+        *o += 2;
+        v
+    };
+    let r_u8 = |o: &mut usize| -> u8 {
+        let v = b[*o];
+        *o += 1;
+        v
+    };
+    if r_u32(&mut off) != 0x484d_5346 {
+        return None;
+    }
+    let total_len = r_u64(&mut off) as usize;
+    let mut props = IoSurfaceProps {
+        width: r_u64(&mut off),
+        height: r_u64(&mut off),
+        bytes_per_row: r_u64(&mut off),
+        alloc_size: r_u64(&mut off),
+        pixel_format: r_u32(&mut off),
+        plane_count: r_u32(&mut off),
+        cache_mode: r_u32(&mut off),
+        bytes_per_element: r_u16(&mut off),
+        element_width: r_u8(&mut off),
+        element_height: r_u8(&mut off),
+        planes: [IoSurfacePlane::default(); 4],
+    };
+    for pl in &mut props.planes {
+        pl.width = r_u64(&mut off);
+        pl.height = r_u64(&mut off);
+        pl.offset = r_u64(&mut off);
+        pl.bytes_per_row = r_u64(&mut off);
+        pl.size = r_u64(&mut off);
+        pl.bytes_per_element = r_u16(&mut off);
+        pl.element_width = r_u8(&mut off);
+        pl.element_height = r_u8(&mut off);
+    }
+    Some((props, total_len))
+}
+
+#[cfg(target_os = "macos")]
+fn create_named_shared_surface_fd(id: u32, total_len: u64, props: &IoSurfaceProps) -> Option<i32> {
+    use std::ffi::CString;
+    let base_dir = shared_fd_dir();
+    let _ = std::fs::create_dir_all(&base_dir);
+    let bin_path = format!("{base_dir}/iosurf_{id:08x}.bin");
+    let meta_path = format!("{base_dir}/iosurf_{id:08x}.meta");
+    let c_path = CString::new(bin_path.as_bytes()).ok()?;
+    unsafe {
+        let fd = libc::open(
+            c_path.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        );
+        if fd < 0 {
+            return None;
+        }
+        if libc::ftruncate(fd, total_len as libc::off_t) != 0 {
+            libc::close(fd);
+            let _ = std::fs::remove_file(&bin_path);
+            return None;
+        }
+        let meta = encode_surface_meta(props, total_len as usize);
+        let _ = std::fs::write(&meta_path, &meta);
+        Some(fd)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_named_shared_surface(id: u32) -> Option<(IoSurfaceProps, i32, usize, *mut u8)> {
+    use std::ffi::CString;
+    let base_dir = shared_fd_dir();
+    let meta_path = format!("{base_dir}/iosurf_{id:08x}.meta");
+    let bin_path = format!("{base_dir}/iosurf_{id:08x}.bin");
+    let raw = std::fs::read(&meta_path).ok()?;
+    let (props, total_len) = decode_surface_meta(&raw)?;
+    if total_len == 0 {
+        return None;
+    }
+    let c_path = CString::new(bin_path.as_bytes()).ok()?;
+    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let Some(host_ptr) = (unsafe { host_mmap_shared_rw(fd, total_len) }) else {
+        unsafe { libc::close(fd) };
+        return None;
+    };
+    Some((props, fd, total_len, host_ptr))
+}
+
 #[cfg(unix)]
 pub fn create_shared_fd(size: u64) -> Option<i32> {
     if size == 0 || size > (1u64 << 32) {
@@ -743,7 +878,51 @@ impl IoSurfaceTable {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn try_import_cross_process(&self, id: u32) -> bool {
+        if crate::mach_hub::hub_sock_path().is_none() {
+            return false;
+        }
+        let Some((props, fd, total_len, host_ptr)) = open_named_shared_surface(id) else {
+            return false;
+        };
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.surfaces.contains_key(&id) {
+            drop(st);
+            unsafe {
+                let _ = libc::munmap(host_ptr as *mut libc::c_void, total_len);
+                let _ = libc::close(fd);
+            }
+            return true;
+        }
+        st.surfaces.insert(
+            id,
+            SurfaceEntry {
+                refs: 0,
+                props,
+                fd,
+                total_len,
+                host_ptr: host_ptr as usize,
+                values: BTreeMap::new(),
+                gpu: None,
+                gpu_dirty: false,
+                purgeable_state: 0,
+            },
+        );
+        true
+    }
+
     fn attach_in_process(&self, process: &Process, id: u32) -> Result<(IoSurfaceProps, u64), i32> {
+        #[cfg(target_os = "macos")]
+        {
+            let missing = {
+                let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                !st.surfaces.contains_key(&id)
+            };
+            if missing {
+                let _ = self.try_import_cross_process(id);
+            }
+        }
         let (props, fd, total_len) = {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let (p, f, tlen) = {
@@ -838,7 +1017,29 @@ impl IoSurfaceTable {
                     return (K_IORETURN_BAD_ARGUMENT, Vec::new(), Vec::new());
                 }
                 let total_len = (STATE_PAGE_SIZE + props.alloc_size) as usize;
-                let Some(fd) = create_shared_fd(total_len as u64) else {
+                let assigned = {
+                    let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let seq = st.next_id;
+                    st.next_id = st.next_id.wrapping_add(1).max(1);
+                    #[cfg(target_os = "macos")]
+                    let id = if crate::mach_hub::hub_sock_path().is_some() && process.pid > 0 {
+                        ((process.pid & 0x3fff) << 16) | (seq & 0xffff).max(1)
+                    } else {
+                        seq
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let id = seq;
+                    id
+                };
+                #[cfg(target_os = "macos")]
+                let fd_opt = if crate::mach_hub::hub_sock_path().is_some() {
+                    create_named_shared_surface_fd(assigned, total_len as u64, &props)
+                } else {
+                    create_shared_fd(total_len as u64)
+                };
+                #[cfg(not(target_os = "macos"))]
+                let fd_opt = create_shared_fd(total_len as u64);
+                let Some(fd) = fd_opt else {
                     return (K_IORETURN_NO_MEMORY, Vec::new(), Vec::new());
                 };
                 #[cfg(unix)]
@@ -856,8 +1057,6 @@ impl IoSurfaceTable {
 
                 let id = {
                     let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    let assigned = st.next_id;
-                    st.next_id = st.next_id.wrapping_add(1).max(1);
                     if !host_ptr.is_null() {
                         let rid = 0x1_0000_1000_u64 + u64::from(assigned);
                         unsafe {
@@ -1712,6 +1911,46 @@ pub unsafe extern "C" fn hm_iosurface_get_props(
     }
     if !out_bytes_per_row.is_null() {
         unsafe { *out_bytes_per_row = props.bytes_per_row as u32 };
+    }
+    true
+}
+
+/// # Safety
+/// Output pointers may be null; non-null pointers must be writable.
+/// Returns the process-local mmap pointer to the cross-process shared pixel
+/// backing (`host_ptr + STATE_PAGE_SIZE`, 16KB page-aligned) so macOS Metal
+/// passthrough can wrap it via `newBufferWithBytesNoCopy:` for zero-copy
+/// cross-process GPU + CPU IOSurface sharing.
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub unsafe extern "C" fn hm_iosurface_get_shared_backing(
+    surface_id: u32,
+    out_ptr: *mut *mut u8,
+    out_alloc_size: *mut usize,
+    out_bytes_per_row: *mut u32,
+) -> bool {
+    if surface_id == 0 {
+        return false;
+    }
+    let t = table();
+    let _ = t.try_import_cross_process(surface_id);
+    let st = t.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(surf) = st.surfaces.get(&surface_id) else {
+        return false;
+    };
+    if surf.host_ptr == 0 || surf.total_len <= STATE_PAGE_SIZE as usize {
+        return false;
+    }
+    let pixel_ptr = (surf.host_ptr + STATE_PAGE_SIZE as usize) as *mut u8;
+    let pixel_len = surf.total_len - STATE_PAGE_SIZE as usize;
+    if !out_ptr.is_null() {
+        unsafe { *out_ptr = pixel_ptr };
+    }
+    if !out_alloc_size.is_null() {
+        unsafe { *out_alloc_size = pixel_len };
+    }
+    if !out_bytes_per_row.is_null() {
+        unsafe { *out_bytes_per_row = surf.props.bytes_per_row as u32 };
     }
     true
 }

@@ -109,6 +109,7 @@ pub enum HubRequest {
     PollSpawn {
         label: String,
     },
+    PollExits,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -124,6 +125,7 @@ pub enum HubResponse {
     Processes { entries: Vec<(u32, String)> },
     Spawn { job: SpawnJob },
     NoSpawn,
+    Exits { entries: Vec<(u32, i32)> },
     Error { message: String },
 }
 
@@ -136,6 +138,7 @@ struct HubState {
     latest_surface: Option<SurfaceDescriptor>,
     surface_seq: u64,
     pending_spawns: std::collections::VecDeque<SpawnJob>,
+    pending_exits: Vec<(u32, i32)>,
 }
 
 impl HubState {
@@ -228,6 +231,7 @@ impl HubState {
                 HubResponse::Processes { entries }
             }
             HubRequest::QueueSpawn { job } => {
+                self.processes.insert(job.pid, job.executable.clone());
                 self.pending_spawns.push_back(job);
                 HubResponse::Ok
             }
@@ -238,6 +242,10 @@ impl HubState {
                 } else {
                     HubResponse::NoSpawn
                 }
+            }
+            HubRequest::PollExits => {
+                let entries = std::mem::take(&mut self.pending_exits);
+                HubResponse::Exits { entries }
             }
         }
     }
@@ -326,6 +334,20 @@ impl HubRelayServer {
 
     pub fn latest_surface(&self) -> Option<SurfaceDescriptor> {
         self.state.lock().ok().and_then(|s| s.latest_surface.clone())
+    }
+
+    pub fn take_any_spawn(&self) -> Option<SpawnJob> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|mut s| s.pending_spawns.pop_front())
+    }
+
+    pub fn report_exit(&self, pid: u32, exit_code: i32) {
+        if let Ok(mut s) = self.state.lock() {
+            s.processes.remove(&pid);
+            s.pending_exits.push((pid, exit_code));
+        }
     }
 
     pub fn process_count(&self) -> usize {
@@ -484,6 +506,13 @@ impl HubRelayClient {
             other => Err(format!("unexpected poll_spawn response: {other:?}")),
         }
     }
+
+    pub fn poll_exits(&self) -> Result<Vec<(u32, i32)>, String> {
+        match self.call(&HubRequest::PollExits)? {
+            HubResponse::Exits { entries } => Ok(entries),
+            other => Err(format!("unexpected poll_exits response: {other:?}")),
+        }
+    }
 }
 
 impl crate::host::process_model::IpcTransport for HubRelayClient {
@@ -572,7 +601,7 @@ fn read_frame<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> Result<T
         .read_exact(&mut len_buf)
         .map_err(|e| format!("read hub frame len: {e}"))?;
     let len = u32::from_le_bytes(len_buf) as usize;
-    if len == 0 || len > 4 * 1024 * 1024 {
+    if len == 0 || len > 128 * 1024 * 1024 {
         return Err(format!("invalid hub frame length: {len}"));
     }
     let mut payload = vec![0u8; len];
