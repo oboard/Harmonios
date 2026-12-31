@@ -60,6 +60,11 @@ fn reset_socket_fcntl_state(process: &Process, guest: u32, host_fd: i32) {
 }
 
 const IO_CAPACITY: usize = 4096;
+// Enough staging for every ordinary IPv4/IPv6 UDP payload. The host still
+// enforces the actual family/protocol maximum; no oversized prefix is sent.
+const DATAGRAM_IO_CAPACITY: usize = 65536;
+const ENOMEM: u32 = 12;
+const EMSGSIZE: u32 = 40;
 const EFAULT: u32 = 14;
 const EINVAL: u32 = 22;
 const EMFILE: u32 = 24;
@@ -356,6 +361,64 @@ fn connect(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
     }
 }
 
+/// Only oversized calls need to distinguish stream partial I/O from atomic
+/// datagrams. Query the actual leased Unix host descriptor, not a guest
+/// supplied number or cached per-guest type that could be stale after dup.
+#[cfg(unix)]
+fn large_io_is_datagram(
+    process: &Process,
+    host: &DescriptorLease<'_>,
+    length: u64,
+) -> Result<bool, u32> {
+    if length <= IO_CAPACITY as u64 {
+        return Ok(false);
+    }
+    let mut kind: libc::c_int = 0;
+    let mut size = std::mem::size_of_val(&kind) as libc::socklen_t;
+    let gate = HostGate::new(process);
+    let rc = unsafe {
+        libc::getsockopt(
+            host.host(),
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut kind as *mut libc::c_int).cast(),
+            &mut size,
+        )
+    };
+    let error = (rc != 0).then(|| std::io::Error::last_os_error().raw_os_error().unwrap_or(5));
+    drop(gate);
+    if let Some(error) = error {
+        return Err(host_errno_to_darwin(error));
+    }
+    if size as usize != std::mem::size_of_val(&kind) {
+        return Err(EIO);
+    }
+    Ok(kind == libc::SOCK_DGRAM)
+}
+
+#[cfg(not(unix))]
+fn large_io_is_datagram(
+    _process: &Process,
+    _host: &DescriptorLease<'_>,
+    _length: u64,
+) -> Result<bool, u32> {
+    // Non-Unix hosts do not expose this POSIX descriptor query.
+    Ok(false)
+}
+
+fn socket_io_buffer<'a>(
+    stack: &'a mut [u8; IO_CAPACITY],
+    heap: &'a mut Vec<u8>,
+    size: usize,
+) -> Result<&'a mut [u8], u32> {
+    if size <= stack.len() {
+        return Ok(&mut stack[..size]);
+    }
+    debug_assert!(size <= DATAGRAM_IO_CAPACITY);
+    heap.try_reserve_exact(size).map_err(|_| ENOMEM)?;
+    heap.resize(size, 0);
+    Ok(heap.as_mut_slice())
+}
 fn send(process: &Process, frame: &TrapFrame, socket_call: bool) -> Result<u64, u32> {
     #[cfg(unix)]
     if let Some(res) = super::sim_socket::try_send(process, frame, socket_call) {
@@ -375,9 +438,16 @@ fn send(process: &Process, frame: &TrapFrame, socket_call: bool) -> Result<u64, 
     if length > i64::MAX as u64 {
         return Err(EINVAL);
     }
-    let size = length.min(IO_CAPACITY as u64) as usize;
-    let mut bytes = [0u8; IO_CAPACITY];
-    copy_in(process, frame.arguments[1], &mut bytes[..size])?;
+    let datagram = large_io_is_datagram(process, &host, length)?;
+    if datagram && length > DATAGRAM_IO_CAPACITY as u64 {
+        return Err(EMSGSIZE);
+    }
+    let limit = if datagram { DATAGRAM_IO_CAPACITY } else { IO_CAPACITY };
+    let size = length.min(limit as u64) as usize;
+    let mut stack = [0u8; IO_CAPACITY];
+    let mut heap = Vec::new();
+    let bytes = socket_io_buffer(&mut stack, &mut heap, size)?;
+    copy_in(process, frame.arguments[1], bytes)?;
     let flags = if socket_call {
         frame.arguments[3] as u32
     } else {
@@ -429,15 +499,19 @@ fn receive(process: &Process, frame: &TrapFrame, socket_call: bool) -> Result<u6
     if length > i64::MAX as u64 {
         return Err(EINVAL);
     }
-    let size = length.min(IO_CAPACITY as u64) as usize;
-    let mut bytes = [0u8; IO_CAPACITY];
+    let datagram = large_io_is_datagram(process, &host, length)?;
+    let limit = if datagram { DATAGRAM_IO_CAPACITY } else { IO_CAPACITY };
+    let size = length.min(limit as u64) as usize;
+    let mut stack = [0u8; IO_CAPACITY];
+    let mut heap = Vec::new();
+    let bytes = socket_io_buffer(&mut stack, &mut heap, size)?;
     let mut source = HmNetAddress::default();
     let flags = if socket_call {
         frame.arguments[3] as u32
     } else {
         0
     };
-    if flags & 0x40 != 0 && length > IO_CAPACITY as u64 {
+    if !datagram && flags & 0x40 != 0 && length > IO_CAPACITY as u64 {
         // TODO: segment MSG_WAITALL requests larger than the trap-safe staging
         // buffer. Do not silently turn a full-wait request into a short read.
         return Err(ENOTSUP);
@@ -1850,6 +1924,482 @@ mod tests {
         assert!(process.dispatch(&mut frame));
         assert_eq!(frame.nzcv & super::super::CARRY, 0);
         frame.result[0] as u32
+    }
+
+    // Real loopback descriptors passed through the actual BSD dispatch. These
+    // test-only callbacks mirror POSIX send/recv for local IPv4/IPv6.
+    #[cfg(unix)]
+    mod real_loopback {
+        use super::*;
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+        use std::os::fd::IntoRawFd;
+        use std::time::Duration;
+
+        fn addr(v6: bool) -> SocketAddr {
+            SocketAddr::new(
+                if v6 {
+                    IpAddr::V6(Ipv6Addr::LOCALHOST)
+                } else {
+                    IpAddr::V4(Ipv4Addr::LOCALHOST)
+                },
+                0,
+            )
+        }
+
+        fn flags(guest: u32) -> Result<i32, u32> {
+            if guest & !(0x2 | 0x40 | 0x80) != 0 {
+                return Err(EINVAL);
+            }
+            Ok(if guest & 0x2 != 0 { libc::MSG_PEEK } else { 0 }
+                | if guest & 0x40 != 0 {
+                    libc::MSG_WAITALL
+                } else {
+                    0
+                }
+                | if guest & 0x80 != 0 {
+                    libc::MSG_DONTWAIT
+                } else {
+                    0
+                })
+        }
+
+        fn last_errno() -> u32 {
+            let raw = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            if raw == libc::EMSGSIZE {
+                40
+            } else {
+                host_errno_to_darwin(raw)
+            }
+        }
+
+        unsafe extern "C" fn close_real(_: *const c_void, fd: i32) -> u32 {
+            super::super::super::sim_socket::on_close_host_fd(fd);
+            if libc::close(fd) == 0 {
+                0
+            } else {
+                last_errno()
+            }
+        }
+
+        unsafe extern "C" fn dup_real(_: *const c_void, fd: i32, result: *mut i32) -> u32 {
+            let cloned = libc::dup(fd);
+            if cloned < 0 {
+                last_errno()
+            } else {
+                *result = cloned;
+                0
+            }
+        }
+
+        unsafe extern "C" fn send_real(
+            _: *const c_void,
+            fd: i32,
+            data: *const u8,
+            len: usize,
+            guest_flags: u32,
+            destination: *const HmNetAddress,
+            count: *mut usize,
+        ) -> u32 {
+            *count = 0;
+            let f = match flags(guest_flags) {
+                Ok(f) => f,
+                Err(e) => return e,
+            };
+            let sent = if destination.is_null() {
+                libc::send(fd, data.cast(), len, f)
+            } else {
+                let dst = &*destination;
+                if !is_loopback_address(dst) {
+                    return 51;
+                }
+                if dst.family == 30 {
+                    let sa = host_sockaddr_in6(dst);
+                    libc::sendto(fd, data.cast(), len, f, sa.as_ptr().cast(), sa.len() as _)
+                } else {
+                    let sa = host_sockaddr_in(dst);
+                    libc::sendto(fd, data.cast(), len, f, sa.as_ptr().cast(), sa.len() as _)
+                }
+            };
+            if sent < 0 {
+                last_errno()
+            } else {
+                *count = sent as usize;
+                0
+            }
+        }
+
+        unsafe extern "C" fn recv_real(
+            _: *const c_void,
+            fd: i32,
+            data: *mut u8,
+            len: usize,
+            guest_flags: u32,
+            from: *mut HmNetAddress,
+            count: *mut usize,
+        ) -> u32 {
+            *count = 0;
+            let f = match flags(guest_flags) {
+                Ok(f) => f,
+                Err(e) => return e,
+            };
+            let mut sa: libc::sockaddr_storage = std::mem::zeroed();
+            let mut size = std::mem::size_of_val(&sa) as libc::socklen_t;
+            let n = if from.is_null() {
+                libc::recv(fd, data.cast(), len, f)
+            } else {
+                libc::recvfrom(
+                    fd,
+                    data.cast(),
+                    len,
+                    f,
+                    (&mut sa as *mut libc::sockaddr_storage).cast(),
+                    &mut size,
+                )
+            };
+            if n < 0 {
+                return last_errno();
+            }
+            if !from.is_null() {
+                let mut out = HmNetAddress::default();
+                if sa.ss_family as i32 == libc::AF_INET
+                    && size as usize >= std::mem::size_of::<libc::sockaddr_in>()
+                {
+                    let v4 = &*(&sa as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>();
+                    out.family = 2;
+                    out.address[..4].copy_from_slice(&v4.sin_addr.s_addr.to_ne_bytes());
+                    out.port = u16::from_be(v4.sin_port);
+                } else if sa.ss_family as i32 == libc::AF_INET6
+                    && size as usize >= std::mem::size_of::<libc::sockaddr_in6>()
+                {
+                    let v6 = &*(&sa as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>();
+                    out.family = 30;
+                    out.address.copy_from_slice(&v6.sin6_addr.s6_addr);
+                    out.port = u16::from_be(v6.sin6_port);
+                    out.scope_id = v6.sin6_scope_id;
+                } else {
+                    return EAFNOSUPPORT;
+                }
+                *from = out;
+            }
+            *count = n as usize;
+            0
+        }
+
+        fn install(host: &mut Host, fd: i32) -> (Process, u32) {
+            host.memory.resize(0x20000, 0xa5);
+            let mut p = process(host);
+            p.close = Some(close_real);
+            p.duplicate = Some(dup_real);
+            p.net_send = Some(send_real);
+            p.net_receive = Some(recv_real);
+            let guest_fd = p.files.insert_socket(fd).unwrap();
+            (p, guest_fd)
+        }
+
+        fn pair(v6: bool, connected: bool) -> (UdpSocket, UdpSocket) {
+            let a = UdpSocket::bind(addr(v6)).unwrap();
+            let b = UdpSocket::bind(addr(v6)).unwrap();
+            a.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            a.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+            b.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            b.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+            if connected {
+                a.connect(b.local_addr().unwrap()).unwrap();
+                b.connect(a.local_addr().unwrap()).unwrap();
+            }
+            (a, b)
+        }
+
+        fn guest_addr(sa: SocketAddr) -> Vec<u8> {
+            let mut out = vec![0; if sa.is_ipv6() { 28 } else { 16 }];
+            out[0] = out.len() as u8;
+            out[2..4].copy_from_slice(&sa.port().to_be_bytes());
+            match sa.ip() {
+                IpAddr::V4(v4) => {
+                    out[1] = 2;
+                    out[4..8].copy_from_slice(&v4.octets());
+                }
+                IpAddr::V6(v6) => {
+                    out[1] = 30;
+                    out[8..24].copy_from_slice(&v6.octets());
+                }
+            }
+            out
+        }
+
+        fn payload(len: usize) -> Vec<u8> {
+            (0..len)
+                .map(|i| (i.wrapping_mul(31) ^ (i >> 8)) as u8)
+                .collect()
+        }
+
+        fn dispatch(p: &Process, number: i64, args: [u64; 8]) -> TrapFrame {
+            let mut frame = trap(number, args);
+            assert!(p.dispatch(&mut frame));
+            frame
+        }
+
+        #[test]
+        fn large_udp_sendto_is_one_full_datagram_on_ipv4_and_ipv6() {
+            for v6 in [false, true] {
+                let (local, peer) = pair(v6, false);
+                let source = local.local_addr().unwrap();
+                let dst = guest_addr(peer.local_addr().unwrap());
+                let mut host = Host::new();
+                let (p, g) = install(&mut host, local.into_raw_fd());
+                host.memory[SOCKADDR as usize..SOCKADDR as usize + dst.len()].copy_from_slice(&dst);
+                let data = payload(8192);
+                host.memory[BUFFER as usize..BUFFER as usize + data.len()].copy_from_slice(&data);
+                let f = dispatch(
+                    &p,
+                    133,
+                    [
+                        g as u64,
+                        BUFFER,
+                        data.len() as u64,
+                        0,
+                        SOCKADDR,
+                        dst.len() as u64,
+                        0,
+                        0,
+                    ],
+                );
+                let mut got = vec![0; data.len()];
+                let (n, from) = peer.recv_from(&mut got).unwrap();
+                assert_eq!(from, source);
+                assert_eq!(
+                    (f.result[0], n),
+                    (data.len() as u64, data.len()),
+                    "guest return and actual peer datagram must not be partial"
+                );
+                assert_eq!(f.nzcv & super::super::super::CARRY, 0);
+                assert_eq!(got, data);
+                let zero = dispatch(
+                    &p,
+                    133,
+                    [g as u64, BUFFER, 0, 0, SOCKADDR, dst.len() as u64, 0, 0],
+                );
+                assert_eq!(zero.result[0], 0);
+                assert_eq!(zero.nzcv & super::super::super::CARRY, 0);
+                assert_eq!(peer.recv_from(&mut got).unwrap().0, 0);
+            }
+        }
+
+        #[test]
+        fn large_udp_recvfrom_preserves_payload_and_source_on_ipv4_and_ipv6() {
+            for v6 in [false, true] {
+                let (local, peer) = pair(v6, false);
+                let destination = local.local_addr().unwrap();
+                let source = guest_addr(peer.local_addr().unwrap());
+                let mut host = Host::new();
+                let (p, g) = install(&mut host, local.into_raw_fd());
+                let data = payload(8192);
+                assert_eq!(peer.send_to(&data, destination).unwrap(), data.len());
+                for peek in [2, 0] {
+                    host.memory[BUFFER as usize..BUFFER as usize + data.len() + 1].fill(0xa5);
+                    host.memory[ADDRLEN as usize..ADDRLEN as usize + 4]
+                        .copy_from_slice(&28u32.to_le_bytes());
+                    let f = dispatch(
+                        &p,
+                        29,
+                        [
+                            g as u64,
+                            BUFFER,
+                            data.len() as u64,
+                            peek,
+                            SOCKADDR,
+                            ADDRLEN,
+                            0,
+                            0,
+                        ],
+                    );
+                    assert_eq!(f.result[0], data.len() as u64, "complete UDP datagram");
+                    assert_eq!(
+                        &host.memory[BUFFER as usize..BUFFER as usize + data.len()],
+                        data.as_slice()
+                    );
+                    assert_eq!(host.memory[BUFFER as usize + data.len()], 0xa5);
+                    assert_eq!(
+                        &host.memory[SOCKADDR as usize..SOCKADDR as usize + source.len()],
+                        source.as_slice()
+                    );
+                    assert_eq!(
+                        &host.memory[ADDRLEN as usize..ADDRLEN as usize + 4],
+                        &(source.len() as u32).to_le_bytes()
+                    );
+                }
+                // MSG_TRUNC input is outside the native recvfrom flag mask.
+                // Its existing EINVAL must not consume the waiting datagram.
+                assert_eq!(peer.send_to(&data, destination).unwrap(), data.len());
+                let unsupported = dispatch(&p, 29, [g as u64, BUFFER, 8192, 0x10, 0, 0, 0, 0]);
+                assert_eq!(unsupported.result[0], EINVAL as u64);
+                // Caller-limited receive still truncates a datagram; no tail is
+                // reported as another datagram. Zero-length messages remain data.
+                let small = dispatch(&p, 29, [g as u64, BUFFER, 1000, 0, 0, 0, 0, 0]);
+                assert_eq!(small.result[0], 1000);
+                let empty = dispatch(&p, 29, [g as u64, BUFFER, 8192, 0x80, 0, 0, 0, 0]);
+                assert_eq!(empty.result[0], 35);
+                assert_ne!(empty.nzcv & super::super::super::CARRY, 0);
+                assert_eq!(peer.send_to(&[], destination).unwrap(), 0);
+                let zero = dispatch(&p, 29, [g as u64, BUFFER, 8192, 0, 0, 0, 0, 0]);
+                assert_eq!(zero.result[0], 0);
+                assert_eq!(zero.nzcv & super::super::super::CARRY, 0);
+            }
+        }
+
+        #[test]
+        fn connected_udp_boundary_read_write_and_oversize_no_prefix() {
+            for v6 in [false, true] {
+                let (local, peer) = pair(v6, true);
+                let max_data = payload(if v6 { 65527 } else { 65507 });
+                // A raw local OS control establishes the actual host limit.
+                // Some supported hosts impose a smaller UDP send limit.
+                let host_accepts_max = match local.send(&max_data) {
+                    Ok(n) => {
+                        assert_eq!(n, max_data.len());
+                        let mut ctrl = vec![0; max_data.len()];
+                        assert_eq!(peer.recv(&mut ctrl).unwrap(), max_data.len());
+                        assert_eq!(ctrl, max_data);
+                        true
+                    }
+                    Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) => false,
+                    Err(e) => panic!("loopback size-control error: {e}"),
+                };
+                let mut host = Host::new();
+                let (p, g) = install(&mut host, local.into_raw_fd());
+                if !host_accepts_max {
+                    host.memory[BUFFER as usize..BUFFER as usize + max_data.len()]
+                        .copy_from_slice(&max_data);
+                    let f = dispatch(
+                        &p,
+                        4,
+                        [g as u64, BUFFER, max_data.len() as u64, 0, 0, 0, 0, 0],
+                    );
+                    assert_eq!(f.result[0], 40, "respect smaller host UDP limit");
+                    peer.set_nonblocking(true).unwrap();
+                    assert_eq!(
+                        peer.recv(&mut [0; 8192]).unwrap_err().kind(),
+                        std::io::ErrorKind::WouldBlock
+                    );
+                    peer.set_nonblocking(false).unwrap();
+                }
+                let data = if host_accepts_max {
+                    max_data
+                } else {
+                    payload(8192)
+                };
+                eprintln!(
+                    "loopback IPv{} accepted guest-test bytes {}",
+                    if v6 { 6 } else { 4 },
+                    data.len()
+                );
+                host.memory[BUFFER as usize..BUFFER as usize + data.len()].copy_from_slice(&data);
+                let f = dispatch(&p, 4, [g as u64, BUFFER, data.len() as u64, 0, 0, 0, 0, 0]);
+                let mut got = vec![0; data.len()];
+                let n = peer.recv(&mut got).unwrap();
+                assert_eq!((f.result[0], n), (data.len() as u64, data.len()));
+                assert_eq!(got, data);
+                assert_eq!(peer.send(&data).unwrap(), data.len());
+                host.memory[BUFFER as usize..BUFFER as usize + data.len()].fill(0xa5);
+                let f = dispatch(&p, 3, [g as u64, BUFFER, 70000, 0, 0, 0, 0, 0]);
+                assert_eq!(f.result[0], data.len() as u64);
+                assert_eq!(
+                    &host.memory[BUFFER as usize..BUFFER as usize + data.len()],
+                    data.as_slice()
+                );
+                for len in [65536, 70000] {
+                    let f = dispatch(&p, 4, [g as u64, BUFFER, len, 0, 0, 0, 0, 0]);
+                    assert_eq!(f.result[0], 40, "oversize datagram returns EMSGSIZE");
+                    assert_ne!(f.nzcv & super::super::super::CARRY, 0);
+                    peer.set_nonblocking(true).unwrap();
+                    assert_eq!(
+                        peer.recv(&mut got).unwrap_err().kind(),
+                        std::io::ErrorKind::WouldBlock
+                    );
+                    peer.set_nonblocking(false).unwrap();
+                }
+            }
+        }
+
+        #[test]
+        fn large_udp_bad_guest_memory_does_not_send_prefix() {
+            let (local, peer) = pair(false, true);
+            let mut host = Host::new();
+            let (p, g) = install(&mut host, local.into_raw_fd());
+            host.memory.truncate(BUFFER as usize + 4096);
+            let f = dispatch(&p, 4, [g as u64, BUFFER, 8192, 0, 0, 0, 0, 0]);
+            assert_eq!(f.result[0], EFAULT as u64);
+            peer.set_nonblocking(true).unwrap();
+            assert_eq!(
+                peer.recv(&mut [0; 4096]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+
+        #[test]
+        fn duplicated_udp_waitall_still_receives_one_datagram_after_original_close() {
+            for v6 in [false, true] {
+                let (local, peer) = pair(v6, true);
+                let mut host = Host::new();
+                let (p, g) = install(&mut host, local.into_raw_fd());
+                let duplicated = dispatch(&p, 41, [g as u64, 0, 0, 0, 0, 0, 0, 0]);
+                assert_eq!(duplicated.nzcv & super::super::super::CARRY, 0);
+                let cloned = duplicated.result[0] as u32;
+                assert_ne!(cloned, g);
+                assert_eq!(p.files.kind(cloned), Some(DescriptorKind::Socket));
+                let closed = dispatch(&p, 6, [g as u64, 0, 0, 0, 0, 0, 0, 0]);
+                assert_eq!(closed.result[0], 0);
+                assert!(p.files.host(g).is_none());
+                let first = payload(8192);
+                let second = payload(5000);
+                assert_eq!(peer.send(&first).unwrap(), first.len());
+                assert_eq!(peer.send(&second).unwrap(), second.len());
+                let f = dispatch(&p, 29, [cloned as u64, BUFFER, 12288, 0x40, 0, 0, 0, 0]);
+                assert_eq!(f.result[0], first.len() as u64);
+                assert_eq!(f.nzcv & super::super::super::CARRY, 0);
+                assert_eq!(
+                    &host.memory[BUFFER as usize..BUFFER as usize + first.len()],
+                    first.as_slice()
+                );
+                let f = dispatch(&p, 29, [cloned as u64, BUFFER, 12288, 0, 0, 0, 0, 0]);
+                assert_eq!(f.result[0], second.len() as u64);
+                assert_eq!(
+                    &host.memory[BUFFER as usize..BUFFER as usize + second.len()],
+                    second.as_slice()
+                );
+            }
+        }
+
+        #[test]
+        fn long_tcp_staging_and_waitall_policy_remain_unchanged() {
+            use std::io::{Read, Write};
+            let listener = TcpListener::bind(addr(false)).unwrap();
+            let local = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            local
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            local
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut host = Host::new();
+            let (p, g) = install(&mut host, local.into_raw_fd());
+            let data = payload(8192);
+            host.memory[BUFFER as usize..BUFFER as usize + data.len()].copy_from_slice(&data);
+            let f = dispatch(&p, 4, [g as u64, BUFFER, 8192, 0, 0, 0, 0, 0]);
+            assert_eq!(f.result[0], 4096);
+            let mut got = [0; 4096];
+            peer.read_exact(&mut got).unwrap();
+            assert_eq!(got, &data[..4096]);
+            peer.write_all(&data).unwrap();
+            let f = dispatch(&p, 29, [g as u64, BUFFER, 8192, 0x40, 0, 0, 0, 0]);
+            assert_eq!(f.result[0], ENOTSUP as u64);
+            let f = dispatch(&p, 3, [g as u64, BUFFER, 8192, 0, 0, 0, 0, 0]);
+            assert_eq!(f.result[0], 4096);
+        }
     }
 
     #[test]
