@@ -254,13 +254,29 @@ int HookDarwinGetaddrinfo(const char *node, const char *service,
         }
     }
     const bool leftGate = hm_graphics_wait_leave();
-    const int rc = ::getaddrinfo(node, service, &linuxHints, &linuxRes);
+    int rc = ::getaddrinfo(node, service, &linuxHints, &linuxRes);
+    if (rc != 0 && (rc == EAI_AGAIN || rc == EAI_FAIL || rc == EAI_NONAME)) {
+        struct addrinfo retryHints = linuxHints;
+        retryHints.ai_flags &= ~AI_ADDRCONFIG;
+        for (int attempt = 0; attempt < 3 && (rc != 0 || !linuxRes); ++attempt) {
+            if (linuxRes) {
+                ::freeaddrinfo(linuxRes);
+                linuxRes = nullptr;
+            }
+            if (attempt >= 1 && retryHints.ai_family != AF_INET) {
+                retryHints.ai_family = AF_INET;
+            }
+            usleep(static_cast<useconds_t>((attempt + 1) * 40000));
+            rc = ::getaddrinfo(node, service, &retryHints, &linuxRes);
+        }
+    }
     if (leftGate) hm_graphics_wait_enter();
     if (rc != 0 || !linuxRes) {
         if (gDnsLogs.fetch_add(1, std::memory_order_relaxed) < 24) {
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosDns",
-                "getaddrinfo(%{public}s, %{public}s) failed linuxRc=%{public}d",
-                node ? node : "null", service ? service : "null", rc);
+                "getaddrinfo(%{public}s, %{public}s) failed linuxRc=%{public}d fam=%{public}d flags=0x%{public}x",
+                node ? node : "null", service ? service : "null", rc,
+                linuxHints.ai_family, linuxHints.ai_flags);
         }
         if (linuxRes) ::freeaddrinfo(linuxRes);
         return LinuxEaiToDarwin(rc);
