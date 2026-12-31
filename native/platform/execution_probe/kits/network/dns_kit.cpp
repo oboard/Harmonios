@@ -1,4 +1,5 @@
 #include "dns_kit.h"
+#include "dns_resolution.h"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -142,14 +143,6 @@ std::mutex gAllocMutex;
 std::unordered_set<void *> gOwnedHeads;
 std::atomic<unsigned> gDnsLogs {0};
 
-int DarwinFamilyToLinux(int fam)
-{
-    if (fam == 0) return AF_UNSPEC;
-    if (fam == kDarwinAfInet) return AF_INET;
-    if (fam == kDarwinAfInet6) return AF_INET6;
-    return fam;
-}
-
 int LinuxFamilyToDarwin(int fam)
 {
     if (fam == AF_INET) return kDarwinAfInet;
@@ -207,10 +200,9 @@ int HookDarwinGetaddrinfo(const char *node, const char *service,
     *res = nullptr;
 
     struct addrinfo linuxHints {};
-    linuxHints.ai_family = AF_INET;
+    linuxHints.ai_family = HostDnsFamily(hints ? &hints->ai_family : nullptr);
     if (hints) {
         linuxHints.ai_flags = DarwinFlagsToLinux(hints->ai_flags);
-        linuxHints.ai_family = (hints->ai_family == 0) ? AF_INET : DarwinFamilyToLinux(hints->ai_family);
         linuxHints.ai_socktype = hints->ai_socktype;
         linuxHints.ai_protocol = hints->ai_protocol;
     }
@@ -254,22 +246,7 @@ int HookDarwinGetaddrinfo(const char *node, const char *service,
         }
     }
     const bool leftGate = hm_graphics_wait_leave();
-    int rc = ::getaddrinfo(node, service, &linuxHints, &linuxRes);
-    if (rc != 0 && (rc == EAI_AGAIN || rc == EAI_FAIL || rc == EAI_NONAME)) {
-        struct addrinfo retryHints = linuxHints;
-        retryHints.ai_flags &= ~AI_ADDRCONFIG;
-        for (int attempt = 0; attempt < 3 && (rc != 0 || !linuxRes); ++attempt) {
-            if (linuxRes) {
-                ::freeaddrinfo(linuxRes);
-                linuxRes = nullptr;
-            }
-            if (attempt >= 1 && retryHints.ai_family != AF_INET) {
-                retryHints.ai_family = AF_INET;
-            }
-            usleep(static_cast<useconds_t>((attempt + 1) * 40000));
-            rc = ::getaddrinfo(node, service, &retryHints, &linuxRes);
-        }
-    }
+    const int rc = ResolveDnsWithRetry(node, service, linuxHints, &linuxRes);
     if (leftGate) hm_graphics_wait_enter();
     if (rc != 0 || !linuxRes) {
         if (gDnsLogs.fetch_add(1, std::memory_order_relaxed) < 24) {

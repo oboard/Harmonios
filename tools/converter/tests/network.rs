@@ -165,3 +165,40 @@ fn native_network_tcp_read_shutdown_observation() {
     assert!(stdout.contains("half-close family 2 PASS"));
     assert!(stdout.contains("half-close family 10 PASS"));
 }
+
+#[test]
+fn native_dns_preserves_requested_address_family() {
+    let root = workspace();
+    let temporary = std::env::temp_dir().join(format!(
+        "harmonios-native-dns-family-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&temporary);
+    fs::create_dir_all(&temporary).expect("create DNS family test directory");
+    let binary = temporary.join("native-dns-family");
+    let compiler = Command::new("c++")
+        .args(["-std=c++17", "-Wall", "-Wextra", "-Werror", "-I"])
+        .arg(root.join("native/platform/execution_probe/kits/network"))
+        .arg(root.join("tests/native_dns_family.cpp"))
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .expect("compile DNS family fixture");
+    assert!(
+        compiler.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiler.stderr)
+    );
+    let result = Command::new(&binary)
+        .output()
+        .expect("run DNS family fixture");
+    let _ = fs::remove_dir_all(&temporary);
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success(),
+        "{}{}",
+        stdout,
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(stdout.contains("DNS family: 7 scripted retries and 5 numeric libc resolutions PASS"));
+}
