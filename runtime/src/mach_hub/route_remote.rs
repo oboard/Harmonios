@@ -441,6 +441,28 @@ impl MachHub {
                             b.global_id,
                             (target_pid, format!("moved:{from_pid}:{cur_port:#x}")),
                         );
+                    } else if from_pid == 1 && sender.ports.has_send(cur_port) {
+                        let gid = self.alloc_global_id();
+                        st.ports.insert(
+                            gid,
+                            super::state::PortObject {
+                                owner_pid: target_pid,
+                                owner_port: cur_port,
+                                send_holders: vec![(from_pid, cur_port)],
+                                port_destroyed_notify: None,
+                            },
+                        );
+                        st.bindings.insert(
+                            (from_pid, cur_port),
+                            PortBinding {
+                                global_id: gid,
+                                is_send_once: false,
+                            },
+                        );
+                        st.remote_services.insert(
+                            gid,
+                            (target_pid, format!("moved:{from_pid}:{cur_port:#x}")),
+                        );
                     }
                     drop(st);
                     let migrated = sender.vpm_inbox.drain_port(cur_port);

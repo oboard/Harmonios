@@ -88,6 +88,82 @@ pub(super) fn take_pending_svc_reply(pid: u32, reply_port: u32) -> Option<(bool,
         .and_then(|mut guard| guard.remove(&(pid, reply_port)))
 }
 
+/// Resolve an incoming SEND / SEND_ONCE right to an existing local port name
+/// in `pid`'s IPC space when possible (matching XNU `ipc_kmsg_copyout_object`):
+/// 1. If `tpid == pid` and `pid` owns the receive right, reuse that local port.
+/// 2. If `tpid != pid` and `rx_disp == 17` (`MACH_MSG_TYPE_PORT_SEND`), reuse
+///    any existing SEND right in `pid` already bound to `(tpid, tsvc)` (or a
+///    `moved:` alias whose `port_owner` resolves to `(tpid, tsvc)`). This
+///    preserves 1:1 port-name identity across processes (e.g. `launchd`
+///    matching `xpc_endpoint_t` ports forwarded back from `runningboardd`).
+#[cfg(unix)]
+fn find_reusable_send_port(
+    hub: &MachHub,
+    owner: &crate::darwin::Process,
+    pid: u32,
+    tpid: u32,
+    tsvc: &str,
+    rx_disp: u8,
+) -> Option<u32> {
+    if tpid == pid {
+        let hex = tsvc.strip_prefix("port:")?;
+        let trimmed = hex.strip_prefix("0x").unwrap_or(hex);
+        let local_p = u32::from_str_radix(trimmed, 16).ok()?;
+        if owner.ports.has_receive(local_p) {
+            if rx_disp == 18 {
+                return owner.ports.make_send_once(local_p).ok();
+            }
+            let _ = owner.ports.insert_send(local_p, true);
+            return Some(local_p);
+        }
+        return None;
+    }
+    if pid != 1 || rx_disp != 17 || !tsvc.starts_with("port:") {
+        return None;
+    }
+    let mut moved_candidates: Vec<(u32, super::GlobalPortId, String)> = Vec::new();
+    {
+        let state = hub.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for (&(b_pid, local_p), b) in &state.bindings {
+            if b_pid != pid || b.is_send_once || !owner.ports.has_send(local_p) {
+                continue;
+            }
+            let Some((rp, rsvc)) = state.remote_services.get(&b.global_id) else {
+                continue;
+            };
+            if *rp == tpid && rsvc == tsvc {
+                if owner.ports.acquire_send(local_p) {
+                    return Some(local_p);
+                }
+            } else if let Some(rest) = rsvc.strip_prefix("moved:") {
+                moved_candidates.push((local_p, b.global_id, rest.to_string()));
+            }
+        }
+    }
+    if moved_candidates.is_empty() {
+        return None;
+    }
+    let transport = ipc_transport()?;
+    for (local_p, gid, rest) in moved_candidates {
+        let key = format!("port_owner:{rest}");
+        let Some((resolved_pid, resolved_hex)) = transport.lookup_service(&key).ok().flatten()
+        else {
+            continue;
+        };
+        if resolved_pid == tpid && format!("port:{resolved_hex}") == tsvc {
+            let mut state = hub.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .remote_services
+                .insert(gid, (tpid, tsvc.to_string()));
+            drop(state);
+            if owner.ports.acquire_send(local_p) {
+                return Some(local_p);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(unix)]
 static HUB_SOCK_PATH: OnceLock<Mutex<Option<std::path::PathBuf>>> = OnceLock::new();
 
@@ -416,14 +492,7 @@ pub fn start_ipc_poll_pump(
                                 );
                                 state.remote_services.insert(
                                     gid,
-                                    (
-                                        msg.from_pid,
-                                        if is_send_once {
-                                            format!("reply:{orig_local:#x}")
-                                        } else {
-                                            format!("port:{orig_local:#x}")
-                                        },
-                                    ),
+                                    (msg.from_pid, format!("reply:{orig_local:#x}")),
                                 );
                                 rx_remote_port = proxy_reply;
                                 rx_remote_disp = match orig_local_disp {
@@ -538,31 +607,9 @@ pub fn start_ipc_poll_pump(
                                                 } else {
                                                     (desc_from_pid, format!("port:{orig_name:#x}"))
                                                 };
-                                            if tpid == pid {
-                                                if let Some(hex) = tsvc.strip_prefix("port:") {
-                                                    let trimmed =
-                                                        hex.strip_prefix("0x").unwrap_or(hex);
-                                                    if let Ok(local_p) =
-                                                        u32::from_str_radix(trimmed, 16)
-                                                    {
-                                                        if owner.ports.has_receive(local_p) {
-                                                            if rx_disp == 18 {
-                                                                if let Ok(so) = owner
-                                                                    .ports
-                                                                    .make_send_once(local_p)
-                                                                {
-                                                                    reused_local_port = Some(so);
-                                                                }
-                                                            } else {
-                                                                let _ = owner
-                                                                    .ports
-                                                                    .insert_send(local_p, true);
-                                                                reused_local_port = Some(local_p);
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
+                                            reused_local_port = find_reusable_send_port(
+                                                &hub, owner, pid, tpid, &tsvc, rx_disp,
+                                            );
                                             resolved_send_owner = Some((tpid, tsvc));
                                         }
                                         if let Some(local_name) = reused_local_port {
@@ -871,33 +918,9 @@ pub fn start_ipc_poll_pump(
                                                 } else {
                                                     (desc_from_pid, format!("port:{orig_name:#x}"))
                                                 };
-                                                if tpid == pid {
-                                                    if let Some(hex) = tsvc.strip_prefix("port:") {
-                                                        let trimmed =
-                                                            hex.strip_prefix("0x").unwrap_or(hex);
-                                                        if let Ok(local_p) =
-                                                            u32::from_str_radix(trimmed, 16)
-                                                        {
-                                                            if owner.ports.has_receive(local_p) {
-                                                                if rx_disp == 18 {
-                                                                    if let Ok(so) = owner
-                                                                        .ports
-                                                                        .make_send_once(local_p)
-                                                                    {
-                                                                        reused_local_port =
-                                                                            Some(so);
-                                                                    }
-                                                                } else {
-                                                                    let _ = owner
-                                                                        .ports
-                                                                        .insert_send(local_p, true);
-                                                                    reused_local_port =
-                                                                        Some(local_p);
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
+                                                reused_local_port = find_reusable_send_port(
+                                                    &hub, owner, pid, tpid, &tsvc, rx_disp,
+                                                );
                                                 resolved_ool_owner = Some((tpid, tsvc));
                                             }
                                             if let Some(local_name) = reused_local_port {
