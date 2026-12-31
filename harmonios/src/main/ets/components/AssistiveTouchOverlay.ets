@@ -61,6 +61,19 @@ export struct AssistiveTouchOverlay {
     }
   }
 
+  private dispatchKeyCombo(modPage: number, modUsage: number, keyPage: number, keyUsage: number): void {
+    this.onDispatchButtonState(modPage, modUsage, true);
+    setTimeout(() => {
+      this.onDispatchButtonState(keyPage, keyUsage, true);
+      setTimeout(() => {
+        this.onDispatchButtonState(keyPage, keyUsage, false);
+        setTimeout(() => {
+          this.onDispatchButtonState(modPage, modUsage, false);
+        }, 30);
+      }, 55);
+    }, 30);
+  }
+
   private dispatchWatchCrownDoubleClick(): void {
     this.onDispatchButtonTap(0x0C, 0x40, 40);
     setTimeout(() => {
@@ -76,20 +89,19 @@ export struct AssistiveTouchOverlay {
       if (this.isWatchMode) {
         this.dispatchWatchCrownDoubleClick();
       } else {
-        this.onDispatchSwipe(0.50, 0.99, 0.50, 0.66, 220, 260);
+        // Globe + Up Arrow -> iOS App Switcher
+        this.dispatchKeyCombo(0xFF, 0x03, 0x07, 0x52);
       }
       return;
     }
     this.homeTapTimer = setTimeout(() => {
       this.homeTapTimer = -1;
       this.closeMenu();
-      // Dual dispatch: real Home/Crown button (0x0C/0x40) + Home bar swipe on iOS
-      // so fullscreen apps/games always exit reliably.
-      this.onDispatchButtonTap(0x0C, 0x40, 50);
-      if (!this.isWatchMode) {
-        setTimeout(() => {
-          this.onDispatchSwipe(0.50, 0.99, 0.50, 0.64, 150);
-        }, 80);
+      if (this.isWatchMode) {
+        this.onDispatchButtonTap(0x0C, 0x40, 50);
+      } else {
+        // Cmd + H -> iOS Home Screen
+        this.dispatchKeyCombo(0x07, 0xE3, 0x07, 0x0B);
       }
     }, 240);
   }
@@ -423,7 +435,8 @@ export struct AssistiveTouchOverlay {
             // Top row: 通知中心 · 帧率显示 · 控制中心
             Row() {
               this.menuCell($r('sys.symbol.bell_fill'), '通知\n中心', () => {
-                this.onDispatchSwipe(0.28, 0.02, 0.28, 0.68, 200);
+                // Globe + N -> iOS Notification Center
+                this.dispatchKeyCombo(0xFF, 0x03, 0x07, 0x11);
               })
               this.menuCell($r('sys.symbol.average_speed'), this.fpsHudEnabled ? '关闭\n帧率' : '帧率\n显示', () => {
                 this.fpsHudEnabled = !this.fpsHudEnabled;
@@ -432,7 +445,8 @@ export struct AssistiveTouchOverlay {
                 if (this.isWatchMode) {
                   this.onDispatchButtonTap(0x0C, 0x30, 60);
                 } else {
-                  this.onDispatchSwipe(0.88, 0.02, 0.88, 0.44, 180);
+                  // Globe + C -> iOS Control Center
+                  this.dispatchKeyCombo(0xFF, 0x03, 0x07, 0x06);
                 }
               })
             }
@@ -441,7 +455,8 @@ export struct AssistiveTouchOverlay {
             // Middle row: 聚焦搜索 · (iPhone Duo submenu on Duo, else empty center) · App 切换器
             Row() {
               this.menuCell($r('sys.symbol.magnifyingglass'), '聚焦搜索', () => {
-                this.onDispatchSwipe(0.50, 0.35, 0.50, 0.68, 180);
+                // Cmd + Space -> iOS Spotlight Search
+                this.dispatchKeyCombo(0x07, 0xE3, 0x07, 0x2C);
               })
               if (this.isDuoMode) {
                 this.menuCell(
@@ -464,7 +479,8 @@ export struct AssistiveTouchOverlay {
                 if (this.isWatchMode) {
                   this.dispatchWatchCrownDoubleClick();
                 } else {
-                  this.onDispatchSwipe(0.50, 0.99, 0.50, 0.66, 220, 260);
+                  // Globe + Up Arrow -> iOS App Switcher
+                  this.dispatchKeyCombo(0xFF, 0x03, 0x07, 0x52);
                 }
               })
             }

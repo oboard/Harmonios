@@ -143,14 +143,6 @@ pub(super) fn add_virtual_services(reg: &mut SimRegistry) {
                 node.chain.clear();
             }
         }
-        if !has_hid_usage(reg, 1, 6) {
-            top += 1;
-            let idx = reg.nodes.len();
-            reg.nodes.push(make_hid_event_service_node(
-                top, platform, "keyboard", "Keyboard", 1, 6, false,
-            ));
-            reg.nodes[platform].children.push(idx);
-        }
     } else if !has_hid_usage(reg, USAGE_PAGE_DIGITIZER, USAGE_TOUCH_SCREEN) {
         top += 1;
         let idx = reg.nodes.len();
@@ -163,6 +155,39 @@ pub(super) fn add_virtual_services(reg: &mut SimRegistry) {
             USAGE_TOUCH_SCREEN,
             true,
         ));
+        reg.nodes[platform].children.push(idx);
+    }
+    if !has_hid_usage(reg, 1, 6) {
+        top += 1;
+        let idx = reg.nodes.len();
+        let mut kb = make_hid_event_service_node(
+            top, platform, "keyboard", "Keyboard", 1, 6, false,
+        );
+        if let Some(d) = kb.props.as_dict_mut() {
+            dict_set(
+                d,
+                "DeviceUsagePairs",
+                OsValue::Array(vec![
+                    OsValue::dict(vec![
+                        ("DeviceUsagePage", OsValue::num32(1)),
+                        ("DeviceUsage", OsValue::num32(6)),
+                    ]),
+                    OsValue::dict(vec![
+                        ("DeviceUsagePage", OsValue::num32(0x07)),
+                        ("DeviceUsage", OsValue::num32(0)),
+                    ]),
+                    OsValue::dict(vec![
+                        ("DeviceUsagePage", OsValue::num32(0xFF)),
+                        ("DeviceUsage", OsValue::num32(0x03)),
+                    ]),
+                ]),
+            );
+            dict_set(d, "StandardType", OsValue::num32(0));
+            dict_set(d, "CountryCode", OsValue::num32(0));
+            dict_set(d, "KeyboardLanguage", OsValue::str("US"));
+            dict_set(d, "SupportFnKey", OsValue::Bool(true));
+        }
+        reg.nodes.push(kb);
         reg.nodes[platform].children.push(idx);
     }
     if !has_hid_usage(reg, USAGE_PAGE_CONSUMER, USAGE_CONSUMER_CONTROL) {

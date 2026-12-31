@@ -68,6 +68,13 @@ struct LocationState {
     void *origPerformRequests = nullptr;
     void *origFetchAvail = nullptr;
     void *origGenerateToken = nullptr;
+    void *origDataTaskReq = nullptr;
+    void *origDataTaskReqCb = nullptr;
+    void *origDataTaskUrlCb = nullptr;
+    void *origMescalPrime = nullptr;
+    void *origMescalSigData = nullptr;
+    void *origMescalSigReq = nullptr;
+    void *origTaskDidFinish = nullptr;
     void *origDefaultCities = nullptr;
     void *origGeoTimezone = nullptr;
     void *origPlacemarkTimeZone = nullptr;
@@ -729,6 +736,159 @@ void HookGenerateWeatherToken(void *self, void *sel, void *url, void *completion
     }
 }
 
+void LogWeatherUrlRequest(LocationState &st, const char *tag, void *reqOrUrl, bool isUrl)
+{
+    void *url = isUrl ? reqOrUrl : (reqOrUrl ? st.calls.callObject(reqOrUrl, "URL") : nullptr);
+    std::string urlStr = url ? GuestStringToUtf8(st.calls, st.calls.callObject(url, "absoluteString")) : std::string();
+    std::string methodStr;
+    size_t authLen = 0;
+    size_t mescalLen = 0;
+    if (!isUrl && reqOrUrl) {
+        methodStr = GuestStringToUtf8(st.calls, st.calls.callObject(reqOrUrl, "HTTPMethod"));
+        if (void *impHdr = st.calls.lookup(reqOrUrl, "valueForHTTPHeaderField:")) {
+            using HdrFn = void *(*)(void *, void *, void *);
+            auto hdrLen = [&](const char *name) -> size_t {
+                void *k = Utf8ToGuestString(st.calls, name);
+                if (!k) return 0;
+                SyncCurrentGuestX18();
+                void *v = reinterpret_cast<HdrFn>(impHdr)(reqOrUrl, st.calls.selector("valueForHTTPHeaderField:"), k);
+                return v ? GuestStringToUtf8(st.calls, v).size() : 0;
+            };
+            authLen = hdrLen("Authorization");
+            mescalLen = hdrLen("X-Apple-ActionSignature");
+        }
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
+        "WeatherHTTP[%{public}s] %{public}s %{public}s auth=%{public}zu mescal=%{public}zu",
+        tag,
+        methodStr.empty() ? "GET" : methodStr.c_str(),
+        urlStr.empty() ? "(nil)" : urlStr.c_str(),
+        authLen,
+        mescalLen);
+}
+
+bool HookMescalPrime(void *self, void *sel, void *bag, void **err)
+{
+    GuestX18Guard guard;
+    auto &st = gLocState.current();
+    using Fn = bool (*)(void *, void *, void *, void **);
+    bool ok = st.origMescalPrime ? reinterpret_cast<Fn>(st.origMescalPrime)(self, sel, bag, err) : false;
+    std::string errStr = (err && *err) ? GuestStringToUtf8(st.calls, st.calls.callObject(*err, "localizedDescription")) : std::string();
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
+        "AMSMescal[prime] ok=%{public}d err=%{public}s",
+        ok ? 1 : 0, errStr.empty() ? "none" : errStr.c_str());
+    return ok;
+}
+
+void *HookMescalSigData(void *self, void *sel, void *data, int64_t type, void *bag, void **err)
+{
+    GuestX18Guard guard;
+    auto &st = gLocState.current();
+    using Fn = void *(*)(void *, void *, void *, int64_t, void *, void **);
+    void *res = st.origMescalSigData ? reinterpret_cast<Fn>(st.origMescalSigData)(self, sel, data, type, bag, err) : nullptr;
+    std::string errStr = (err && *err) ? GuestStringToUtf8(st.calls, st.calls.callObject(*err, "localizedDescription")) : std::string();
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
+        "AMSMescal[sigData] type=%{public}lld res=%{public}p err=%{public}s",
+        (long long)type, res, errStr.empty() ? "none" : errStr.c_str());
+    return res;
+}
+
+void *HookMescalSigReq(void *self, void *sel, void *req, int64_t type, void *bag, void **err)
+{
+    GuestX18Guard guard;
+    auto &st = gLocState.current();
+    using Fn = void *(*)(void *, void *, void *, int64_t, void *, void **);
+    void *res = st.origMescalSigReq ? reinterpret_cast<Fn>(st.origMescalSigReq)(self, sel, req, type, bag, err) : nullptr;
+    std::string errStr = (err && *err) ? GuestStringToUtf8(st.calls, st.calls.callObject(*err, "localizedDescription")) : std::string();
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
+        "AMSMescal[sigReq] type=%{public}lld res=%{public}p err=%{public}s",
+        (long long)type, res, errStr.empty() ? "none" : errStr.c_str());
+    return res;
+}
+
+void HookTaskDidFinishWithError(void *self, void *sel, void *error)
+{
+    GuestX18Guard guard;
+    auto &st = gLocState.current();
+    void *req = self ? st.calls.callObject(self, "currentRequest") : nullptr;
+    if (!req && self) req = st.calls.callObject(self, "originalRequest");
+    void *url = req ? st.calls.callObject(req, "URL") : nullptr;
+    std::string urlStr = url ? GuestStringToUtf8(st.calls, st.calls.callObject(url, "absoluteString")) : std::string();
+    void *resp = self ? st.calls.callObject(self, "response") : nullptr;
+    int64_t status = -1;
+    if (resp) {
+        if (void *impStatus = st.calls.lookup(resp, "statusCode")) {
+            using StatusFn = int64_t (*)(void *, void *);
+            SyncCurrentGuestX18();
+            status = reinterpret_cast<StatusFn>(impStatus)(resp, st.calls.selector("statusCode"));
+        }
+    }
+    int64_t bytes = 0;
+    if (self) {
+        if (void *impBytes = st.calls.lookup(self, "countOfBytesReceived")) {
+            using BytesFn = int64_t (*)(void *, void *);
+            SyncCurrentGuestX18();
+            bytes = reinterpret_cast<BytesFn>(impBytes)(self, st.calls.selector("countOfBytesReceived"));
+        }
+    }
+    int64_t errCode = 0;
+    std::string errStr;
+    std::string infoStr;
+    if (error) {
+        if (void *impCode = st.calls.lookup(error, "code")) {
+            using CodeFn = int64_t (*)(void *, void *);
+            SyncCurrentGuestX18();
+            errCode = reinterpret_cast<CodeFn>(impCode)(error, st.calls.selector("code"));
+        }
+        errStr = GuestStringToUtf8(st.calls, st.calls.callObject(error, "localizedDescription"));
+        if (void *ui = st.calls.callObject(error, "userInfo")) {
+            infoStr = GuestStringToUtf8(st.calls, st.calls.callObject(ui, "description"));
+            if (infoStr.size() > 600) infoStr.resize(600);
+        }
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
+        "WeatherHTTP[done] status=%{public}lld bytes=%{public}lld err=%{public}lld(%{public}s) %{public}s ui=%{public}s",
+        (long long)status, (long long)bytes, (long long)errCode,
+        errStr.empty() ? "ok" : errStr.c_str(),
+        urlStr.empty() ? "(nil)" : urlStr.c_str(),
+        infoStr.empty() ? "{}" : infoStr.c_str());
+    if (st.origTaskDidFinish) {
+        SyncCurrentGuestX18();
+        using Fn = void (*)(void *, void *, void *);
+        reinterpret_cast<Fn>(st.origTaskDidFinish)(self, sel, error);
+    }
+}
+
+void *HookWeatherDataTaskReq(void *self, void *sel, void *req)
+{
+    GuestX18Guard guard;
+    auto &st = gLocState.current();
+    LogWeatherUrlRequest(st, "req", req, false);
+    if (!st.origDataTaskReq) return nullptr;
+    using Fn = void *(*)(void *, void *, void *);
+    return reinterpret_cast<Fn>(st.origDataTaskReq)(self, sel, req);
+}
+
+void *HookWeatherDataTaskReqCb(void *self, void *sel, void *req, void *cb)
+{
+    GuestX18Guard guard;
+    auto &st = gLocState.current();
+    LogWeatherUrlRequest(st, "reqCb", req, false);
+    if (!st.origDataTaskReqCb) return nullptr;
+    using Fn = void *(*)(void *, void *, void *, void *);
+    return reinterpret_cast<Fn>(st.origDataTaskReqCb)(self, sel, req, cb);
+}
+
+void *HookWeatherDataTaskUrlCb(void *self, void *sel, void *url, void *cb)
+{
+    GuestX18Guard guard;
+    auto &st = gLocState.current();
+    LogWeatherUrlRequest(st, "urlCb", url, true);
+    if (!st.origDataTaskUrlCb) return nullptr;
+    using Fn = void *(*)(void *, void *, void *, void *);
+    return reinterpret_cast<Fn>(st.origDataTaskUrlCb)(self, sel, url, cb);
+}
+
 int64_t HookNWPathStatus(void *, void *)
 {
     GuestX18Guard guard;
@@ -899,6 +1059,46 @@ bool InstallLocationKit(GuestSceneCalls &calls)
         void *mainBundle = calls.callObject(clsBundle, "mainBundle");
         void *bidObj = mainBundle ? calls.callObject(mainBundle, "bundleIdentifier") : nullptr;
         const std::string bid = GuestStringToUtf8(calls, bidObj);
+        if (bid == "com.apple.weather" || bid == "com.apple.weather.widget" ||
+            (!CurrentSession().customArgv.empty() &&
+             CurrentSession().customArgv[0].find("weatherd") != std::string::npos)) {
+            if (void *clsSess = calls.getClass("NSURLSession")) {
+                st.origDataTaskReq = SwizzleInstanceMethod(
+                    calls, clsSess, "dataTaskWithRequest:",
+                    reinterpret_cast<void *>(HookWeatherDataTaskReq));
+                st.origDataTaskReqCb = SwizzleInstanceMethod(
+                    calls, clsSess, "dataTaskWithRequest:completionHandler:",
+                    reinterpret_cast<void *>(HookWeatherDataTaskReqCb));
+                st.origDataTaskUrlCb = SwizzleInstanceMethod(
+                    calls, clsSess, "dataTaskWithURL:completionHandler:",
+                    reinterpret_cast<void *>(HookWeatherDataTaskUrlCb));
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
+                    "WeatherHTTP: installed pass-through NSURLSession logger for pid=%{public}llu",
+                    (unsigned long long)CurrentSession().logicalPid);
+            }
+            if (void *clsMescal = calls.getClass("AMSMescal")) {
+                st.origMescalPrime = SwizzleClassMethod(
+                    calls, clsMescal, "primeTheConnectionWithBag:error:",
+                    reinterpret_cast<void *>(HookMescalPrime));
+                st.origMescalSigData = SwizzleClassMethod(
+                    calls, clsMescal, "signatureFromData:type:bag:error:",
+                    reinterpret_cast<void *>(HookMescalSigData));
+                st.origMescalSigReq = SwizzleClassMethod(
+                    calls, clsMescal, "signatureUsingRequest:type:bag:error:",
+                    reinterpret_cast<void *>(HookMescalSigReq));
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
+                    "AMSMescal: installed pass-through logger for pid=%{public}llu",
+                    (unsigned long long)CurrentSession().logicalPid);
+            }
+            if (void *clsTask = calls.getClass("__NSCFLocalSessionTask")) {
+                st.origTaskDidFinish = SwizzleInstanceMethod(
+                    calls, clsTask, "_onqueue_didFinishWithError:",
+                    reinterpret_cast<void *>(HookTaskDidFinishWithError));
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
+                    "WeatherHTTP[done]: hooked __NSCFLocalSessionTask orig=%{public}p",
+                    st.origTaskDidFinish);
+            }
+        }
         if (bid == "com.apple.weather" || bid == "com.apple.weather.widget") {
             void *clsUd = calls.getClass("NSUserDefaults");
             void *clsNum = calls.getClass("NSNumber");

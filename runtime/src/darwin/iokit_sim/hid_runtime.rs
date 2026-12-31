@@ -416,8 +416,8 @@ pub fn inject_hid_button(usage_page: u32, usage: u32, down: bool, time_ns: u64) 
         if usage_page == USAGE_PAGE_TELEPHONY && usage == USAGE_RINGER {
             RINGER_ON.store(down, Ordering::Release);
         }
-        let target_pair = if usage_page == 0x07 && crate::darwin::sysctl::tv_guest() == Some(TvGuest::AppleTv) {
-            (1, 6) // Generic Desktop / Keyboard
+        let target_pair = if usage_page == 0x07 || (usage_page == 0xFF && usage == 0x03) {
+            (1, 6) // Generic Desktop / Keyboard (including Apple Vendor Globe/Fn)
         } else if usage_page == USAGE_PAGE_TELEPHONY && usage == USAGE_RINGER {
             (USAGE_PAGE_TELEPHONY, USAGE_TELEPHONY_PHONE)
         } else {
