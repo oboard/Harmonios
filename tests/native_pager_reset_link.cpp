@@ -2,6 +2,9 @@
 #include "data_pager.h"
 
 int main() {
+    // An empty path cannot resolve a config file. Exercise real default
+    // logging with mixed string/integer fields on the native host.
+    HmDataPager::LoadExperimentConfig("");
     HmDataPager pager;
     pager.Reset();
     pager.Reset();

@@ -452,8 +452,8 @@ bool HmDataPager::Attach(std::shared_ptr<const HmDataIndex> index, uint8_t *base
     if (backingFd_ >= 0) {
         static std::atomic<uint32_t> sBackingLogs {0};
         if (sBackingLogs.fetch_add(1, std::memory_order_relaxed) < 2) {
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
-                "HmDataPager backing=%{public}s fd=%{public}d sparse=%{public}d span=0x%{public}llx cluster=%{public}lluKB",
+            HM_LOGI("HarmoniosPager",
+                "HmDataPager backing=" HM_PAGER_PUBLIC "s fd=" HM_PAGER_PUBLIC "d sparse=" HM_PAGER_PUBLIC "d span=0x" HM_PAGER_PUBLIC "llx cluster=" HM_PAGER_PUBLIC "lluKB",
                 backingIsTempFile_ ? "tmpfile" : "memfd",
                 backingFd_, int(backingSparse_),
                 static_cast<unsigned long long>(span_),
@@ -558,8 +558,8 @@ bool HmDataPager::ReserveUnloaded(bool legacy) {
                     static std::atomic<uint32_t> sReserveErrLogs {0};
                     if (sReserveErrLogs.fetch_add(1, std::memory_order_relaxed) < 4) {
                         const size_t vmas = CountSelfVmas();
-                        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosPager",
-                            "ReserveUnloaded failed errno=%{public}d vmas=%{public}zu addr=%{public}p len=%{public}zu runs=%{public}zu mappings=%{public}zu",
+                        HM_LOGE("HarmoniosPager",
+                            "ReserveUnloaded failed errno=" HM_PAGER_PUBLIC "d vmas=" HM_PAGER_PUBLIC "zu addr=" HM_PAGER_PUBLIC "p len=" HM_PAGER_PUBLIC "zu runs=" HM_PAGER_PUBLIC "zu mappings=" HM_PAGER_PUBLIC "zu",
                             err, vmas, static_cast<void *>(runAddr), runBytes, runs, mappings_.size());
                         LogSelfVmaBreakdown("reserve-fail");
                     }
@@ -573,8 +573,8 @@ bool HmDataPager::ReserveUnloaded(bool legacy) {
         static std::atomic<uint32_t> sReserveOkLogs {0};
         const uint32_t okIdx = sReserveOkLogs.fetch_add(1, std::memory_order_relaxed);
         if (okIdx == 0 || okIdx == 15) {
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
-                "ReserveUnloaded ok #%{public}u legacy=%{public}d mappings=%{public}zu runs=%{public}zu",
+            HM_LOGI("HarmoniosPager",
+                "ReserveUnloaded ok #" HM_PAGER_PUBLIC "u legacy=" HM_PAGER_PUBLIC "d mappings=" HM_PAGER_PUBLIC "zu runs=" HM_PAGER_PUBLIC "zu",
                 okIdx, int(legacy), mappings_.size(), runs);
             LogSelfVmaBreakdown(okIdx == 0 ? "reserve-first" : "reserve-16th");
         }
@@ -703,8 +703,8 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
             static std::atomic<uint32_t> sCleanMapErrLogs {0};
             if (sCleanMapErrLogs.fetch_add(1, std::memory_order_relaxed) < 4) {
                 const size_t vmas = CountSelfVmas();
-                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosPager",
-                    "Level-0 shared-clean mmap failed errno=%{public}d vmas=%{public}zu; falling back",
+                HM_LOGW("HarmoniosPager",
+                    "Level-0 shared-clean mmap failed errno=" HM_PAGER_PUBLIC "d vmas=" HM_PAGER_PUBLIC "zu; falling back",
                     err, vmas);
             }
         }
@@ -823,8 +823,8 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
                         const int err = errno;
                         static std::atomic<uint32_t> sPwriteErrLogs {0};
                         if (sPwriteErrLogs.fetch_add(1, std::memory_order_relaxed) < 4) {
-                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosPager",
-                                "Level-1 backing pwrite failed errno=%{public}d len=%{public}llu; demoting to anon",
+                            HM_LOGW("HarmoniosPager",
+                                "Level-1 backing pwrite failed errno=" HM_PAGER_PUBLIC "d len=" HM_PAGER_PUBLIC "llu; demoting to anon",
                                 err, static_cast<unsigned long long>(chunkPages * PAGE));
                         }
                         prepOk = false;
@@ -867,8 +867,8 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
                         static std::atomic<uint32_t> sMapErrLogs {0};
                         if (sMapErrLogs.fetch_add(1, std::memory_order_relaxed) < 4) {
                             const size_t vmas = CountSelfVmas();
-                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosPager",
-                                "Level-1 backing mmap failed errno=%{public}d vmas=%{public}zu; demoting to anon",
+                            HM_LOGW("HarmoniosPager",
+                                "Level-1 backing mmap failed errno=" HM_PAGER_PUBLIC "d vmas=" HM_PAGER_PUBLIC "zu; demoting to anon",
                                 err, vmas);
                         }
                     }
@@ -933,8 +933,8 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
                         static std::atomic<uint32_t> sMapErrLogs {0};
                         if (sMapErrLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
                             const size_t vmas = CountSelfVmas();
-                            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosPager",
-                                "Load anon mmap(RW) failed errno=%{public}d vmas=%{public}zu addr=%{public}p len=%{public}llu",
+                            HM_LOGE("HarmoniosPager",
+                                "Load anon mmap(RW) failed errno=" HM_PAGER_PUBLIC "d vmas=" HM_PAGER_PUBLIC "zu addr=" HM_PAGER_PUBLIC "p len=" HM_PAGER_PUBLIC "llu",
                                 err, vmas, static_cast<void *>(clusterAddr), static_cast<unsigned long long>(clusterBytes));
                         }
                         error_ = "cache-data-page-map-failed";
@@ -945,8 +945,8 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
                     static std::atomic<uint32_t> sMapErrLogs {0};
                     if (sMapErrLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
                         const size_t vmas = CountSelfVmas();
-                        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosPager",
-                            "Load mprotect(RW) failed errno=%{public}d vmas=%{public}zu addr=%{public}p len=%{public}llu",
+                        HM_LOGE("HarmoniosPager",
+                            "Load mprotect(RW) failed errno=" HM_PAGER_PUBLIC "d vmas=" HM_PAGER_PUBLIC "zu addr=" HM_PAGER_PUBLIC "p len=" HM_PAGER_PUBLIC "llu",
                             err, vmas, static_cast<void *>(clusterAddr), static_cast<unsigned long long>(clusterBytes));
                     }
                     error_ = "cache-data-page-map-failed";
@@ -1078,8 +1078,8 @@ uint32_t HmDataPager::Protect(uint64_t address, uint64_t size, uint32_t protecti
             static std::atomic<uint32_t> sProtErrLogs {0};
             if (sProtErrLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
                 const size_t vmas = CountSelfVmas();
-                OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosPager",
-                    "Protect mprotect failed errno=%{public}d vmas=%{public}zu addr=0x%{public}llx len=0x%{public}llx prot=%{public}u",
+                HM_LOGE("HarmoniosPager",
+                    "Protect mprotect failed errno=" HM_PAGER_PUBLIC "d vmas=" HM_PAGER_PUBLIC "zu addr=0x" HM_PAGER_PUBLIC "llx len=0x" HM_PAGER_PUBLIC "llx prot=" HM_PAGER_PUBLIC "u",
                     err, vmas, static_cast<unsigned long long>(at),
                     static_cast<unsigned long long>(runEnd - at), protection);
             }
@@ -1218,8 +1218,8 @@ bool HmDataPager::SwapInFrom(HmDataPager *prev) {
     const uint64_t sumUs = gTimeShareSwapUs.fetch_add(us, std::memory_order_relaxed) + us;
     const uint64_t sumMaps = gTimeShareSwapMaps.fetch_add(mapOps, std::memory_order_relaxed) + mapOps;
     if (count == 1 || count == 10 || count == 100 || (count % 500) == 0) {
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
-            "TimeShareSwap #%{public}llu curUs=%{public}llu avgUs=%{public}llu maps=%{public}zu avgMaps=%{public}llu",
+        HM_LOGI("HarmoniosPager",
+            "TimeShareSwap #" HM_PAGER_PUBLIC "llu curUs=" HM_PAGER_PUBLIC "llu avgUs=" HM_PAGER_PUBLIC "llu maps=" HM_PAGER_PUBLIC "zu avgMaps=" HM_PAGER_PUBLIC "llu",
             static_cast<unsigned long long>(count),
             static_cast<unsigned long long>(us),
             static_cast<unsigned long long>(sumUs / count),

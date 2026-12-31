@@ -8,6 +8,14 @@
 #include <string>
 #include <vector>
 
+// Preserve HiLog's public-field annotation on HarmonyOS while constructing
+// ordinary, compile-time-checkable printf formats for host builds.
+#if defined(__OHOS__)
+#define HM_PAGER_PUBLIC "%{public}"
+#else
+#define HM_PAGER_PUBLIC "%"
+#endif
+
 #ifndef MADV_DONTNEED
 #define MADV_DONTNEED 4
 #endif

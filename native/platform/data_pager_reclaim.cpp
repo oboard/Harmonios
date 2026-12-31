@@ -233,8 +233,8 @@ uint64_t HmDataPager::ReclaimRssEmergency(uint64_t targetVmRssMb) {
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count());
     const uint64_t curAvail = CurrentMemAvailMb();
-    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
-        "EmergencyReclaim: VmRSS=%{public}llu->%{public}lluMB avail=%{public}lluMB procs=%{public}zu time=%{public}llums",
+    HM_LOGI("HarmoniosPager",
+        "EmergencyReclaim: VmRSS=" HM_PAGER_PUBLIC "llu->" HM_PAGER_PUBLIC "lluMB avail=" HM_PAGER_PUBLIC "lluMB procs=" HM_PAGER_PUBLIC "zu time=" HM_PAGER_PUBLIC "llums",
         (unsigned long long)startRss, (unsigned long long)curRss,
         (unsigned long long)curAvail, procsDone,
         (unsigned long long)dtMs);
@@ -433,8 +433,8 @@ void HmDataPager::RunReclaimTick(size_t &rrCursor, int64_t &prevMajFlt, uint64_t
         if (rounds <= 5 || (rounds % 100) == 0) {
             const uint64_t endRss = ParseProcKb("/proc/self/status", "VmRSS:") / 1024;
             const uint64_t endAvail = ParseProcKb("/proc/meminfo", "MemAvailable:") / 1024;
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
-                "BgReclaim#%{public}llu procs=%{public}zu advised=%{public}zuMB time=%{public}llums p=%{public}d majFlt/s=%{public}llu RSS=%{public}llu->%{public}lluMB MemAvail=%{public}llu->%{public}lluMB",
+            HM_LOGI("HarmoniosPager",
+                "BgReclaim#" HM_PAGER_PUBLIC "llu procs=" HM_PAGER_PUBLIC "zu advised=" HM_PAGER_PUBLIC "zuMB time=" HM_PAGER_PUBLIC "llums p=" HM_PAGER_PUBLIC "d majFlt/s=" HM_PAGER_PUBLIC "llu RSS=" HM_PAGER_PUBLIC "llu->" HM_PAGER_PUBLIC "lluMB MemAvail=" HM_PAGER_PUBLIC "llu->" HM_PAGER_PUBLIC "lluMB",
                 static_cast<unsigned long long>(rounds), procsDone, reclaimedBytes >> 20,
                 static_cast<unsigned long long>(dtMs), pressure,
                 static_cast<unsigned long long>(majFltPerSec),

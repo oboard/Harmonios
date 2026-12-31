@@ -7,6 +7,8 @@ fn native_vm_compiler(root: &Path) -> Command {
     compile.args([
         "-std=c++17",
         "-O2",
+        "-Wformat=2",
+        "-Werror=format",
         "-ffunction-sections",
         "-fdata-sections",
     ]);
@@ -63,6 +65,12 @@ fn pager_reset_links_split_translation_units() {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+    // Keep the real pager's host log path covered; the HiLog annotation is
+    // not a standard printf conversion on Linux or macOS.
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains(
+        "[I][HarmoniosPager] PagerConfig(default): backing=memfd reclaim=adaptive clusterPages=8(128KB) budget=128MB idleSec=4"
+    ), "unformatted pager log: {stderr}");
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

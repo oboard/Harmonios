@@ -163,8 +163,8 @@ void LogSelfVmaBreakdown(const char *tag) {
     }
     finishLine();
     close(fd);
-    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosPager",
-        "VmaBreakdown(%{public}s): total=%{public}zu anon(none=%{public}zu ro=%{public}zu rw=%{public}zu named=%{public}zu) ioscache=%{public}zu sysSo=%{public}zu targetSo=%{public}zu pager=%{public}zu pack=%{public}zu memfdOther=%{public}zu devDma=%{public}zu iosRoot=%{public}zu ohosSo=%{public}zu other=%{public}zu",
+    HM_LOGW("HarmoniosPager",
+        "VmaBreakdown(" HM_PAGER_PUBLIC "s): total=" HM_PAGER_PUBLIC "zu anon(none=" HM_PAGER_PUBLIC "zu ro=" HM_PAGER_PUBLIC "zu rw=" HM_PAGER_PUBLIC "zu named=" HM_PAGER_PUBLIC "zu) ioscache=" HM_PAGER_PUBLIC "zu sysSo=" HM_PAGER_PUBLIC "zu targetSo=" HM_PAGER_PUBLIC "zu pager=" HM_PAGER_PUBLIC "zu pack=" HM_PAGER_PUBLIC "zu memfdOther=" HM_PAGER_PUBLIC "zu devDma=" HM_PAGER_PUBLIC "zu iosRoot=" HM_PAGER_PUBLIC "zu ohosSo=" HM_PAGER_PUBLIC "zu other=" HM_PAGER_PUBLIC "zu",
         tag, total, anonNone, anonRo, anonRw, anonNamed, ioscache, overlay, targetSo,
         pagerTmp, packFile, memfdOther, dmabufDev, iosRootfs, ohosSysSo, otherFile);
     std::vector<std::pair<size_t, std::string>> ranked;
@@ -176,8 +176,8 @@ void LogSelfVmaBreakdown(const char *tag) {
         if (i) topStr += ' ';
         topStr += ranked[i].second + "=" + std::to_string(ranked[i].first);
     }
-    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosPager",
-        "VmaTop(%{public}s): %{public}s", tag, topStr.c_str());
+    HM_LOGW("HarmoniosPager",
+        "VmaTop(" HM_PAGER_PUBLIC "s): " HM_PAGER_PUBLIC "s", tag, topStr.c_str());
 }
 
 uint64_t MonotonicMs() {
@@ -256,8 +256,8 @@ void RecordClusterStats(bool sharedClean, bool backing, uint64_t clusterPages) {
         const uint64_t sp = gSharedCleanPages.load(std::memory_order_relaxed);
         const uint64_t rp = gRebasedMemfdPages.load(std::memory_order_relaxed);
         const uint64_t ap = gAnonFallbackPages.load(std::memory_order_relaxed);
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
-            "PagerStats: sharedCleanClusters=%{public}llu(%{public}lluMB) rebasedClusters=%{public}llu(%{public}lluMB) anonFallbackClusters=%{public}llu(%{public}lluMB)",
+        HM_LOGI("HarmoniosPager",
+            "PagerStats: sharedCleanClusters=" HM_PAGER_PUBLIC "llu(" HM_PAGER_PUBLIC "lluMB) rebasedClusters=" HM_PAGER_PUBLIC "llu(" HM_PAGER_PUBLIC "lluMB) anonFallbackClusters=" HM_PAGER_PUBLIC "llu(" HM_PAGER_PUBLIC "lluMB)",
             static_cast<unsigned long long>(sc), static_cast<unsigned long long>((sp * PAGE) >> 20),
             static_cast<unsigned long long>(rc), static_cast<unsigned long long>((rp * PAGE) >> 20),
             static_cast<unsigned long long>(ac), static_cast<unsigned long long>((ap * PAGE) >> 20));
@@ -286,8 +286,8 @@ void HmDataPager::LoadExperimentConfig(const std::string &cfgPath) {
     std::ifstream in(cfgPath);
     if (!in.is_open()) {
         const auto cfg = GetGlobalConfig();
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
-            "PagerConfig(default): backing=%{public}s reclaim=%{public}s clusterPages=%{public}llu(%{public}lluKB) budget=%{public}lluMB idleSec=%{public}llu",
+        HM_LOGI("HarmoniosPager",
+            "PagerConfig(default): backing=" HM_PAGER_PUBLIC "s reclaim=" HM_PAGER_PUBLIC "s clusterPages=" HM_PAGER_PUBLIC "llu(" HM_PAGER_PUBLIC "lluKB) budget=" HM_PAGER_PUBLIC "lluMB idleSec=" HM_PAGER_PUBLIC "llu",
             BackingModeStr(cfg.backingMode), ReclaimModeStr(cfg.reclaimMode),
             static_cast<unsigned long long>(cfg.clusterPages),
             static_cast<unsigned long long>((cfg.clusterPages * PAGE) >> 10),
@@ -324,8 +324,8 @@ void HmDataPager::LoadExperimentConfig(const std::string &cfgPath) {
     }
     ConfigureGlobal(cfg);
     cfg = GetGlobalConfig();
-    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
-        "PagerConfig(file=%{public}s): backing=%{public}s reclaim=%{public}s clusterPages=%{public}llu(%{public}lluKB) budget=%{public}lluMB idleSec=%{public}llu sparseMprot=%{public}d",
+    HM_LOGI("HarmoniosPager",
+        "PagerConfig(file=" HM_PAGER_PUBLIC "s): backing=" HM_PAGER_PUBLIC "s reclaim=" HM_PAGER_PUBLIC "s clusterPages=" HM_PAGER_PUBLIC "llu(" HM_PAGER_PUBLIC "lluKB) budget=" HM_PAGER_PUBLIC "lluMB idleSec=" HM_PAGER_PUBLIC "llu sparseMprot=" HM_PAGER_PUBLIC "d",
         cfgPath.c_str(), BackingModeStr(cfg.backingMode), ReclaimModeStr(cfg.reclaimMode),
         static_cast<unsigned long long>(cfg.clusterPages),
         static_cast<unsigned long long>((cfg.clusterPages * PAGE) >> 10),
@@ -351,8 +351,8 @@ void HmDataPager::SetBackingDir(const std::string &dir) {
         }
         closedir(dp);
         if (cleaned > 0) {
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
-                "Cleaned %{public}zu stale pager temp files in %{public}s", cleaned, gBackingDir.c_str());
+            HM_LOGI("HarmoniosPager",
+                "Cleaned " HM_PAGER_PUBLIC "zu stale pager temp files in " HM_PAGER_PUBLIC "s", cleaned, gBackingDir.c_str());
         }
     }
 }
@@ -404,8 +404,8 @@ void HmDataPager::LogGlobalMemStats(int round, size_t liveProcs) {
     const uint64_t spHits = gSparseMprotHits.load(std::memory_order_relaxed);
     const auto cfg = GetGlobalConfig();
 
-    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
-        "SimMemStats#%{public}d procs=%{public}zu thr=%{public}llu VmSize=%{public}lluGB VmRSS=%{public}lluMB(anon=%{public}llu file=%{public}llu shmem=%{public}llu) PSS=%{public}lluMB VmSwap=%{public}lluMB(SwapPss=%{public}lluMB) MemAvail=%{public}lluMB SwapFree=%{public}lluMB vmas=%{public}zu pager(clean=%{public}lluMB rebased=%{public}lluMB anon=%{public}lluMB bgReclaimed=%{public}lluMB/%{public}llu faults=%{public}llu/%{public}lluus sp=%{public}d:%{public}llu/%{public}llu mode=%{public}s/%{public}s/%{public}lluKB)",
+    HM_LOGI("HarmoniosPager",
+        "SimMemStats#" HM_PAGER_PUBLIC "d procs=" HM_PAGER_PUBLIC "zu thr=" HM_PAGER_PUBLIC "llu VmSize=" HM_PAGER_PUBLIC "lluGB VmRSS=" HM_PAGER_PUBLIC "lluMB(anon=" HM_PAGER_PUBLIC "llu file=" HM_PAGER_PUBLIC "llu shmem=" HM_PAGER_PUBLIC "llu) PSS=" HM_PAGER_PUBLIC "lluMB VmSwap=" HM_PAGER_PUBLIC "lluMB(SwapPss=" HM_PAGER_PUBLIC "lluMB) MemAvail=" HM_PAGER_PUBLIC "lluMB SwapFree=" HM_PAGER_PUBLIC "lluMB vmas=" HM_PAGER_PUBLIC "zu pager(clean=" HM_PAGER_PUBLIC "lluMB rebased=" HM_PAGER_PUBLIC "lluMB anon=" HM_PAGER_PUBLIC "lluMB bgReclaimed=" HM_PAGER_PUBLIC "lluMB/" HM_PAGER_PUBLIC "llu faults=" HM_PAGER_PUBLIC "llu/" HM_PAGER_PUBLIC "lluus sp=" HM_PAGER_PUBLIC "d:" HM_PAGER_PUBLIC "llu/" HM_PAGER_PUBLIC "llu mode=" HM_PAGER_PUBLIC "s/" HM_PAGER_PUBLIC "s/" HM_PAGER_PUBLIC "lluKB)",
         round, liveProcs,
         static_cast<unsigned long long>(threads),
         static_cast<unsigned long long>(vmSizeGb),
@@ -448,8 +448,8 @@ void HmDataPager::LogGlobalMemStats(int round, size_t liveProcs) {
                 }
                 std::fclose(fp);
             }
-            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosSim",
-                "SimHubLockHeld#%{public}d line=%{public}u tid=%{public}llu comm=%{public}s heldMs=%{public}llu",
+            HM_LOGE("HarmoniosSim",
+                "SimHubLockHeld#" HM_PAGER_PUBLIC "d line=" HM_PAGER_PUBLIC "u tid=" HM_PAGER_PUBLIC "llu comm=" HM_PAGER_PUBLIC "s heldMs=" HM_PAGER_PUBLIC "llu",
                 round, holdLine, static_cast<unsigned long long>(holdTid),
                 comm[0] ? comm : "?", static_cast<unsigned long long>(heldMs));
         }
@@ -545,8 +545,8 @@ void HmDataPager::LogGlobalMemStats(int round, size_t liveProcs) {
                     detailed[curKey].swpKb += v;
                 }
             }
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
-                "SimPssBreakdown#%{public}d ioscache=%{public}llu/%{public}lluMB cacheData=%{public}llu/%{public}lluMB hmPager=%{public}llu/%{public}lluMB sysSo=%{public}llu/%{public}lluMB targetSo=%{public}llu/%{public}lluMB anon=%{public}llu/%{public}lluMB(swp=%{public}lluMB) anonNamed=%{public}llu/%{public}lluMB(swp=%{public}lluMB) memfdOther=%{public}llu/%{public}lluMB devDma=%{public}llu/%{public}lluMB iosRoot=%{public}llu/%{public}lluMB ohosSo=%{public}llu/%{public}lluMB other=%{public}llu/%{public}lluMB",
+            HM_LOGI("HarmoniosPager",
+                "SimPssBreakdown#" HM_PAGER_PUBLIC "d ioscache=" HM_PAGER_PUBLIC "llu/" HM_PAGER_PUBLIC "lluMB cacheData=" HM_PAGER_PUBLIC "llu/" HM_PAGER_PUBLIC "lluMB hmPager=" HM_PAGER_PUBLIC "llu/" HM_PAGER_PUBLIC "lluMB sysSo=" HM_PAGER_PUBLIC "llu/" HM_PAGER_PUBLIC "lluMB targetSo=" HM_PAGER_PUBLIC "llu/" HM_PAGER_PUBLIC "lluMB anon=" HM_PAGER_PUBLIC "llu/" HM_PAGER_PUBLIC "lluMB(swp=" HM_PAGER_PUBLIC "lluMB) anonNamed=" HM_PAGER_PUBLIC "llu/" HM_PAGER_PUBLIC "lluMB(swp=" HM_PAGER_PUBLIC "lluMB) memfdOther=" HM_PAGER_PUBLIC "llu/" HM_PAGER_PUBLIC "lluMB devDma=" HM_PAGER_PUBLIC "llu/" HM_PAGER_PUBLIC "lluMB iosRoot=" HM_PAGER_PUBLIC "llu/" HM_PAGER_PUBLIC "lluMB ohosSo=" HM_PAGER_PUBLIC "llu/" HM_PAGER_PUBLIC "lluMB other=" HM_PAGER_PUBLIC "llu/" HM_PAGER_PUBLIC "lluMB",
                 round,
                 (unsigned long long)(pssKb[0] >> 10), (unsigned long long)(rssKb[0] >> 10),
                 (unsigned long long)(pssKb[1] >> 10), (unsigned long long)(rssKb[1] >> 10),
@@ -577,8 +577,8 @@ void HmDataPager::LogGlobalMemStats(int round, size_t liveProcs) {
                     std::to_string(agg.rssKb >> 10) + "MB(" +
                     std::to_string(agg.vmas) + "v)";
             }
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
-                "SimPssTop#%{public}d %{public}s", round, topStr.c_str());
+            HM_LOGI("HarmoniosPager",
+                "SimPssTop#" HM_PAGER_PUBLIC "d " HM_PAGER_PUBLIC "s", round, topStr.c_str());
         }
     }
 }
@@ -669,8 +669,8 @@ bool HmDataPager::LoadHotClustersFromDisk(const std::string &path) {
     if (gHotClusterCount.load(std::memory_order_acquire) == 0) {
         std::memcpy(gHotClusterBuf, tmp.data(), bodyBytes);
         gHotClusterCount.store(count, std::memory_order_release);
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
-            "Loaded %{public}u persisted hot clusters from %{public}s", count, path.c_str());
+        HM_LOGI("HarmoniosPager",
+            "Loaded " HM_PAGER_PUBLIC "u persisted hot clusters from " HM_PAGER_PUBLIC "s", count, path.c_str());
         return true;
     }
     return false;
@@ -697,7 +697,7 @@ bool HmDataPager::SaveHotClustersToDisk(const std::string &path) {
         unlink(tmpPath.c_str());
         return false;
     }
-    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPager",
-        "Saved %{public}zu hot clusters to %{public}s", clusters.size(), path.c_str());
+    HM_LOGI("HarmoniosPager",
+        "Saved " HM_PAGER_PUBLIC "zu hot clusters to " HM_PAGER_PUBLIC "s", clusters.size(), path.c_str());
     return true;
 }
