@@ -356,6 +356,11 @@ extern "C" uint32_t hm_guest_net_poll(const void *, HmNetPollFd *items,
     pollfd host[kMaxPollDescriptors] {};
     for (size_t index = 0; index < count; ++index) {
         items[index].revents = 0;
+#if defined(POLLRDHUP) && defined(SO_PROTOCOL) && defined(SO_DOMAIN)
+        const bool wantReadShutdown =
+            items[index].reserved == HM_NET_POLL_WANT_TCP_READ_SHUTDOWN
+            && (items[index].events & kDarwinPollIn);
+#endif
         items[index].reserved = 0;
         items[index].data = 0;
         host[index].fd = items[index].descriptor;
@@ -365,6 +370,9 @@ extern "C" uint32_t hm_guest_net_poll(const void *, HmNetPollFd *items,
         if (items[index].events & kDarwinPollIn) events |= POLLIN;
         if (items[index].events & kDarwinPollPri) events |= POLLPRI;
         if (items[index].events & kDarwinPollOut) events |= POLLOUT;
+#if defined(POLLRDHUP) && defined(SO_PROTOCOL) && defined(SO_DOMAIN)
+        if (wantReadShutdown) events |= POLLRDHUP;
+#endif
         host[index].events = events;
     }
 
@@ -381,6 +389,25 @@ extern "C" uint32_t hm_guest_net_poll(const void *, HmNetPollFd *items,
         if (host[index].revents & POLLHUP) revents |= kDarwinPollHup;
         if (host[index].revents & POLLNVAL) revents |= kDarwinPollNval;
         items[index].revents = revents;
+#if defined(POLLRDHUP) && defined(SO_PROTOCOL) && defined(SO_DOMAIN)
+        // Peer half-close may not set POLLHUP. Observe it only on explicitly
+        // requested IP/TCP read probes; never read the consuming SO_ERROR.
+        // Full HUP/error, including failed connect, retain their old handling.
+        if ((host[index].events & POLLRDHUP) &&
+            (host[index].revents & POLLRDHUP) &&
+            !(host[index].revents & (POLLERR | POLLHUP))) {
+            int domain = 0, protocol = 0;
+            socklen_t dlen = sizeof(domain), plen = sizeof(protocol);
+            if (getsockopt(items[index].descriptor, SOL_SOCKET, SO_DOMAIN,
+                    &domain, &dlen) == 0 && dlen == sizeof(domain) &&
+                (domain == AF_INET || domain == AF_INET6) &&
+                getsockopt(items[index].descriptor, SOL_SOCKET, SO_PROTOCOL,
+                    &protocol, &plen) == 0 && plen == sizeof(protocol) &&
+                protocol == IPPROTO_TCP) {
+                items[index].reserved = HM_NET_POLL_TCP_READ_SHUTDOWN;
+            }
+        }
+#endif
         if (revents) ++ready;
 
         // Socket kqueue READ reports bytes available without consuming them.

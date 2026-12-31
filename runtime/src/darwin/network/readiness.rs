@@ -12,6 +12,9 @@ pub const POLLOUT: u32 = 0x04;
 pub const POLLERR: u32 = 0x08;
 pub const POLLHUP: u32 = 0x10;
 pub const POLLNVAL: u32 = 0x20;
+// Internal C ABI request/result markers, not Darwin poll flags.
+const WANT_TCP_READ_SHUTDOWN: u32 = 0x484d0001;
+const TCP_READ_SHUTDOWN: u32 = 1;
 
 const MAX_FDS: usize = 64;
 const EFAULT: u32 = 14;
@@ -338,7 +341,7 @@ pub(crate) fn socket_readiness(
     process: &Process,
     guest: u32,
     events: u32,
-) -> Result<(u32, i64), u32> {
+) -> Result<(u32, i64, bool), u32> {
     let host_lease = match host_socket(process, guest as u64) {
         Ok(h) => h,
         Err(super::ENOTSOCK) => process
@@ -351,6 +354,11 @@ pub(crate) fn socket_readiness(
     let mut record = HmNetPollFd {
         descriptor: host_lease.host(),
         events: input_events(events)?,
+        reserved: if events & POLLIN != 0 && host_lease.kind() == crate::vfs::DescriptorKind::Socket {
+            WANT_TCP_READ_SHUTDOWN
+        } else {
+            0
+        },
         ..Default::default()
     };
     let mut ready = 0u32;
@@ -363,8 +371,11 @@ pub(crate) fn socket_readiness(
     if record.revents & POLLNVAL != 0 {
         return Err(EBADF);
     }
-    if ready == 0 {
-        return Ok((0, 0));
+    let read_shutdown = events & POLLIN != 0
+        && host_lease.kind() == crate::vfs::DescriptorKind::Socket
+        && record.reserved == TCP_READ_SHUTDOWN;
+    if ready == 0 && !read_shutdown {
+        return Ok((0, 0, false));
     }
-    Ok((record.revents, record.data))
+    Ok((record.revents, record.data, read_shutdown))
 }
