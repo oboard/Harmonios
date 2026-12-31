@@ -234,10 +234,6 @@ inline uint32_t HidQueueUnreadBytes(uint32_t head, uint32_t tail)
 // Core singleton & shared state (defined in vpm_simulator.cpp)
 SimulatorState &Sim();
 extern std::atomic<uint64_t> g_activeProjectedWindowHandle;
-extern std::mutex g_pendingOpenAppMutex;
-extern std::string g_pendingOpenAppBundleId;
-extern std::atomic<uint64_t> g_pendingOpenAppSeq;
-extern std::atomic<uint64_t> g_handledOpenAppSeq;
 extern std::atomic<uint64_t> g_pendingTouchDownNs;
 extern std::mutex g_touchCoalesceMutex;
 extern PendingTouchMove g_pendingMoves[5];

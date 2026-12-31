@@ -25,7 +25,7 @@ void hm_ios_simulator_set_active_projected_window(uint64_t sessionHandle);
 void hm_ios_simulator_clear_active_projected_window(uint64_t sessionHandle);
 bool hm_ios_simulator_open_app(const std::string &bundleId);
 bool hm_ios_simulator_has_pending_open_app();
-bool hm_ios_simulator_take_pending_open_app(std::string &outBundleId);
+bool hm_ios_simulator_take_pending_open_app(std::string &outBundleId, uint64_t &outSequence);
 std::string hm_ios_simulator_status_json();
 std::string hm_ios_simulator_perf_json();
 bool hm_ios_simulator_is_landscape();
