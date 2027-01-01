@@ -283,7 +283,7 @@ fn monotonic_now_ns() -> u64 {
             fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
         }
         #[cfg(target_os = "macos")]
-        const CLOCK_MONOTONIC_ID: i32 = 6;
+        const CLOCK_MONOTONIC_ID: i32 = 8; // CLOCK_UPTIME_RAW matches mach_absolute_time() (cntvct_el0)
         #[cfg(not(target_os = "macos"))]
         const CLOCK_MONOTONIC_ID: i32 = 1;
         let mut ts = Timespec {

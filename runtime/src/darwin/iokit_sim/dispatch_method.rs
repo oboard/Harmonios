@@ -456,7 +456,7 @@ pub(super) fn serve_connect_method(
                     );
                 }
                 boost_thread_qos_interactive();
-                if PRESENT_GPU_CALLBACK.load(Ordering::Acquire) != 0 {
+                if PRESENT_GPU_CALLBACK.load(Ordering::Acquire) != 0 || cfg!(target_os = "macos") {
                     enqueue_async_swap(PendingAsyncSwap {
                         swap_id,
                         display: display as u8,

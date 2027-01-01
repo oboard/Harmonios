@@ -598,6 +598,34 @@ pub fn start_ipc_poll_pump(
                                         let mut resolved_send_owner: Option<(u32, String)> = None;
                                         let mut reused_local_port: Option<u32> = None;
                                         if rx_disp != 16 {
+                                            #[cfg(target_os = "macos")]
+                                            if rx_disp == 17 {
+                                                let task_pid = if orig_name == 0x103 {
+                                                    Some(desc_from_pid)
+                                                } else {
+                                                    ipc_transport().and_then(|t| {
+                                                        t.lookup_service(&format!(
+                                                            "task_port:{desc_from_pid}:{orig_name:#x}"
+                                                        ))
+                                                        .ok()
+                                                        .flatten()
+                                                        .and_then(|(_, val)| val.parse::<u32>().ok())
+                                                    })
+                                                };
+                                                if let Some(tpid) = task_pid {
+                                                    let canonical = if tpid == pid {
+                                                        Some(0x103)
+                                                    } else {
+                                                        hub.task_port_for_pid(owner, tpid)
+                                                    };
+                                                    if let Some(local_name) = canonical {
+                                                        bytes[name_off..name_off + 4]
+                                                            .copy_from_slice(&local_name.to_le_bytes());
+                                                        off += if is_guarded { 16 } else { 12 };
+                                                        continue;
+                                                    }
+                                                }
+                                            }
                                             let moved_by_svc =
                                                 if let Some((false, ref svc_name)) = reply_svc {
                                                     ipc_transport().and_then(|t| {

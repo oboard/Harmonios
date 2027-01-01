@@ -31,11 +31,17 @@ extern "C" {
     fn hm_iokit_front_surface_id() -> u32;
     fn hm_emulator_set_metal_process_info(pid: u32, argv0: *const c_char);
     pub fn hm_main_entry_trampoline();
+    fn mach_absolute_time() -> u64;
+    fn mach_wait_until(deadline: u64) -> i32;
 }
 
 static VSYNC_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WANT_VSYNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn start_vsync_thread() {
+    if !WANT_VSYNC.load(Ordering::Acquire) {
+        return;
+    }
     if VSYNC_STARTED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -43,23 +49,30 @@ fn start_vsync_thread() {
         return;
     }
     let pid = CURRENT_PID.load(Ordering::Acquire);
+    let target_hz: u64 = std::env::var("HM_VSYNC_HZ")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(120)
+        .clamp(30, 240);
+    let period_ns = 1_000_000_000u64 / target_hz;
+    // Apple Silicon `mach_absolute_time()` runs at 24 MHz (125/3 ns per tick).
+    let period_ticks = (period_ns as u128 * 3 / 125) as u64;
     let _ = std::thread::Builder::new()
-        .name("hm-vsync-60hz".into())
+        .name(format!("hm-vsync-{target_hz}hz"))
         .spawn(move || {
             let mut seq = 1u64;
-            let period_ns = 16_666_667u64;
+            let mut next_tick = unsafe { mach_absolute_time() }.saturating_add(period_ticks);
             let mut last_log = std::time::Instant::now();
             loop {
-                let mut ts = libc::timespec {
-                    tv_sec: 0,
-                    tv_nsec: 0,
-                };
-                unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut ts) };
-                let now_ns = (ts.tv_sec as u64)
-                    .saturating_mul(1_000_000_000)
-                    .saturating_add(ts.tv_nsec as u64);
-                unsafe { hm_iokit_on_vsync_tick(now_ns, period_ns, seq, false) };
+                unsafe { mach_wait_until(next_tick) };
+                let now_ticks = unsafe { mach_absolute_time() };
+                let now_ns = ((now_ticks as u128).saturating_mul(125) / 3) as u64;
+                unsafe { hm_iokit_on_vsync_tick(now_ns, period_ns, seq, true) };
                 seq = seq.wrapping_add(1);
+                next_tick = next_tick.saturating_add(period_ticks);
+                if next_tick + period_ticks < now_ticks {
+                    next_tick = now_ticks.saturating_add(period_ticks);
+                }
                 if last_log.elapsed() >= std::time::Duration::from_secs(5) {
                     last_log = std::time::Instant::now();
                     let (mut c, mut p, mut d, mut w) = (0u64, 0u64, 0u64, 0u64);
@@ -67,11 +80,10 @@ fn start_vsync_thread() {
                     let front = unsafe { hm_iokit_front_surface_id() };
                     if std::env::var("HM_TRACE_METAL_HUD").as_deref() == Ok("1") {
                         eprintln!(
-                            "[metal_hud] pid={pid} commits={c} passes={p} draws={d} work_us={w} front_sid={front} vsync_seq={seq}"
+                            "[metal_hud] pid={pid} hz={target_hz} commits={c} passes={p} draws={d} work_us={w} front_sid={front} vsync_seq={seq}"
                         );
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(16));
             }
         });
 }
@@ -100,10 +112,12 @@ pub fn init_for_process(cache: &LoadedSharedCache, pid: u32, guest_exe_path: &st
         unsafe { hm_emulator_set_metal_process_info(pid, c_path.as_ptr()) };
     }
     let want_metal = should_register_metal(guest_exe_path);
+    let want_vsync = guest_exe_path.ends_with("/backboardd");
     let want_disable_glass = should_disable_icon_glass(guest_exe_path);
     let want_poster_png = should_install_poster_png_guard(guest_exe_path);
     let want_chronod_dev = should_enable_chronod_dev_mode(guest_exe_path);
     WANT_METAL.store(want_metal, Ordering::Release);
+    WANT_VSYNC.store(want_vsync, Ordering::Release);
     WANT_DISABLE_ICON_GLASS.store(want_disable_glass, Ordering::Release);
     WANT_POSTER_PNG_GUARD.store(want_poster_png, Ordering::Release);
     WANT_CHRONOD_DEV_MODE.store(want_chronod_dev, Ordering::Release);

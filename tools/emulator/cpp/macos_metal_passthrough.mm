@@ -423,7 +423,8 @@ static uint64_t nm_iosurface_ensure_texture(
         {
             std::lock_guard<std::mutex> lk(g_state_mu);
             g_iosurface_textures[surface_id] = tex;
-            if(w>1000) fprintf(stderr,"ML new %u %p fmt=%lu %lux%lu shared=%d\n",surface_id,tex,pf,w,h,tex.buffer!=nil);
+            static const bool trace_ml = std::getenv("HM_TRACE_METAL") != nullptr;
+            if (trace_ml && w > 1000) fprintf(stderr, "ML new %u %p fmt=%lu %lux%lu shared=%d\n", surface_id, tex, pf, w, h, tex.buffer != nil);
         }
         return retain_handle(tex);
     }
@@ -450,7 +451,8 @@ static bool nm_sync_iosurface_to_cpu(
             cb = g_last_committed_cb;
         }
         if (!tex) return false;
-        if(width>1000) fprintf(stderr,"ML read %u %p fmt=%lu state=%ld\n",surface_id,tex,tex.pixelFormat,cb.status);
+        static const bool trace_ml = std::getenv("HM_TRACE_METAL") != nullptr;
+        if (trace_ml && width > 1000) fprintf(stderr, "ML read %u %p fmt=%lu state=%ld\n", surface_id, tex, tex.pixelFormat, cb.status);
         if (cb && cb.status < MTLCommandBufferStatusCompleted) {
             [cb waitUntilCompleted];
         }
@@ -1157,7 +1159,8 @@ static uint64_t nm_command_buffer_render_encoder_ex(uint64_t cb_h, const HmMetal
             if (c.base.texture == 0) continue;
             MTLRenderPassColorAttachmentDescriptor *ca = rpd.colorAttachments[i];
             ca.texture = borrow_handle<id<MTLTexture>>(c.base.texture);
-            if(ca.texture.width>1000) fprintf(stderr,"ML render %u %p fmt=%lu %lux%lu load=%lu store=%lu\n",hm_gpu_texture_get_iosurface_id(c.base.texture),ca.texture,ca.texture.pixelFormat,ca.texture.width,ca.texture.height,c.base.load_action,c.base.store_action);
+            static const bool trace_ml = std::getenv("HM_TRACE_METAL") != nullptr;
+            if (trace_ml && ca.texture.width > 1000) fprintf(stderr, "ML render %u %p fmt=%lu %lux%lu load=%lu store=%lu\n", hm_gpu_texture_get_iosurface_id(c.base.texture), ca.texture, ca.texture.pixelFormat, ca.texture.width, ca.texture.height, c.base.load_action, c.base.store_action);
             ca.level = (NSUInteger)c.base.level;
             ca.slice = (NSUInteger)c.base.slice;
             ca.depthPlane = (NSUInteger)c.base.depth_plane;

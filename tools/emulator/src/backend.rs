@@ -456,6 +456,273 @@ pub unsafe extern "C" fn copy_out(
     }
 }
 
+struct PendingPresent {
+    swap_id: u32,
+    surface_id: u32,
+    width: u32,
+    height: u32,
+    bytes_per_row: u32,
+    pixels_addr: usize,
+    byte_len: usize,
+}
+
+struct PresentWorker {
+    slot: std::sync::Mutex<Option<PendingPresent>>,
+    cv: std::sync::Condvar,
+}
+
+struct MappedSurfaceFile {
+    ptr: *mut u8,
+    len: usize,
+    path: PathBuf,
+}
+
+unsafe impl Send for MappedSurfaceFile {}
+
+impl Drop for MappedSurfaceFile {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+
+fn ensure_mapped_surface<'a>(
+    cache: &'a mut std::collections::HashMap<u32, MappedSurfaceFile>,
+    surfaces: &std::path::Path,
+    surface_id: u32,
+    byte_len: usize,
+) -> Option<&'a MappedSurfaceFile> {
+    let needs_open = cache
+        .get(&surface_id)
+        .map_or(true, |m| m.len < byte_len);
+    if needs_open {
+        let final_path = surfaces.join(format!("surface_{surface_id}.bgra"));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&final_path)
+            .ok()?;
+        if file.set_len(byte_len as u64).is_err() {
+            return None;
+        }
+        use std::os::unix::io::AsRawFd;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                byte_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            return None;
+        }
+        cache.insert(
+            surface_id,
+            MappedSurfaceFile {
+                ptr: ptr as *mut u8,
+                len: byte_len,
+                path: final_path,
+            },
+        );
+    }
+    cache.get(&surface_id)
+}
+
+fn present_worker() -> &'static PresentWorker {
+    static WORKER: OnceLock<PresentWorker> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let w = PresentWorker {
+            slot: std::sync::Mutex::new(None),
+            cv: std::sync::Condvar::new(),
+        };
+        // Spawn the background presenter thread once on first frame.
+        // We leak a static reference via OnceLock below after initialization;
+        // see `start_present_worker_thread`.
+        w
+    })
+}
+
+fn start_present_worker_thread() {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("hm-present-io".into())
+        .spawn(move || {
+            let worker = present_worker();
+            let ipc_dir = std::env::var_os("HM_IPC_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp/hm_ios273_ipc"));
+            let surfaces = ipc_dir.join("surfaces");
+            let _ = std::fs::create_dir_all(&surfaces);
+            let meta_tmp = surfaces.join("surface_latest.json.tmp");
+            let meta_final = surfaces.join("surface_latest.json");
+            let hub_sock = std::env::var_os("HM_HUB_SOCK")
+                .map(PathBuf::from)
+                .or_else(harmonios_runtime::mach_hub::hub_sock_path);
+            let pid = std::env::var("HM_GUEST_PID")
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            let trace_present = std::env::var_os("HM_TRACE_PRESENT").is_some();
+            let mut mapped: std::collections::HashMap<u32, MappedSurfaceFile> =
+                std::collections::HashMap::new();
+            let mut last_hub_post = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now);
+
+            loop {
+                let job = {
+                    let mut guard = worker.slot.lock().unwrap_or_else(|e| e.into_inner());
+                    while guard.is_none() {
+                        guard = worker.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    guard.take().unwrap()
+                };
+
+                let synced = {
+                    #[cfg(target_os = "macos")]
+                    {
+                        harmonios_runtime::iosurface::table()
+                            .sync_gpu_to_cpu_now(job.surface_id)
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        false
+                    }
+                };
+
+                let Some(dst) =
+                    ensure_mapped_surface(&mut mapped, &surfaces, job.surface_id, job.byte_len)
+                else {
+                    continue;
+                };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        job.pixels_addr as *const u8,
+                        dst.ptr,
+                        job.byte_len,
+                    );
+                }
+
+                let meta_json = serde_json::json!({
+                    "swapId": job.swap_id,
+                    "surfaceId": job.surface_id,
+                    "width": job.width,
+                    "height": job.height,
+                    "bytesPerRow": job.bytes_per_row,
+                    "byteLen": job.byte_len,
+                    "path": dst.path.to_string_lossy(),
+                });
+                if let Ok(raw) = serde_json::to_vec(&meta_json) {
+                    if std::fs::write(&meta_tmp, raw).is_ok() {
+                        let _ = std::fs::rename(&meta_tmp, &meta_final);
+                    }
+                }
+                if trace_present {
+                    let slice = unsafe {
+                        std::slice::from_raw_parts(job.pixels_addr as *const u8, job.byte_len)
+                    };
+                    let non_zero = slice.iter().step_by(64).filter(|&&b| b != 0).count();
+                    eprintln!(
+                        "[present] swap={} surface={} {}x{} bpr={} bytes={} synced={synced} nz64={non_zero} -> {}",
+                        job.swap_id,
+                        job.surface_id,
+                        job.width,
+                        job.height,
+                        job.bytes_per_row,
+                        job.byte_len,
+                        dst.path.display()
+                    );
+                }
+                // `surface_latest.json` is the primary GUI transport; throttle
+                // legacy `hub.sock` `post_surface` notifications to <=30Hz so
+                // socket connects never slow down 120Hz presentation.
+                if let Some(ref sock) = hub_sock {
+                    if last_hub_post.elapsed() >= std::time::Duration::from_millis(33) {
+                        last_hub_post = std::time::Instant::now();
+                        let client = HubRelayClient::new(sock.clone());
+                        let _ = client.post_surface(
+                            pid,
+                            job.surface_id,
+                            job.width,
+                            job.height,
+                            job.bytes_per_row,
+                            dst.path.to_string_lossy().into_owned(),
+                        );
+                    }
+                }
+            }
+        });
+}
+
+struct FpsTracker {
+    window_start: std::time::Instant,
+    last_frame: Option<std::time::Instant>,
+    frames: u32,
+    dts_us: Vec<u32>,
+}
+
+fn record_swap_fps() {
+    static TRACKER: OnceLock<std::sync::Mutex<FpsTracker>> = OnceLock::new();
+    let mu = TRACKER.get_or_init(|| {
+        std::sync::Mutex::new(FpsTracker {
+            window_start: std::time::Instant::now(),
+            last_frame: None,
+            frames: 0,
+            dts_us: Vec::with_capacity(256),
+        })
+    });
+    let now = std::time::Instant::now();
+    let Ok(mut st) = mu.try_lock() else { return };
+    if let Some(prev) = st.last_frame {
+        let dt = now.duration_since(prev).as_micros() as u32;
+        if dt < 100_000 {
+            st.dts_us.push(dt);
+        }
+    }
+    st.last_frame = Some(now);
+    st.frames += 1;
+    let elapsed = now.duration_since(st.window_start);
+    if elapsed >= std::time::Duration::from_secs(1) {
+        let trace_fps = std::env::var_os("HM_TRACE_FPS").is_some();
+        if trace_fps && st.frames >= 2 {
+            let secs = elapsed.as_secs_f64();
+            let fps = st.frames as f64 / secs;
+            let (min_dt, p10, p50, p95, anim_fps) = if !st.dts_us.is_empty() {
+                st.dts_us.sort_unstable();
+                let min_dt = st.dts_us[0];
+                let p10 = st.dts_us[st.dts_us.len() / 10];
+                let p50 = st.dts_us[st.dts_us.len() / 2];
+                let p95 = st.dts_us[(st.dts_us.len() * 95) / 100];
+                let avg: f64 =
+                    st.dts_us.iter().map(|&d| d as f64).sum::<f64>() / st.dts_us.len() as f64;
+                (min_dt, p10, p50, p95, 1_000_000.0 / avg.max(1.0))
+            } else {
+                (0, 0, 0, 0, fps)
+            };
+            eprintln!(
+                "[SimFps1s] frames={} fps={:.1} anim={:.1} dtUs(min={} p10={} p50={} p95={})",
+                st.frames, fps, anim_fps, min_dt, p10, p50, p95
+            );
+        }
+        st.window_start = now;
+        st.frames = 0;
+        st.dts_us.clear();
+    }
+}
+
 extern "C" fn on_present_surface(
     swap_id: u32,
     surface_id: u32,
@@ -469,71 +736,20 @@ extern "C" fn on_present_surface(
     if pixels.is_null() || byte_len == 0 || width == 0 || height == 0 {
         return;
     }
-    let synced = {
-        #[cfg(target_os = "macos")]
-        {
-            harmonios_runtime::iosurface::table().sync_gpu_to_cpu_now(surface_id)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            false
-        }
-    };
-    let slice = unsafe { std::slice::from_raw_parts(pixels, byte_len) };
-    let ipc_dir = std::env::var_os("HM_IPC_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/hm_ios273_ipc"));
-    let surfaces = ipc_dir.join("surfaces");
-    let _ = std::fs::create_dir_all(&surfaces);
-    let tmp_path = surfaces.join(format!("surface_{surface_id}_{swap_id}.tmp"));
-    let final_path = surfaces.join(format!("surface_{surface_id}.bgra"));
-    if std::fs::write(&tmp_path, slice)
-        .and_then(|_| std::fs::rename(&tmp_path, &final_path))
-        .is_err()
-    {
-        let _ = std::fs::remove_file(&tmp_path);
-        return;
-    }
-    let meta_tmp = surfaces.join(format!("surface_latest_{swap_id}.json.tmp"));
-    let meta_final = surfaces.join("surface_latest.json");
-    let meta_json = serde_json::json!({
-        "swapId": swap_id,
-        "surfaceId": surface_id,
-        "width": width,
-        "height": height,
-        "bytesPerRow": bytes_per_row,
-        "byteLen": byte_len,
-        "path": final_path.to_string_lossy(),
-    });
-    if let Ok(raw) = serde_json::to_vec(&meta_json) {
-        if std::fs::write(&meta_tmp, raw).is_ok() {
-            let _ = std::fs::rename(&meta_tmp, &meta_final);
-        }
-    }
-    if std::env::var_os("HM_TRACE_PRESENT").is_some() {
-        let non_zero = slice.iter().step_by(64).filter(|&&b| b != 0).count();
-        eprintln!(
-            "[present] swap={swap_id} surface={surface_id} {width}x{height} bpr={bytes_per_row} bytes={byte_len} synced={synced} nz64={non_zero} -> {}",
-            final_path.display()
-        );
-    }
-    let hub_sock = std::env::var_os("HM_HUB_SOCK")
-        .map(PathBuf::from)
-        .or_else(harmonios_runtime::mach_hub::hub_sock_path);
-    if let Some(hub_sock) = hub_sock {
-        let pid = std::env::var("HM_GUEST_PID")
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(0);
-        let client = HubRelayClient::new(hub_sock);
-        let _ = client.post_surface(
-            pid,
+    record_swap_fps();
+    start_present_worker_thread();
+    let worker = present_worker();
+    if let Ok(mut guard) = worker.slot.lock() {
+        *guard = Some(PendingPresent {
+            swap_id,
             surface_id,
             width,
             height,
             bytes_per_row,
-            final_path.to_string_lossy().into_owned(),
-        );
+            pixels_addr: pixels as usize,
+            byte_len,
+        });
+        worker.cv.notify_one();
     }
 }
 

@@ -248,7 +248,7 @@ fn run_with_cache(
             1272,
             2860,
             460,
-            60,
+            target_refresh_hz(),
         );
         harmonios_runtime::darwin::vpm_proc::reset_for_boot();
     }
@@ -404,7 +404,7 @@ fn run_inproc(options: &Options) -> Result<bool, String> {
             1272,
             2860,
             460,
-            60,
+            target_refresh_hz(),
         );
         harmonios_runtime::darwin::vpm_proc::reset_for_boot();
     }
@@ -657,7 +657,7 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
             1272,
             2860,
             460,
-            60,
+            target_refresh_hz(),
         );
         harmonios_runtime::darwin::vpm_proc::reset_for_boot();
     }
@@ -877,7 +877,7 @@ fn run_vpm(options: &Options) -> Result<bool, String> {
             "HOME=/var/root".to_string(),
             "USER=root".to_string(),
             "LOGNAME=root".to_string(),
-            "CA_HEARTBEAT_RATE=60".to_string(),
+            format!("CA_HEARTBEAT_RATE={}", target_refresh_hz()),
         ];
         eprintln!(
             "[fork launchd] launching pid=1 os_pid={} exec=/sbin/launchd",
@@ -1268,10 +1268,18 @@ fn configure_display(
             pw,
             ph,
             ppi,
-            60,
+            target_refresh_hz(),
         );
         harmonios_runtime::darwin::iokit_sim::hm_sim_set_display_render_scale(1.0);
     }
+}
+
+fn target_refresh_hz() -> u32 {
+    std::env::var("HM_VSYNC_HZ")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(120)
+        .clamp(30, 240)
 }
 
 fn read_identity_panel(root: &std::path::Path) -> Option<(u32, u32, u32)> {
@@ -1656,11 +1664,11 @@ fn run_vpm_worker(worker_name: &str, options: &Options) -> Result<bool, String> 
                                 let x2 = arr[2].as_f64().unwrap_or(0.5) as f32;
                                 let y2 = arr[3].as_f64().unwrap_or(0.5) as f32;
                                 let dur = arr.get(4).and_then(|v| v.as_u64()).unwrap_or(240).clamp(60, 1200);
-                                let steps = (dur / 10).clamp(4, 80);
-                                let step_ms = (dur / steps).max(2);
+                                let steps = (dur / 8).clamp(4, 150);
+                                let step_us = (dur * 1000 / steps).max(2000);
                                 harmonios_runtime::darwin::iokit_sim::inject_hid_touch(0, 0, x1, y1, 0);
                                 for s in 1..steps {
-                                    std::thread::sleep(std::time::Duration::from_millis(step_ms));
+                                    std::thread::sleep(std::time::Duration::from_micros(step_us));
                                     let t = s as f32 / steps as f32;
                                     harmonios_runtime::darwin::iokit_sim::inject_hid_touch(
                                         0,
@@ -1670,7 +1678,7 @@ fn run_vpm_worker(worker_name: &str, options: &Options) -> Result<bool, String> 
                                         0,
                                     );
                                 }
-                                std::thread::sleep(std::time::Duration::from_millis(step_ms));
+                                std::thread::sleep(std::time::Duration::from_micros(step_us));
                                 harmonios_runtime::darwin::iokit_sim::inject_hid_touch(0, 2, x2, y2, 0);
                             }
                         } else if let Some(key) = val.get("key").and_then(|v| v.as_str()) {
@@ -1749,7 +1757,7 @@ fn run_vpm_worker(worker_name: &str, options: &Options) -> Result<bool, String> 
         }
     }
     if !run_envp.iter().any(|e| e.starts_with("CA_HEARTBEAT_RATE=")) {
-        run_envp.push("CA_HEARTBEAT_RATE=60".to_string());
+        run_envp.push(format!("CA_HEARTBEAT_RATE={}", target_refresh_hz()));
     }
     // Only pass `FEATUREFLAGS_DISABLED=...:SwiftUI/Solarium` to
     // `iconservicesagent` (matching HarmonyOS `vpm_simulator_launch.cpp:1077`),
