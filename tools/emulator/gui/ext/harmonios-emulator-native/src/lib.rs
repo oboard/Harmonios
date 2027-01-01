@@ -774,13 +774,39 @@ fn detach_mount(mount_point: &Path) {
     }
 }
 
+fn detect_mounted_ios_roots() -> Option<(PathBuf, PathBuf)> {
+    let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    if let (Some(os), Some(sysos)) = (
+        std::env::var_os("HM_IOS_OS_ROOTFS"),
+        std::env::var_os("HM_IOS_ROOTFS"),
+    ) {
+        pairs.push((PathBuf::from(os), PathBuf::from(sysos)));
+    }
+    pairs.push((
+        PathBuf::from("/tmp/hm_ios273_os"),
+        PathBuf::from("/tmp/hm_ios273_sysos"),
+    ));
+    for base in ["/private/tmp", "/tmp"] {
+        if let Ok(rd) = std::fs::read_dir(base) {
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with("hmsb.") {
+                    let dir = entry.path();
+                    pairs.push((dir.join("os"), dir.join("sysos")));
+                }
+            }
+        }
+    }
+    for (os_root, sysos) in pairs {
+        if is_mount_populated(&os_root) && locate_dyld_cache_in_mounts(&sysos, &os_root).is_some() {
+            return Some((os_root, sysos));
+        }
+    }
+    None
+}
+
 fn detect_imported_ios273_runtime() -> Option<RuntimeRecord> {
-    let os_root = std::env::var_os("HM_IOS_OS_ROOTFS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/hm_ios273_os"));
-    let sysos = std::env::var_os("HM_IOS_ROOTFS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/hm_ios273_sysos"));
+    let (os_root, sysos) = detect_mounted_ios_roots()?;
     let cache = std::env::var_os("HM_IOS_CACHE")
         .map(PathBuf::from)
         .filter(|p| p.exists())
@@ -913,10 +939,14 @@ fn refresh_runtimes_vec(runtimes: &mut Vec<RuntimeRecord>) -> bool {
             .iter_mut()
             .find(|r| r.id == imported.id || (r.root_dir.is_empty() && r.os_mount == imported.os_mount))
         {
-            if existing.cache_path != imported.cache_path
+            if existing.os_mount != imported.os_mount
+                || existing.sysos_mount != imported.sysos_mount
+                || existing.cache_path != imported.cache_path
                 || existing.cache_info_path != imported.cache_info_path
                 || !existing.ready
             {
+                existing.os_mount = imported.os_mount;
+                existing.sysos_mount = imported.sysos_mount;
                 existing.cache_path = imported.cache_path;
                 existing.cache_info_path = imported.cache_info_path;
                 existing.os_version = imported.os_version;
@@ -1099,11 +1129,11 @@ fn ensure_runtime_boot_assets(
     {
         rootfs.push(var_overlay);
     }
-    if os_mount.exists() {
-        rootfs.push(os_mount);
-    }
     if !rt.sysos_mount.is_empty() && sysos_mount.exists() && sysos_mount != PathBuf::from(&rt.os_mount) {
         rootfs.push(sysos_mount);
+    }
+    if os_mount.exists() {
+        rootfs.push(os_mount);
     }
 
     Ok(BootAssets {
@@ -1772,17 +1802,11 @@ struct BootAssets {
 }
 
 fn detect_ios273_boot_assets() -> Option<BootAssets> {
-    let os_root = std::env::var_os("HM_IOS_OS_ROOTFS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/hm_ios273_os"));
-    let sysos = std::env::var_os("HM_IOS_ROOTFS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/hm_ios273_sysos"));
+    let (os_root, sysos) = detect_mounted_ios_roots()?;
     let cache = std::env::var_os("HM_IOS_CACHE")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            sysos.join("System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e")
-        });
+        .filter(|p| p.exists())
+        .or_else(|| locate_dyld_cache_in_mounts(&sysos, &os_root))?;
     if !cache.exists() {
         return None;
     }
@@ -1806,11 +1830,11 @@ fn detect_ios273_boot_assets() -> Option<BootAssets> {
     if var_overlay.exists() {
         rootfs.push(var_overlay);
     }
-    if os_root.exists() {
-        rootfs.push(os_root.clone());
-    }
     if sysos.exists() {
         rootfs.push(sysos.clone());
+    }
+    if os_root.exists() {
+        rootfs.push(os_root.clone());
     }
     if rootfs.is_empty() {
         return None;
@@ -2592,6 +2616,7 @@ end try"#;
         .env("HM_NATIVE_TIER1", "1")
         .env("HM_NATIVE_CONTAINERMANAGERD", "0")
         .env("HM_PROBE_4CC664", "1")
+        .env("HM_VSYNC_HZ", "120")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
         #[cfg(unix)]

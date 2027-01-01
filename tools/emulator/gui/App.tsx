@@ -10,7 +10,7 @@ import {
   signal,
 } from "nsh";
 import { Dialog, ResizablePanel, ResizablePanelGroup } from "nsh/base";
-import { Window, currentWindow, titleBar, type WindowPlacement } from "nsh/desktop";
+import { Menu, Window, currentWindow, titleBar, type WindowPlacement } from "nsh/desktop";
 import { EmulatorNative } from "harmonios-emulator-native";
 import { LivePreview } from "./src/LivePreview";
 import { Icon, type IconName } from "./src/icons";
@@ -1102,12 +1102,81 @@ export function App() {
   const trafficLeft = () => Math.max(76, titleBar().left + 10);
   const titleBarH = () => Math.max(42, titleBar().height || 42);
 
+  function handleDeviceContextMenu(dev: DeviceRecord, e: { pagePosition: { x: number; y: number } }) {
+    handleSelectDevice(dev);
+    const isRunning = booted() && selectedDevice()?.id === dev.id;
+    void Menu.popup(
+      [
+        {
+          label: isRunning ? "Shut Down" : "Start",
+          disabled: !isRunning && !dev.available,
+          onSelect: () => {
+            if (isRunning) {
+              handleShutdown();
+            } else {
+              handleBoot();
+            }
+          },
+        },
+        { type: "separator" },
+        {
+          label: "Open in New Tab",
+          disabled: true,
+        },
+        {
+          label: "Open in New Window",
+          disabled: true,
+        },
+        { type: "separator" },
+        {
+          label: "Show in Finder",
+          onSelect: () => {
+            EmulatorNative.showInFinder(dev.id);
+            pushToast({ title: "Opened in Finder" });
+          },
+        },
+        {
+          label: "Rename...",
+          onSelect: () => {
+            renameText.set(dev.name);
+            showRenameDialog.set(true);
+          },
+        },
+        { type: "separator" },
+        {
+          label: "CarPlay Simulator",
+          disabled: true,
+        },
+        { type: "separator" },
+        {
+          label: "Reset Content and Settings...",
+          onSelect: () => showResetDialog.set(true),
+        },
+        { type: "separator" },
+        {
+          label: "Pair Apple Watch...",
+          disabled: dev.profile !== "iphone" && dev.profile !== "duo",
+          onSelect: () =>
+            pushToast({ title: "Pair Apple Watch is not available yet" }),
+        },
+        { type: "separator" },
+        {
+          label: "Remove...",
+          destructive: true,
+          onSelect: () => showRemoveDialog.set(true),
+        },
+      ],
+      e.pagePosition
+    );
+  }
+
   function renderDeviceRow(dev: DeviceRecord, dimmed: boolean) {
     const isSel = selectedDevice()?.id === dev.id;
     return (
       <View
         role="button"
         onPress={() => handleSelectDevice(dev)}
+        onContextMenu={(e) => handleDeviceContextMenu(dev, e)}
         style={{
           flexDirection: "row",
           alignItems: "center",
