@@ -380,6 +380,23 @@ pub fn start_ipc_poll_pump(
                             }
                         }
                     }
+                    // If `dest_port` is a local `SEND_ONCE` alias created by
+                    // `mach_port_extract_right(MAKE_SEND_ONCE)` (e.g. a
+                    // `CARenderServer` `_XCommit` / `CAFenceHandle` port
+                    // forwarded to `backboardd`), resolve it to its underlying
+                    // receive port and consume the one-shot alias so incoming
+                    // replies and `MACH_NOTIFY_SEND_ONCE` (71) notifications
+                    // wake the waiting client instead of being dropped.
+                    let dest_port = if dest_port != 0 && !owner.ports.has_receive(dest_port) {
+                        if let Some(target_recv) = owner.ports.send_once_target(dest_port) {
+                            let _ = owner.ports.discard_send_once(dest_port);
+                            target_recv
+                        } else {
+                            dest_port
+                        }
+                    } else {
+                        dest_port
+                    };
                     if dest_port == 0 || !owner.ports.has_receive(dest_port) {
                         if std::env::var_os("HM_TRACE_BOOTSTRAP").is_some() {
                             eprintln!(

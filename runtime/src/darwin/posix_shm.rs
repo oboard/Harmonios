@@ -27,10 +27,64 @@ const DARWIN_O_EXCL: u32 = 0x0800;
 const SEM_VALUE_MAX: u32 = 32767;
 const SEM_HANDLE_BASE: u64 = 0x5345_0000;
 
+#[cfg(unix)]
+struct SharedSemPage {
+    ptr: *mut u8,
+    len: usize,
+}
+
+#[cfg(unix)]
+unsafe impl Send for SharedSemPage {}
+#[cfg(unix)]
+unsafe impl Sync for SharedSemPage {}
+
+#[cfg(unix)]
+impl Drop for SharedSemPage {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::munmap(self.ptr.cast::<libc::c_void>(), self.len);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl SharedSemPage {
+    #[inline]
+    fn atomic(&self) -> &AtomicU32 {
+        // Safety: mmap returns page-aligned memory of at least 4096 bytes.
+        unsafe { &*(self.ptr as *const AtomicU32) }
+    }
+}
+
 struct PosixSemObject {
     value: AtomicU32,
+    #[cfg(unix)]
+    shared: Option<SharedSemPage>,
     wait_lock: Mutex<()>,
     cv: Condvar,
+}
+
+impl PosixSemObject {
+    #[inline]
+    fn counter(&self) -> &AtomicU32 {
+        #[cfg(unix)]
+        if let Some(ref s) = self.shared {
+            return s.atomic();
+        }
+        &self.value
+    }
+
+    #[inline]
+    fn is_shared(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.shared.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
 }
 
 #[derive(Default)]
@@ -214,6 +268,88 @@ fn dispatch_shm_unlink(process: &Process, frame: &mut TrapFrame) -> bool {
     }
 }
 
+#[cfg(unix)]
+fn open_shared_sem_at(
+    dir: &str,
+    safe: &str,
+    create: bool,
+    excl: bool,
+    init_val: u32,
+) -> Result<Arc<PosixSemObject>, Errno> {
+    use std::os::unix::io::AsRawFd;
+    let _ = std::fs::create_dir_all(dir);
+    let host_path = format!("{dir}/sem_{safe}");
+    let (file, newly_created) = if create {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&host_path)
+        {
+            Ok(f) => (f, true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if excl {
+                    return Err(Errno::Eexist);
+                }
+                let f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&host_path)
+                    .map_err(|_| Errno::Eacces)?;
+                (f, false)
+            }
+            Err(_) => return Err(Errno::Eacces),
+        }
+    } else {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&host_path)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    Errno::Enoent
+                } else {
+                    Errno::Eacces
+                }
+            })?;
+        (f, false)
+    };
+
+    const PAGE_LEN: usize = 4096;
+    if newly_created {
+        file.set_len(PAGE_LEN as u64).map_err(|_| Errno::Eio)?;
+    } else if file.metadata().map(|m| m.len()).unwrap_or(0) < PAGE_LEN as u64 {
+        let _ = file.set_len(PAGE_LEN as u64);
+    }
+
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            PAGE_LEN,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED || ptr.is_null() {
+        return Err(Errno::Enomem);
+    }
+    let page = SharedSemPage {
+        ptr: ptr.cast::<u8>(),
+        len: PAGE_LEN,
+    };
+    if newly_created {
+        page.atomic().store(init_val, Ordering::Release);
+    }
+    Ok(Arc::new(PosixSemObject {
+        value: AtomicU32::new(0),
+        shared: Some(page),
+        wait_lock: Mutex::new(()),
+        cv: Condvar::new(),
+    }))
+}
+
 fn dispatch_sem_open(process: &Process, frame: &mut TrapFrame) -> bool {
     let safe = match sanitize_ipc_name(process, frame.arguments[0]) {
         Ok(s) => s,
@@ -228,6 +364,20 @@ fn dispatch_sem_open(process: &Process, frame: &mut TrapFrame) -> bool {
         return process.complete_bsd_errno(frame, Errno::Einval);
     }
 
+    #[cfg(unix)]
+    if crate::mach_hub::ipc_transport().is_some() {
+        let dir = posix_shm_dir();
+        let obj = match open_shared_sem_at(&dir, &safe, create, excl, init_val.max(0) as u32) {
+            Ok(o) => o,
+            Err(e) => return process.complete_bsd_errno(frame, e),
+        };
+        let mut reg = sem_registry().lock().unwrap_or_else(|e| e.into_inner());
+        reg.next_handle = reg.next_handle.wrapping_add(1).max(1);
+        let handle = SEM_HANDLE_BASE.saturating_add(reg.next_handle);
+        reg.handles.insert((process.pid, handle), obj);
+        return process.complete_bsd_ok(frame, handle);
+    }
+
     let mut reg = sem_registry().lock().unwrap_or_else(|e| e.into_inner());
     let obj = if let Some(existing) = reg.named.get(&safe).cloned() {
         if create && excl {
@@ -237,6 +387,8 @@ fn dispatch_sem_open(process: &Process, frame: &mut TrapFrame) -> bool {
     } else if create {
         let created = Arc::new(PosixSemObject {
             value: AtomicU32::new(init_val as u32),
+            #[cfg(unix)]
+            shared: None,
             wait_lock: Mutex::new(()),
             cv: Condvar::new(),
         });
@@ -267,6 +419,19 @@ fn dispatch_sem_unlink(process: &Process, frame: &mut TrapFrame) -> bool {
         Ok(s) => s,
         Err(e) => return process.complete_bsd_errno(frame, e),
     };
+    #[cfg(unix)]
+    if crate::mach_hub::ipc_transport().is_some() {
+        let host_path = format!("{}/sem_{safe}", posix_shm_dir());
+        let file_removed = std::fs::remove_file(&host_path).is_ok();
+        let mem_removed = {
+            let mut reg = sem_registry().lock().unwrap_or_else(|e| e.into_inner());
+            reg.named.remove(&safe).is_some()
+        };
+        if file_removed || mem_removed {
+            return process.complete_bsd_ok(frame, 0);
+        }
+        return process.complete_bsd_errno(frame, Errno::Enoent);
+    }
     let mut reg = sem_registry().lock().unwrap_or_else(|e| e.into_inner());
     if reg.named.remove(&safe).is_some() {
         process.complete_bsd_ok(frame, 0)
@@ -284,15 +449,13 @@ fn dispatch_sem_post(process: &Process, frame: &mut TrapFrame) -> bool {
     let Some(sem) = lookup_sem_handle(process.pid, frame.arguments[0]) else {
         return process.complete_bsd_errno(frame, Errno::Einval);
     };
-    let mut cur = sem.value.load(Ordering::Acquire);
+    let counter = sem.counter();
+    let mut cur = counter.load(Ordering::Acquire);
     loop {
         if cur >= SEM_VALUE_MAX {
             return process.complete_bsd_errno(frame, Errno::Erange);
         }
-        match sem
-            .value
-            .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
-        {
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => break,
             Err(actual) => cur = actual,
         }
@@ -306,10 +469,16 @@ fn dispatch_sem_wait(process: &Process, frame: &mut TrapFrame, try_only: bool) -
     let Some(sem) = lookup_sem_handle(process.pid, frame.arguments[0]) else {
         return process.complete_bsd_errno(frame, Errno::Einval);
     };
+    let counter = sem.counter();
+    let wait_slice = if sem.is_shared() {
+        Duration::from_millis(5)
+    } else {
+        Duration::from_millis(200)
+    };
     loop {
-        let mut cur = sem.value.load(Ordering::Acquire);
+        let mut cur = counter.load(Ordering::Acquire);
         while cur > 0 {
-            match sem.value.compare_exchange_weak(
+            match counter.compare_exchange_weak(
                 cur,
                 cur - 1,
                 Ordering::AcqRel,
@@ -331,8 +500,8 @@ fn dispatch_sem_wait(process: &Process, frame: &mut TrapFrame, try_only: bool) -
         }
         {
             let guard = sem.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if sem.value.load(Ordering::Acquire) == 0 && !process.stopping.load(Ordering::Acquire) {
-                let _ = sem.cv.wait_timeout(guard, Duration::from_millis(200));
+            if counter.load(Ordering::Acquire) == 0 && !process.stopping.load(Ordering::Acquire) {
+                let _ = sem.cv.wait_timeout(guard, wait_slice);
             }
         }
         if let Some((_, enter)) = hooks {
