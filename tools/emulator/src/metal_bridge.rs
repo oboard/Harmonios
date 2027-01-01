@@ -248,6 +248,237 @@ fn disable_iconservices_glass_in_guest() -> u32 {
     swizzled
 }
 
+static ORIG_COMPOSITE_IMAGE: AtomicU64 = AtomicU64::new(0);
+static ICON_OBJC_MSG_SEND: AtomicU64 = AtomicU64::new(0);
+static SEL_BACKGROUND: AtomicU64 = AtomicU64::new(0);
+static SEL_SHOULD_APPLY_MASK: AtomicU64 = AtomicU64::new(0);
+static SEL_PLATFORM: AtomicU64 = AtomicU64::new(0);
+static SEL_SHAPE: AtomicU64 = AtomicU64::new(0);
+static SEL_APPEARANCE: AtomicU64 = AtomicU64::new(0);
+static SEL_APPEARANCE_VARIANT: AtomicU64 = AtomicU64::new(0);
+static SEL_TINT_COLOR: AtomicU64 = AtomicU64::new(0);
+static SEL_ASSET_DESCRIPTION: AtomicU64 = AtomicU64::new(0);
+static SEL_UTF8_STRING: AtomicU64 = AtomicU64::new(0);
+static SEL_COPY: AtomicU64 = AtomicU64::new(0);
+static SEL_SET_BACKGROUND: AtomicU64 = AtomicU64::new(0);
+static SEL_SET_SHOULD_APPLY_MASK: AtomicU64 = AtomicU64::new(0);
+static SEL_RELEASE: AtomicU64 = AtomicU64::new(0);
+
+/// On iOS 27 the CPU compositor (`ISICRCompositor`) still adds a bright chiclet
+/// specular white rim to `background == 1` (`kSystemGlass`) requests even after
+/// `ISDefaults` disables Solarium. Static stacks (`MultisizeImageCompositeStack`)
+/// already have rounded artwork, whereas dynamic stacks (Calendar/Clock) still
+/// need the original mask. Matches HarmonyOS `iconservices_kit.cpp::HookCompositeImage`.
+extern "C" fn sim_iconservices_composite_image(
+    self_obj: *mut libc::c_void,
+    sel: *mut libc::c_void,
+    descriptor: *mut libc::c_void,
+) -> *mut libc::c_void {
+    type DrawFn = unsafe extern "C" fn(
+        *mut libc::c_void,
+        *mut libc::c_void,
+        *mut libc::c_void,
+    ) -> *mut libc::c_void;
+    type MsgUsizeFn = unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void) -> usize;
+    type MsgObjFn =
+        unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void) -> *mut libc::c_void;
+    type MsgCStrFn = unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void) -> *const c_char;
+    type MsgSetUsizeFn = unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void, usize);
+    type MsgSetBoolFn = unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void, bool);
+    type MsgVoidFn = unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void);
+
+    let orig_addr = ORIG_COMPOSITE_IMAGE.load(Ordering::Acquire);
+    if orig_addr == 0 {
+        return std::ptr::null_mut();
+    }
+    let orig: DrawFn = unsafe { std::mem::transmute(orig_addr as usize) };
+    let msg_addr = ICON_OBJC_MSG_SEND.load(Ordering::Acquire);
+    if msg_addr == 0 || self_obj.is_null() || descriptor.is_null() {
+        return unsafe { orig(self_obj, sel, descriptor) };
+    }
+
+    let msg_usize: MsgUsizeFn = unsafe { std::mem::transmute(msg_addr as usize) };
+    let msg_obj: MsgObjFn = unsafe { std::mem::transmute(msg_addr as usize) };
+    let msg_cstr: MsgCStrFn = unsafe { std::mem::transmute(msg_addr as usize) };
+    let msg_set_usize: MsgSetUsizeFn = unsafe { std::mem::transmute(msg_addr as usize) };
+    let msg_set_bool: MsgSetBoolFn = unsafe { std::mem::transmute(msg_addr as usize) };
+    let msg_void: MsgVoidFn = unsafe { std::mem::transmute(msg_addr as usize) };
+
+    const K_SYSTEM_GLASS: usize = 1;
+    const K_IOS: usize = 4;
+
+    unsafe {
+        let is_static_app_icon = msg_usize(descriptor, SEL_BACKGROUND.load(Ordering::Acquire) as *mut libc::c_void)
+            == K_SYSTEM_GLASS
+            && (msg_usize(
+                descriptor,
+                SEL_SHOULD_APPLY_MASK.load(Ordering::Acquire) as *mut libc::c_void,
+            ) & 1)
+                != 0
+            && msg_usize(
+                descriptor,
+                SEL_PLATFORM.load(Ordering::Acquire) as *mut libc::c_void,
+            ) == K_IOS
+            && msg_usize(
+                descriptor,
+                SEL_SHAPE.load(Ordering::Acquire) as *mut libc::c_void,
+            ) == 0
+            && msg_usize(
+                descriptor,
+                SEL_APPEARANCE.load(Ordering::Acquire) as *mut libc::c_void,
+            ) <= 1
+            && msg_usize(
+                descriptor,
+                SEL_APPEARANCE_VARIANT.load(Ordering::Acquire) as *mut libc::c_void,
+            ) == 0
+            && msg_obj(
+                descriptor,
+                SEL_TINT_COLOR.load(Ordering::Acquire) as *mut libc::c_void,
+            )
+            .is_null()
+            && {
+                let desc_str = msg_obj(
+                    self_obj,
+                    SEL_ASSET_DESCRIPTION.load(Ordering::Acquire) as *mut libc::c_void,
+                );
+                if desc_str.is_null() {
+                    false
+                } else {
+                    let cstr = msg_cstr(
+                        desc_str,
+                        SEL_UTF8_STRING.load(Ordering::Acquire) as *mut libc::c_void,
+                    );
+                    !cstr.is_null()
+                        && CStr::from_ptr(cstr).to_bytes() == b"MultisizeImageCompositeStack"
+                }
+            };
+
+        if is_static_app_icon {
+            let copy = msg_obj(
+                descriptor,
+                SEL_COPY.load(Ordering::Acquire) as *mut libc::c_void,
+            );
+            if !copy.is_null() {
+                let mut image: *mut libc::c_void = std::ptr::null_mut();
+                if copy != descriptor {
+                    msg_set_usize(
+                        copy,
+                        SEL_SET_BACKGROUND.load(Ordering::Acquire) as *mut libc::c_void,
+                        0,
+                    );
+                    msg_set_bool(
+                        copy,
+                        SEL_SET_SHOULD_APPLY_MASK.load(Ordering::Acquire) as *mut libc::c_void,
+                        false,
+                    );
+                    image = orig(self_obj, sel, copy);
+                }
+                msg_void(
+                    copy,
+                    SEL_RELEASE.load(Ordering::Acquire) as *mut libc::c_void,
+                );
+                if !image.is_null() {
+                    return image;
+                }
+            }
+        }
+        orig(self_obj, sel, descriptor)
+    }
+}
+
+/// Port of HarmonyOS `iconservices_kit.cpp::InstallStaticIconCompositor` to
+/// eliminate the bright white chiclet rim on static iOS 27 app icons while
+/// keeping dynamic icons (Calendar/Clock) properly rounded.
+fn install_static_icon_compositor() -> bool {
+    if ORIG_COMPOSITE_IMAGE.load(Ordering::Acquire) != 0 {
+        return true;
+    }
+    let resolve = |sym: &str| -> u64 {
+        let Ok(c) = CString::new(sym) else {
+            return 0;
+        };
+        hm_emulator_resolve_guest_symbol(c.as_ptr())
+    };
+    let get_class_addr = resolve("_objc_getClass");
+    let sel_reg_addr = resolve("_sel_registerName");
+    let get_method_addr = resolve("_class_getInstanceMethod");
+    let set_imp_addr = resolve("_method_setImplementation");
+    let msg_send_addr = resolve("_objc_msgSend");
+    if get_class_addr == 0
+        || sel_reg_addr == 0
+        || get_method_addr == 0
+        || set_imp_addr == 0
+        || msg_send_addr == 0
+    {
+        return false;
+    }
+    type GetClassFn = unsafe extern "C" fn(*const c_char) -> *mut libc::c_void;
+    type SelRegFn = unsafe extern "C" fn(*const c_char) -> *mut libc::c_void;
+    type GetMethodFn =
+        unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void) -> *mut libc::c_void;
+    type SetImpFn =
+        unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void) -> *mut libc::c_void;
+    let get_class: GetClassFn = unsafe { std::mem::transmute(get_class_addr as usize) };
+    let sel_reg: SelRegFn = unsafe { std::mem::transmute(sel_reg_addr as usize) };
+    let get_method: GetMethodFn = unsafe { std::mem::transmute(get_method_addr as usize) };
+    let set_imp: SetImpFn = unsafe { std::mem::transmute(set_imp_addr as usize) };
+
+    unsafe {
+        let compositor = get_class(c"ISICRCompositor".as_ptr());
+        let descriptor = get_class(c"ISCompositingDescriptor".as_ptr());
+        let icon = get_class(c"ICRFinalizedIcon".as_ptr());
+        if compositor.is_null() || descriptor.is_null() || icon.is_null() {
+            return false;
+        }
+        let sel_asset_desc = sel_reg(c"assetDescription".as_ptr());
+        let sel_full_bleed =
+            sel_reg(c"renderedFullBleedIconWithConfiguration:excludeChicletSpecularHighlights:".as_ptr());
+        let sel_composite = sel_reg(c"imageForCompositingDescriptor:".as_ptr());
+        if get_method(compositor, sel_asset_desc).is_null()
+            || get_method(icon, sel_full_bleed).is_null()
+        {
+            return false;
+        }
+        let composite_method = get_method(compositor, sel_composite);
+        if composite_method.is_null() {
+            return false;
+        }
+        let req_sels: [(&std::ffi::CStr, &AtomicU64); 10] = [
+            (c"background", &SEL_BACKGROUND),
+            (c"shouldApplyMask", &SEL_SHOULD_APPLY_MASK),
+            (c"platform", &SEL_PLATFORM),
+            (c"shape", &SEL_SHAPE),
+            (c"appearance", &SEL_APPEARANCE),
+            (c"appearanceVariant", &SEL_APPEARANCE_VARIANT),
+            (c"tintColor", &SEL_TINT_COLOR),
+            (c"copy", &SEL_COPY),
+            (c"setBackground:", &SEL_SET_BACKGROUND),
+            (c"setShouldApplyMask:", &SEL_SET_SHOULD_APPLY_MASK),
+        ];
+        for (name, slot) in req_sels {
+            let s = sel_reg(name.as_ptr());
+            if s.is_null() || get_method(descriptor, s).is_null() {
+                return false;
+            }
+            slot.store(s as u64, Ordering::Release);
+        }
+        SEL_ASSET_DESCRIPTION.store(sel_asset_desc as u64, Ordering::Release);
+        SEL_UTF8_STRING.store(sel_reg(c"UTF8String".as_ptr()) as u64, Ordering::Release);
+        SEL_RELEASE.store(sel_reg(c"release".as_ptr()) as u64, Ordering::Release);
+        ICON_OBJC_MSG_SEND.store(msg_send_addr, Ordering::Release);
+
+        let orig = set_imp(
+            composite_method,
+            sim_iconservices_composite_image as *const () as *mut libc::c_void,
+        );
+        if orig.is_null() {
+            return false;
+        }
+        ORIG_COMPOSITE_IMAGE.store(orig as u64, Ordering::Release);
+        true
+    }
+}
+
 /// Force `PUIImageOnDiskFormat` to save/load wallpaper snapshots as PNG
 /// instead of pre-twiddled ATX/ASTC (matching HarmonyOS `scene_guard.cpp:967`).
 fn install_poster_png_snapshot_guard() -> u32 {
@@ -468,9 +699,11 @@ pub extern "C" fn hm_emulator_on_main_entry() {
     let pid = CURRENT_PID.load(Ordering::Acquire);
     if WANT_DISABLE_ICON_GLASS.load(Ordering::Acquire) {
         let swizzled = disable_iconservices_glass_in_guest();
+        let static_icons = install_static_icon_compositor();
         eprintln!(
-            "[iconservices] pid={pid} os_pid={} disabled IconServices EnhancedGlass/Solarium (swizzled={swizzled})",
-            std::process::id()
+            "[iconservices] pid={pid} os_pid={} disabled IconServices EnhancedGlass/Solarium (swizzled={swizzled} staticIcons={})",
+            std::process::id(),
+            if static_icons { 1 } else { 0 }
         );
     }
     if WANT_POSTER_PNG_GUARD.load(Ordering::Acquire) {
