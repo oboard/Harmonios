@@ -255,6 +255,27 @@ impl EmulatorSession {
         true
     }
 
+    /// A busy producer can be skipped until the next display tick. Never block
+    /// the UI or copy the console ring just to discover a new frame.
+    pub fn live_sequence(&self) -> Option<u64> {
+        let inner = self.inner.try_lock().ok()?;
+        if !inner.booting || inner.status != "live" {
+            return None;
+        }
+        let frame = self.mirror.frame().try_lock().ok()?;
+        (!frame.bmp_bytes().is_empty()).then(|| frame.seq())
+    }
+
+    /// Capture only published guest pixels, never the idle placeholder.
+    pub fn live_bmp(&self) -> Option<Arc<Vec<u8>>> {
+        let inner = self.inner.lock().ok()?;
+        if !inner.booting || inner.status != "live" {
+            return None;
+        }
+        let frame = self.mirror.frame().lock().ok()?;
+        (!frame.bmp_bytes().is_empty()).then(|| frame.shared_bmp())
+    }
+
     pub fn set_execution_mode(&self, mode: ExecutionMode) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.execution_mode = mode;

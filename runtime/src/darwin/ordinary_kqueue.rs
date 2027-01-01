@@ -69,6 +69,7 @@ const MAX_CHANGES: i32 = 256;
 const MAX_EVENTS: i32 = 256;
 const QUEUES: usize = 8;
 const TIMERS: usize = 16;
+const SOCKETS: usize = 256;
 const FD_BASE: u32 = 0x4f51_0000;
 const STALLED_CLOCK_LIMIT: u32 = 1024;
 
@@ -266,13 +267,24 @@ struct UserTriggerNote {
     udata: u64,
 }
 
-#[derive(Default)]
 struct Queue {
     open: AtomicBool,
     timers: [Timer; TIMERS],
-    sockets: [SocketNote; TIMERS],
+    sockets: Box<[SocketNote; SOCKETS]>,
     procs: std::sync::Mutex<Vec<ProcNote>>,
     users: std::sync::Mutex<Vec<UserTriggerNote>>,
+}
+
+impl Default for Queue {
+    fn default() -> Self {
+        Self {
+            open: AtomicBool::new(false),
+            timers: std::array::from_fn(|_| Timer::default()),
+            sockets: Box::new(std::array::from_fn(|_| SocketNote::default())),
+            procs: std::sync::Mutex::new(Vec::new()),
+            users: std::sync::Mutex::new(Vec::new()),
+        }
+    }
 }
 
 /// Fixed-capacity ordinary kqueue/timer namespace.
@@ -565,7 +577,21 @@ impl State {
     ) -> Result<(), u32> {
         let filter = i16::from_le_bytes(event[8..10].try_into().unwrap());
         if matches!(filter, EVFILT_READ | EVFILT_WRITE) {
-            let _ = self.apply_socket_change(process, queue, event, filter);
+            if let Err(err) = self.apply_socket_change(process, queue, event, filter) {
+                static LOGGED: AtomicU32 = AtomicU32::new(0);
+                if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+                    let ident = u64::from_le_bytes(event[..8].try_into().unwrap());
+                    let flags = event_flags(event);
+                    let fflags = u32::from_le_bytes(event[12..16].try_into().unwrap());
+                    let msg = format!(
+                        "ordinary_kqueue socket change err={} fd={} filter={} flags=0x{:x} fflags=0x{:x}\n",
+                        err, ident, filter, flags, fflags
+                    );
+                    if let Some(console) = process.console {
+                        unsafe { console(process.host_context, 2, msg.as_ptr(), msg.len()) };
+                    }
+                }
+            }
             return Ok(());
         }
         {

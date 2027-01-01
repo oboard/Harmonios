@@ -19,7 +19,7 @@ pub struct Framebuffer {
     pub height: u32,
     pixels: Vec<u8>,
     seq: u64,
-    bmp_cache: Vec<u8>,
+    bmp_cache: Arc<Vec<u8>>,
 }
 
 impl Framebuffer {
@@ -32,7 +32,7 @@ impl Framebuffer {
             height: h,
             pixels,
             seq: 0,
-            bmp_cache: Vec::new(),
+            bmp_cache: Arc::default(),
         }
     }
 
@@ -45,7 +45,7 @@ impl Framebuffer {
         self.width = w;
         self.height = h;
         self.pixels.resize((w as usize) * (h as usize) * 4, 0);
-        self.bmp_cache.clear();
+        self.bmp_cache = Arc::default();
     }
 
     pub fn clear(&mut self, r: u8, g: u8, b: u8) {
@@ -283,24 +283,36 @@ impl Framebuffer {
             }
         }
 
+        // Keep the hot half-resolution loop independent of format detection
+        // and indexing checks. Each output pixel consumes two adjacent pairs.
+        fn half_row<const XR: bool>(dst: &mut [u8], top: &[u8], bottom: &[u8]) {
+            let (top, _) = top.as_chunks::<8>();
+            let (bottom, _) = bottom.as_chunks::<8>();
+            let (dst, _) = dst.as_chunks_mut::<4>();
+            for ((out, a), b) in dst.iter_mut().zip(top).zip(bottom) {
+                let (ra, ga, ba) = decode_px(a, 0, XR);
+                let (rb, gb, bb) = decode_px(a, 4, XR);
+                let (rc, gc, bc) = decode_px(b, 0, XR);
+                let (rd, gd, bd) = decode_px(b, 4, XR);
+                *out = [
+                    ((ra + rb + rc + rd + 2) >> 2) as u8,
+                    ((ga + gb + gc + gd + 2) >> 2) as u8,
+                    ((ba + bb + bc + bd + 2) >> 2) as u8,
+                    255,
+                ];
+            }
+        }
+
         for dy in 0..dh {
             let dst_row = &mut self.pixels[dy * dw * 4..(dy + 1) * dw * 4];
             if box2x {
-                let sy0 = dy * 2;
-                let r0 = &bgra[sy0 * stride..sy0 * stride + min_row];
-                let r1 = &bgra[(sy0 + 1) * stride..(sy0 + 1) * stride + min_row];
-                for dx in 0..dw {
-                    let sp0 = (dx * 2) * 4;
-                    let sp1 = sp0 + 4;
-                    let (ra, ga, ba) = decode_px(r0, sp0, is_bgr10_xr);
-                    let (rb, gb, bb) = decode_px(r0, sp1, is_bgr10_xr);
-                    let (rc, gc, bc) = decode_px(r1, sp0, is_bgr10_xr);
-                    let (rd, gd, bd) = decode_px(r1, sp1, is_bgr10_xr);
-                    let dp = dx * 4;
-                    dst_row[dp] = ((ra + rb + rc + rd + 2) >> 2) as u8;
-                    dst_row[dp + 1] = ((ga + gb + gc + gd + 2) >> 2) as u8;
-                    dst_row[dp + 2] = ((ba + bb + bc + bd + 2) >> 2) as u8;
-                    dst_row[dp + 3] = 255;
+                let start = dy * 2 * stride;
+                let top = &bgra[start..start + min_row];
+                let bottom = &bgra[start + stride..start + stride + min_row];
+                if is_bgr10_xr {
+                    half_row::<true>(dst_row, top, bottom);
+                } else {
+                    half_row::<false>(dst_row, top, bottom);
                 }
             } else {
                 let sy = (dy as u64 * src_height as u64 / dh as u64) as usize;
@@ -329,39 +341,47 @@ impl Framebuffer {
         let padded_row = (row_bytes + 3) & !3;
         let pixel_bytes = padded_row * h;
         let file_size = 54 + pixel_bytes;
-        self.bmp_cache.clear();
-        self.bmp_cache.reserve(file_size);
+        // HTTP and capture workers keep immutable snapshots while encoding or
+        // writing. Reuse the allocation when no reader still holds this BMP.
+        if Arc::get_mut(&mut self.bmp_cache).is_none() {
+            self.bmp_cache = Arc::default();
+        }
+        let bmp = Arc::get_mut(&mut self.bmp_cache).unwrap();
+        if bmp.is_empty() {
+            bmp.reserve(file_size);
 
-        // BITMAPFILEHEADER (14 bytes)
-        self.bmp_cache.extend_from_slice(b"BM");
-        self.bmp_cache.extend_from_slice(&(file_size as u32).to_le_bytes());
-        self.bmp_cache.extend_from_slice(&0u32.to_le_bytes());
-        self.bmp_cache.extend_from_slice(&54u32.to_le_bytes());
+            // BITMAPFILEHEADER (14 bytes)
+            bmp.extend_from_slice(b"BM");
+            bmp.extend_from_slice(&(file_size as u32).to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            bmp.extend_from_slice(&54u32.to_le_bytes());
 
-        // BITMAPINFOHEADER (40 bytes)
-        self.bmp_cache.extend_from_slice(&40u32.to_le_bytes());
-        self.bmp_cache.extend_from_slice(&(self.width as i32).to_le_bytes());
-        self.bmp_cache.extend_from_slice(&(self.height as i32).to_le_bytes());
-        self.bmp_cache.extend_from_slice(&1u16.to_le_bytes()); // planes
-        self.bmp_cache.extend_from_slice(&24u16.to_le_bytes()); // bpp
-        self.bmp_cache.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
-        self.bmp_cache.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
-        self.bmp_cache.extend_from_slice(&2835u32.to_le_bytes());
-        self.bmp_cache.extend_from_slice(&2835u32.to_le_bytes());
-        self.bmp_cache.extend_from_slice(&0u32.to_le_bytes());
-        self.bmp_cache.extend_from_slice(&0u32.to_le_bytes());
+            // BITMAPINFOHEADER (40 bytes)
+            bmp.extend_from_slice(&40u32.to_le_bytes());
+            bmp.extend_from_slice(&(self.width as i32).to_le_bytes());
+            bmp.extend_from_slice(&(self.height as i32).to_le_bytes());
+            bmp.extend_from_slice(&1u16.to_le_bytes()); // planes
+            bmp.extend_from_slice(&24u16.to_le_bytes()); // bpp
+            bmp.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+            bmp.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+            bmp.extend_from_slice(&2835u32.to_le_bytes());
+            bmp.extend_from_slice(&2835u32.to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
 
-        let pad = [0u8; 3];
-        let pad_len = padded_row - row_bytes;
-        for y in (0..h).rev() {
-            let row = &self.pixels[y * w * 4..(y + 1) * w * 4];
-            for px in row.chunks_exact(4) {
-                self.bmp_cache.push(px[2]); // B
-                self.bmp_cache.push(px[1]); // G
-                self.bmp_cache.push(px[0]); // R
-            }
-            if pad_len > 0 {
-                self.bmp_cache.extend_from_slice(&pad[..pad_len]);
+            bmp.resize(file_size, 0);
+        }
+        for (row, out) in self
+            .pixels
+            .chunks_exact(w * 4)
+            .rev()
+            .zip(bmp[54..].chunks_exact_mut(padded_row))
+        {
+            for (px, bgr) in row
+                .chunks_exact(4)
+                .zip(out[..row_bytes].chunks_exact_mut(3))
+            {
+                bgr.copy_from_slice(&[px[2], px[1], px[0]]);
             }
         }
         self.seq += 1;
@@ -370,6 +390,10 @@ impl Framebuffer {
 
     pub fn seq(&self) -> u64 {
         self.seq
+    }
+
+    pub fn shared_bmp(&self) -> Arc<Vec<u8>> {
+        Arc::clone(&self.bmp_cache)
     }
 
     pub fn bmp_bytes(&self) -> &[u8] {
@@ -392,9 +416,6 @@ impl MirrorServer {
             .local_addr()
             .map_err(|e| format!("mirror local_addr: {e}"))?
             .port();
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("mirror set_nonblocking: {e}"))?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -422,18 +443,17 @@ impl MirrorServer {
 
 impl Drop for MirrorServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        // Wake blocking accept without polling a timer when the GUI is idle.
+        let _ = TcpStream::connect(self.base_url.trim_start_matches("http://"));
     }
 }
 
 fn serve_loop(listener: TcpListener, frame: Arc<Mutex<Framebuffer>>, stop: Arc<AtomicBool>) {
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((mut stream, _)) => {
                 handle_client(&mut stream, &frame);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(std::time::Duration::from_millis(8));
             }
             Err(_) => {
                 thread::sleep(std::time::Duration::from_millis(20));
@@ -478,10 +498,7 @@ fn handle_client(stream: &mut TcpStream, frame: &Arc<Mutex<Framebuffer>>) {
     }
 
     if path.starts_with("/frame.bmp") {
-        let bytes = frame
-            .lock()
-            .map(|fb| fb.bmp_bytes().to_vec())
-            .unwrap_or_default();
+        let bytes = frame.lock().map(|fb| fb.shared_bmp()).unwrap_or_default();
         if bytes.is_empty() {
             let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
             return;
@@ -576,5 +593,87 @@ mod tests {
         assert_eq!(bytes.len(), 54 + 16 * 3 * 8);
         assert_eq!(u32::from_le_bytes(bytes[18..22].try_into().unwrap()), 16);
         assert_eq!(u32::from_le_bytes(bytes[22..26].try_into().unwrap()), 8);
+    }
+
+    #[test]
+    fn downsample_padded_bgra_and_xr_rows() {
+        let mut fb = Framebuffer::new(1, 1);
+        let width = 722;
+        let stride = width * 4 + 8;
+        let mut pixels = vec![0; stride * 2];
+        for xr in [false, true] {
+            for (y, row) in pixels.chunks_exact_mut(stride).enumerate() {
+                for (x, px) in row[..width * 4].chunks_exact_mut(4).enumerate() {
+                    let value = if xr {
+                        let c = 384 + 2 * (10 * y + x % 2) as u32;
+                        (0xc0000000 | (c + 4) << 20 | (c + 2) << 10 | c).to_le_bytes()
+                    } else {
+                        let c = (10 * y + x % 2) as u8;
+                        [c, c + 1, c + 2, 255]
+                    };
+                    px.copy_from_slice(&value);
+                }
+            }
+            assert!(fb.blit_iosurface_bgra(width as u32, 2, stride as u32, &pixels));
+            assert_eq!((fb.width, fb.height), (361, 1));
+            assert!(fb.bmp_bytes()[54..54 + 361 * 3]
+                .chunks_exact(3)
+                .all(|p| p == [6, 7, 8]));
+        }
+    }
+
+    #[test]
+    fn shared_frame_survives_next_publish_and_resize() {
+        let mut fb = Framebuffer::new(1, 2);
+        fb.upload_rgba(1, 2, &[1, 2, 3, 255, 4, 5, 6, 255]);
+        let first = fb.shared_bmp();
+        fb.clear(7, 8, 9);
+        fb.commit();
+        assert_eq!(&fb.bmp_bytes()[54..], &[9, 8, 7, 0, 9, 8, 7, 0]);
+        fb.resize(2, 1);
+        fb.commit();
+        assert_eq!(&first[54..], &[6, 5, 4, 0, 3, 2, 1, 0]);
+        assert_eq!(fb.bmp_bytes()[18], 2);
+    }
+
+    #[test]
+    fn serves_complete_mirror_frame() {
+        let frame = Arc::new(Mutex::new(Framebuffer::new(636, 1430)));
+        frame.lock().unwrap().commit();
+        let mirror = MirrorServer::start(frame.clone()).unwrap();
+        let mut socket =
+            TcpStream::connect(mirror.base_url().trim_start_matches("http://")).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        socket
+            .write_all(b"GET /frame.bmp?seq=1 HTTP/1.0\r\n\r\n")
+            .unwrap();
+        let mut response = vec![];
+        socket.read_to_end(&mut response).unwrap();
+        let offset = response.windows(4).position(|s| s == b"\r\n\r\n").unwrap() + 4;
+        assert_eq!(&response[offset..], frame.lock().unwrap().bmp_bytes());
+    }
+
+    #[test]
+    #[ignore = "release-mode preview throughput measurement"]
+    fn preview_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        let (w, h) = (1272, 2860);
+        let mut fb = Framebuffer::new(1, 1);
+        for color in [0xff2299aau32, 0xd8060180] {
+            let data = color.to_le_bytes().repeat((w * h) as usize);
+            let mut times = Vec::new();
+            for i in 0..111 {
+                let start = Instant::now();
+                assert!(fb.blit_iosurface_bgra(w, h, w * 4, black_box(&data)));
+                black_box(fb.bmp_bytes());
+                if i >= 10 {
+                    times.push(start.elapsed());
+                }
+            }
+            times.sort();
+            eprintln!("{color:x} median {:?}, p95 {:?}", times[50], times[95]);
+        }
     }
 }

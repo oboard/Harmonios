@@ -2,18 +2,20 @@
 //! shared `harmonios_runtime::host::{DeviceProfile, EmulatorSession}` kernel
 //! and live `hm-emulator --mode vpm` guest frame streaming.
 
+mod capture;
+
 use harmonios_runtime::host::{
     DeviceProfile, EmulatorSession, ExecutionMode, HubRelayClient, HubRequest, HubResponse,
 };
 use nsh_core::prelude::*;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1849,6 +1851,7 @@ fn kill_child_tree(child: &mut Child) {
 }
 
 fn stop_live_vm_inner(update_session: bool) {
+    capture::stop();
     let prev = live_vm().lock().ok().and_then(|mut slot| slot.take());
     if let Some(mut vm) = prev {
         vm.stop_flag.store(true, Ordering::Release);
@@ -1915,6 +1918,29 @@ fn infer_bgra_dimensions(byte_len: usize, fallback_w: u32, fallback_h: u32) -> O
     None
 }
 
+// The producer publishes by rename. Read one open file into reusable storage,
+// excluding trailing IOSurface allocation padding.
+fn read_surface(path: &Path, w: u32, h: u32, stride: u32, buffer: &mut Vec<u8>) -> bool {
+    if w == 0 || h == 0 || u64::from(stride) < u64::from(w) * 4 {
+        return false;
+    }
+    let Some(len) = (stride as usize).checked_mul(h as usize) else {
+        return false;
+    };
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    if len > 256 * 1024 * 1024
+        || !file.metadata().is_ok_and(|m| m.is_file() && m.len() >= len as u64)
+    {
+        return false;
+    }
+    buffer.resize(len, 0);
+    file.read_exact(buffer).is_ok()
+}
+
+static PREVIEW_FPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(30);
+
 fn spawn_surface_watcher(
     ipc_dir: PathBuf,
     stop: Arc<AtomicBool>,
@@ -1926,11 +1952,13 @@ fn spawn_surface_watcher(
             let surfaces_dir = ipc_dir.join("surfaces");
             let latest_meta_path = surfaces_dir.join("surface_latest.json");
             let hub_sock = ipc_dir.join("hub.sock");
+            let mut buffer = Vec::new();
             let mut last_hub_seq = 0u64;
             let mut last_meta_swap = 0u64;
             let mut seen_files: HashMap<PathBuf, (Option<SystemTime>, u64)> = HashMap::new();
 
             while !stop.load(Ordering::Acquire) {
+                let started = Instant::now();
                 let mut pushed_from_hub = false;
 
                 // 0. Preferred path: atomic `surface_latest.json` sidecar written by hm-emulator
@@ -1943,8 +1971,8 @@ fn spawn_surface_watcher(
                         let path_str = meta.get("path").and_then(|v| v.as_str()).unwrap_or("");
                         if swap_id != 0 && swap_id != last_meta_swap && w > 0 && h > 0 && bpr > 0 && !path_str.is_empty() {
                             let backing = PathBuf::from(path_str);
-                            if let Ok(bytes) = std::fs::read(&backing) {
-                                if session().push_bgra_frame(w, h, bpr, &bytes) {
+                            if read_surface(&backing, w, h, bpr, &mut buffer) {
+                                if session().push_bgra_frame(w, h, bpr, &buffer) {
                                     last_meta_swap = swap_id;
                                     pushed_from_hub = true;
                                     if let Ok(fmeta) = std::fs::metadata(&backing) {
@@ -1967,14 +1995,17 @@ fn spawn_surface_watcher(
                     if let Ok(HubResponse::Surface { descriptor }) =
                         client.call(&HubRequest::LatestSurface)
                     {
-                        if descriptor.seq != last_hub_seq {
+                        if descriptor.seq == last_hub_seq && last_hub_seq != 0 {
+                            pushed_from_hub = true;
+                        } else {
                             let backing = PathBuf::from(&descriptor.backing_path);
-                            if let Ok(bytes) = std::fs::read(&backing) {
+                            if read_surface(&backing, descriptor.width, descriptor.height,
+                                            descriptor.bytes_per_row, &mut buffer) {
                                 if session().push_bgra_frame(
                                     descriptor.width,
                                     descriptor.height,
                                     descriptor.bytes_per_row,
-                                    &bytes,
+                                    &buffer,
                                 ) {
                                     last_hub_seq = descriptor.seq;
                                     pushed_from_hub = true;
@@ -2018,15 +2049,13 @@ fn spawn_surface_watcher(
                             }
                         }
                         if let Some((path, mtime, len)) = newest {
-                            if let Ok(bytes) = std::fs::read(&path) {
-                                let (profile, unfolded) = session().profile_and_posture();
-                                let (fw, fh) = profile.logical_dimensions_with_posture(unfolded);
-                                if let Some((w, h, stride)) =
-                                    infer_bgra_dimensions(bytes.len(), fw, fh)
+                            let (profile, unfolded) = session().profile_and_posture();
+                            let (fw, fh) = profile.logical_dimensions_with_posture(unfolded);
+                            if let Some((w, h, stride)) = infer_bgra_dimensions(len as usize, fw, fh) {
+                                if read_surface(&path, w, h, stride, &mut buffer)
+                                    && session().push_bgra_frame(w, h, stride, &buffer)
                                 {
-                                    if session().push_bgra_frame(w, h, stride, &bytes) {
-                                        seen_files.insert(path, (mtime, len));
-                                    }
+                                    seen_files.insert(path, (mtime, len));
                                 }
                             }
                         }
@@ -2052,7 +2081,8 @@ fn spawn_surface_watcher(
                     }
                 }
 
-                thread::sleep(Duration::from_millis(33));
+                let period = Duration::from_secs(1) / PREVIEW_FPS.load(Ordering::Relaxed);
+                thread::sleep(period.saturating_sub(started.elapsed()));
             }
         })
         .expect("spawn surface watcher thread")
@@ -2097,6 +2127,29 @@ impl EmulatorNative {
     /// `profile`, `duoUnfolded`, and `booting`).
     pub fn get_state() -> String {
         serde_json::to_string(&session().snapshot()).unwrap_or_else(|_| "{}".into())
+    }
+
+    /// Latest guest sequence, or zero when offline or updating the mirror.
+    pub fn preview_sequence() -> f64 {
+        session().live_sequence().unwrap_or(0) as f64
+    }
+
+    /// Cap surface reads at 15, 30 or 60 per second.
+    pub fn set_preview_fps(fps: i32) {
+        if matches!(fps, 15 | 30 | 60) {
+            PREVIEW_FPS.store(fps as u32, Ordering::Relaxed);
+        }
+    }
+
+    /// Start a screenshot or video, stop recording or reveal the output folder.
+    /// Returns an empty string when accepted, otherwise an error message.
+    pub fn capture(action: String) -> String {
+        capture::action(session(), &action).err().unwrap_or_default()
+    }
+
+    /// Current recording state and newly completed capture results as JSON.
+    pub fn poll_captures() -> String {
+        capture::poll()
     }
 
     /// Switch display geometry between `"iphone"`, `"duo"`, and `"watch"`.
@@ -2551,6 +2604,11 @@ end try"#;
                 let stderr_reader = child.stderr.take().map(|err| spawn_log_pipe(err, "stderr"));
                 let stop_flag = Arc::new(AtomicBool::new(false));
                 let child_ref = Arc::new(Mutex::new(Some(child)));
+                session().set_boot_state(
+                    true,
+                    "booting",
+                    format!("Booting iOS VPM (pid {pid})"),
+                );
                 let watcher = spawn_surface_watcher(
                     ipc_dir.clone(),
                     Arc::clone(&stop_flag),
@@ -2565,11 +2623,6 @@ end try"#;
                         stdout_reader,
                     });
                 }
-                session().set_boot_state(
-                    true,
-                    "booting",
-                    format!("Booting iOS VPM (pid {pid})"),
-                );
                 session().append_log(format!(
                     "Spawned {} --mode vpm --ipc-dir {} (pid={pid})",
                     Path::new(&bin).display(),

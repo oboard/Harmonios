@@ -80,6 +80,21 @@ pub struct CacheFileInfo {
     pub size: u64,
 }
 
+impl CacheFileInfo {
+    // Match the dyld_cache_header UUID on the same file descriptor we map.
+    fn open_verified(&self, path: &Path) -> Option<File> {
+        use std::os::unix::fs::FileExt;
+        let file = File::open(path).ok()?;
+        if file.metadata().ok()?.len() != self.size {
+            return None;
+        }
+        let mut uuid = [0; 16];
+        file.read_exact_at(&mut uuid, 88).ok()?;
+        let uuid = format!("{:032x}", u128::from_be_bytes(uuid));
+        self.uuid.eq_ignore_ascii_case(&uuid).then_some(file)
+    }
+}
+
 impl CacheInfo {
     pub fn load(path: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -91,6 +106,14 @@ impl CacheInfo {
         let minor = (self.os_version >> 8) & 0xff;
         let patch = self.os_version & 0xff;
         format!("{major}.{minor}.{patch}")
+    }
+
+    /// Only use adjacent device metadata when the mounted primary matches it.
+    pub fn matches_primary(&self, path: &Path) -> bool {
+        self.files
+            .first()
+            .and_then(|f| f.open_verified(path))
+            .is_some()
     }
 
     pub fn primary_uuid(&self) -> Option<&str> {
@@ -357,6 +380,7 @@ fn try_load_prepatched(
     if manifest.base != base || manifest.tsd_key != tsd_key {
         return None;
     }
+    info.files.first()?.open_verified(primary_path)?;
     let image_file = File::open(dir.join("image.bin")).ok()?;
     let image_len = image_file.metadata().ok()?.len();
     let mut src_files: std::collections::HashMap<String, (File, u64)> =
@@ -365,7 +389,7 @@ fn try_load_prepatched(
 
     let t0 = std::time::Instant::now();
     for entry in &manifest.entries {
-        if entry.size == 0 || entry.rel_offset + entry.size > info.region_size {
+        if entry.size == 0 || entry.rel_offset.checked_add(entry.size)? > info.region_size {
             return None;
         }
         let dest = base + entry.rel_offset;
@@ -383,9 +407,15 @@ fn try_load_prepatched(
             None => (image_file.as_raw_fd(), image_len),
             Some(path) => {
                 if !src_files.contains_key(path) {
-                    let f = File::open(path).ok()?;
-                    let len = f.metadata().ok()?.len();
-                    src_files.insert(path.clone(), (f, len));
+                    // v1 manifests contain the old mount's absolute path. Resolve
+                    // untouched mappings beside this boot's primary cache instead.
+                    let name = Path::new(path).file_name()?;
+                    let source = info
+                        .files
+                        .iter()
+                        .find(|f| Path::new(&f.path).file_name() == Some(name))?;
+                    let f = source.open_verified(&primary_path.with_file_name(name))?;
+                    src_files.insert(path.clone(), (f, source.size));
                 }
                 let (f, len) = src_files.get(path)?;
                 (f.as_raw_fd(), *len)
@@ -778,7 +808,9 @@ impl LoadedSharedCache {
             regions,
         };
         #[cfg(target_os = "macos")]
-        save_prepatched(info, &loaded, tsd_key, &segments);
+        if set.files.first().map(|f| f.uuid.as_str()) == info.primary_uuid() {
+            save_prepatched(info, &loaded, tsd_key, &segments);
+        }
         Ok(loaded)
     }
 
@@ -1407,6 +1439,30 @@ fn u64_le(buf: &[u8], off: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn prepatched_source_requires_matching_header_and_size() {
+        let dir = std::env::temp_dir().join(format!("hm-cache-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("cache.01");
+        let info = CacheFileInfo {
+            path: "/old/mount/cache.01".into(),
+            uuid: "1234567890abcdef1234567890abcdef".into(),
+            size: 104,
+        };
+        let mut bytes = [0; 104];
+        bytes[88..].copy_from_slice(&0x1234567890abcdef1234567890abcdefu128.to_be_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        assert!(info.open_verified(&path).is_some());
+        bytes[88] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        assert!(info.open_verified(&path).is_none());
+        std::fs::write(&path, &bytes[..88]).unwrap();
+        assert!(info.open_verified(&path).is_none());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn formats_ios_27_3_os_version() {

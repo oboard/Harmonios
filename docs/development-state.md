@@ -1,3 +1,9 @@
+### 2026-12-31 桌面模拟器预览和捕获，恢复换挂载点后的缓存复用与首帧
+
+- [当日实验、操作、命令与恢复步骤](experiments/2026-12-31-emulator-preview.md)。仅 macOS M1 Pro 桌面端。GUI 新增异步 PNG 截图、无声 H.264 MP4 录屏（可选 FFmpeg）、快捷键、预览上限与加载帧率。原生端 4 项测试通过，包含 FFprobe 解码和读取 VPM 真实 surface，runtime 定向 10 项和无界面快捷键测试 1 项通过。单进程交替对照中，BGRA 和 XR10 预览转换耗时中位数分别下降约 40% 和 22%，逐帧 BMP 一致。
+- iOS 27.3 / 24C69 / iPhone14,8。旧 manifest 引用已卸载的绝对路径，现从当前主文件目录寻找子缓存并核验长度与 UUID。换挂载点后实测预处理缓存映射阶段 8–10 ms。已有 dyld 探针限于显式启用且主缓存匹配的路径。无显示设备时优先检查准备目录中的 registry.bin 和 identity，缺失时曾两次复现 SpringBoard 在 `cache+0x28dc1ac0` 退出。
+- 自动加载对应设备元数据后收到两帧 1284×2778 CpuFallback，PNG 642×1389 可见启动标志。仍未验证主屏和持续帧率。一次运行 mobileactivationd guest-fault 后 SpringBoard 报未捕获 NSException，停在 `cache+0x959fa54`，两者因果尚未确认。80 s 对照仍停在第二帧。下次先抓 SpringBoard 异常原因和等待的服务，保留隔离的可写 overlay，勿清空设备或重新生成大缓存。
+
 ### 2026-12-31 修复 `libpag` `glGetStringi` 空指针与 GLES3 同步接口，QQ 音乐主页推荐流真机成功加载（`v1001748`）
 
 - **提交**：`d8e7a7a3`（`fix(gles): hook glGetStringi with non-null fallback`）、`27a36593`（`fix(gles): hook libpag sync and internalformat`）。

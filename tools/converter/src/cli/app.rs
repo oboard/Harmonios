@@ -95,7 +95,7 @@ pub struct RunArgs {
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub struct ShellArgs {
-    /// Target HDC device serial or address
+    /// HDC serial or address, or emulator:/absolute/ipc/dir for wm size and input
     #[arg(short = 'd', long, value_name = "ID")]
     pub device: Option<String>,
 

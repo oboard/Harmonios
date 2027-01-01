@@ -7,10 +7,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(unix)]
+mod emulator;
+
 pub const REMOTE_IOS_TTY_PORT: u16 = 48492;
 
 /// Execute a single non-interactive command in the guest shell and return its stdout.
 pub fn exec_shell_capture(device_opt: Option<&str>, cmd: &str) -> Result<String, String> {
+    #[cfg(unix)]
+    if let Some(dir) = device_opt.and_then(|id| id.strip_prefix("emulator:")) {
+        return emulator::execute(dir, cmd);
+    }
     let device_mgr = DeviceManager::new()?;
     let device = device_mgr.resolve_device(device_opt)?;
     let local_port = pick_local_port(None)?;
@@ -252,6 +259,12 @@ pub fn cmd_shell(args: &[String]) -> Result<(), String> {
         exec_cmd = Some(trailing.join(" "));
     }
 
+    #[cfg(unix)]
+    if let Some(dir) = device_opt.as_deref().and_then(|id| id.strip_prefix("emulator:")) {
+        let cmd = exec_cmd.as_deref().ok_or("Desktop emulator requires a single command")?;
+        print!("{}", emulator::execute(dir, cmd)?);
+        return Ok(());
+    }
     let device_mgr = DeviceManager::new()?;
     let device = device_mgr.resolve_device(device_opt.as_deref())?;
     let local_port = pick_local_port(local_port_opt)?;

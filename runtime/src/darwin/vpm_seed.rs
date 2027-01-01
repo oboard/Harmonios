@@ -45,34 +45,33 @@ fn build_migration_plist(build: &str) -> plist::Dictionary {
     mig
 }
 
-/// Seed `com.apple.migration.plist` in both mobile and root Preferences if absent,
-/// matching `SystemVersion.plist`'s `ProductBuildVersion` (default `"24A437"`).
-fn seed_migration_plists(ios_root: &Path, mobile_prefs: &Path) {
-    let root_prefs = ios_root.join("private/var/root/Library/Preferences");
-    let _ = std::fs::create_dir_all(&root_prefs);
-    let paths = [
-        mobile_prefs.join("com.apple.migration.plist"),
-        root_prefs.join("com.apple.migration.plist"),
-    ];
-    if paths.iter().all(|p| p.is_file()) {
+/// Desktop VPM mounts SystemVersion.plist on a read-only lower layer.
+/// The caller loads its identity before seeding the writable overlay.
+fn seed_migration_plists(ios_root: &Path, mobile_prefs: &Path, build: &str) {
+    if build.is_empty() {
         return;
     }
-    let build = plist::Value::from_file(
-        ios_root.join("System/Library/CoreServices/SystemVersion.plist"),
-    )
-    .ok()
-    .and_then(|v| {
-        v.as_dictionary()
-            .and_then(|d| d.get("ProductBuildVersion"))
-            .and_then(plist::Value::as_string)
-            .map(str::to_string)
-    })
-    .unwrap_or_else(|| "24A437".into());
-    let mig = plist::Value::Dictionary(build_migration_plist(&build));
-    for migration_path in paths {
-        if !migration_path.is_file() {
-            let _ = mig.to_file_binary(&migration_path);
+    let root_prefs = ios_root.join("private/var/root/Library/Preferences");
+    let _ = std::fs::create_dir_all(&root_prefs);
+    let mig = plist::Value::Dictionary(build_migration_plist(build));
+    for dir in [mobile_prefs, &root_prefs] {
+        let path = dir.join("com.apple.migration.plist");
+        if path.exists() {
+            // Refresh only a previous simulator-generated record. Preserve
+            // real migration results and unrecognized or unreadable files.
+            let Ok(existing) = plist::Value::from_file(&path) else {
+                continue;
+            };
+            let Some(previous) = existing.as_dictionary()
+                .and_then(|d| d.get("LastSystemVersion"))
+                .and_then(plist::Value::as_string) else {
+                continue;
+            };
+            if previous == build || existing != plist::Value::Dictionary(build_migration_plist(previous)) {
+                continue;
+            }
         }
+        let _ = mig.to_file_binary(&path);
     }
 }
 
@@ -1743,7 +1742,7 @@ systemusers:*:299:mobile\n",
     }
 
     // 4. DataMigration completion plists (matching SystemVersion.plist ProductBuildVersion)
-    seed_migration_plists(ios_root, &mobile_prefs);
+    seed_migration_plists(ios_root, &mobile_prefs, &crate::darwin::sysctl::current_os_build());
 
     // 5. Persona manifest keybag (version 1, empty dict) if absent
     let persona_kb = keybags.join("persona.kb");
@@ -2480,6 +2479,28 @@ fn repair_missing_loctable_lproj_dirs(ios_root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_refreshes_only_simulator_records() {
+        let dir = std::env::temp_dir().join(format!("hm-migration-{}", std::process::id()));
+        let mobile = dir.join("private/var/mobile/Library/Preferences");
+        std::fs::create_dir_all(&mobile).unwrap();
+        let user = mobile.join("com.apple.migration.plist");
+        let root = dir.join("private/var/root/Library/Preferences/com.apple.migration.plist");
+        seed_migration_plists(&dir, &mobile, "old");
+        let mut modified = build_migration_plist("old");
+        modified.insert("Other".into(), plist::Value::Boolean(true));
+        let modified = plist::Value::Dictionary(modified);
+        modified.to_file_binary(&user).unwrap();
+        seed_migration_plists(&dir, &mobile, "mounted");
+        assert_eq!(plist::Value::from_file(user).unwrap(), modified);
+        assert_eq!(
+            plist::Value::from_file(root).unwrap(),
+            plist::Value::Dictionary(build_migration_plist("mounted"))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
 
     #[test]
     fn streaming_csstore_scanner_matches_across_chunk_boundary_and_case() {

@@ -1,17 +1,18 @@
 import type { GestureResponderEvent, ViewStyle } from "nsh";
 import {
-  Image,
   Scroll,
   Text,
   View,
   cleanup,
   computed,
+  keymap,
   mount,
   signal,
 } from "nsh";
 import { Dialog, ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { Window, currentWindow, titleBar, type WindowPlacement } from "nsh/desktop";
 import { EmulatorNative } from "harmonios-emulator-native";
+import { LivePreview } from "./src/LivePreview";
 import { Icon, type IconName } from "./src/icons";
 import {
   type AppearanceMode,
@@ -560,6 +561,49 @@ export function App() {
   const landscape = signal(false);
   const duoFoldMode = signal<DuoFoldMode>("unfolded");
   const recording = signal(false);
+  const savingVideo = signal(false);
+  const previewLimit = signal(30);
+  const previewRate = signal(0);
+  const stageStatus = computed(() => state().status);
+  const liveBaseUrl = computed(() => {
+    const st = state();
+    return st.booting && st.status === "live" && st.seq && st.bytes ? st.baseUrl : "";
+  });
+
+  function pollCaptures() {
+    const result = JSON.parse(EmulatorNative.pollCaptures()) as {
+      recording: boolean;
+      saving: boolean;
+      events: { kind: string; path?: string; error?: string }[];
+    };
+    recording.set(result.recording);
+    savingVideo.set(result.saving);
+    for (const event of result.events) {
+      pushToast({
+        title: event.error ? `${event.kind} failed` : `${event.kind} saved`,
+        description: event.error || event.path,
+        tone: event.error ? "error" : "success",
+      });
+    }
+  }
+
+  function capture(action: "screenshot" | "start" | "stop" | "folder") {
+    const error = EmulatorNative.capture(action);
+    if (error) pushToast({ title: "Capture unavailable", description: error, tone: "error" });
+    pollCaptures();
+  }
+
+  function toggleRecording() {
+    if (!savingVideo()) capture(recording() ? "stop" : "start");
+  }
+
+  keymap.bind({
+    "mod+s": () => capture("screenshot"),
+    "mod+shift+r": toggleRecording,
+    "mod+1": () => { if (liveBaseUrl()) EmulatorNative.sendKey("HOME"); },
+    "mod+2": () => { if (liveBaseUrl()) EmulatorNative.sendKey("APP_SWITCH"); },
+  });
+  cleanup(() => EmulatorNative.capture("stop"));
   const screenBox = signal({ width: 320, height: 640 });
   const drag = signal<DragState | null>(null);
 
@@ -643,6 +687,7 @@ export function App() {
 
   const pollId = setInterval(() => {
     refreshState();
+    pollCaptures();
     const st = state();
     if (st.booting && !st.status.toLowerCase().includes("live")) {
       if (bootStartedAt() === null) bootStartedAt.set(Date.now());
@@ -867,8 +912,13 @@ export function App() {
       pushToast({ title: `Shut down ${dev.name}` });
     } else {
       store.set(parseStore(EmulatorNative.selectDevice(dev.id), store()));
-      state.set(parseState(EmulatorNative.bootIos(), state()));
-      pushToast({ title: `Booting ${dev.name}...` });
+      const next = parseState(EmulatorNative.bootIos(), state());
+      state.set(next);
+      if (next.booting) {
+        pushToast({ title: `Booting ${dev.name}...` });
+      } else {
+        pushToast({ title: "Boot failed", description: next.lastEvent, tone: "error" });
+      }
     }
   }
 
@@ -1556,7 +1606,6 @@ export function App() {
 
         {/* Device Bezel Stage */}
         {() => {
-          const st = state();
           const dev = selectedDevice();
           if (!dev) {
             const readyRt = runtimes().find((r) => r.ready);
@@ -1635,12 +1684,7 @@ export function App() {
           }
 
           const metrics = bezelMetrics();
-          const hasLiveFrame =
-            st.booting && st.seq > 0 && st.bytes > 0 && st.baseUrl.length > 0 && st.status.toLowerCase().includes("live");
-          const liveUrl = hasLiveFrame
-            ? `${st.baseUrl}/frame.bmp?seq=${st.seq}`
-            : "";
-
+          const liveUrl = liveBaseUrl();
           const btnColor = isDark() ? "#4d5060" : "#38383d";
           const isLandscape = landscape();
           const isDuoUnfolded =
@@ -1819,7 +1863,7 @@ export function App() {
                     }}
                   >
                     <View
-                      onStartShouldSetResponder={() => st.booting && hasLiveFrame}
+                      onStartShouldSetResponder={() => Boolean(liveUrl)}
                       onResponderGrant={handleResponderGrant}
                       onResponderRelease={handleResponderRelease}
                       onLayout={(e: any) => {
@@ -1833,17 +1877,13 @@ export function App() {
                       }}
                       style={{ flex: 1, backgroundColor: "#000000" }}
                     >
-                      {hasLiveFrame ? (
-                        <Image
-                          src={liveUrl}
-                          fadeDuration={0}
-                          style={{ width: "100%", height: "100%" }}
-                        />
+                      {liveUrl ? (
+                        <LivePreview baseUrl={liveUrl} onRate={previewRate.set} />
                       ) : (
                         <BootScreen
                           progress={bootProgress()}
-                          stageText={st.status}
-                          booting={st.booting}
+                          stageText={stageStatus()}
+                          booting={isBooting()}
                           onBoot={handleBootOrStop}
                         />
                       )}
@@ -2022,22 +2062,24 @@ export function App() {
                 />
                 <PillIconButton
                   icon="camera"
-                  label="Screenshot"
-                  onPress={() => pushToast({ title: "Screenshot saved" })}
+                  label="Screenshot (⌘S)"
+                  onPress={() => capture("screenshot")}
                 />
                 <PillIconButton
-                  icon="record"
-                  label="Record Screen"
-                  active={recording()}
+                  icon={recording() ? "stop" : "record"}
+                  label={recording() ? "Stop Recording (⇧⌘R)" : "Record Screen (⇧⌘R)"}
                   tone={recording() ? "danger" : "default"}
-                  onPress={() => {
-                    recording.set(!recording());
-                    pushToast({
-                      title: recording()
-                        ? "Recording screen..."
-                        : "Recording stopped",
-                    });
-                  }}
+                  onPress={toggleRecording}
+                />
+                {(savingVideo() || recording()) && (
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: colors.danger }}>
+                    {savingVideo() ? "Saving…" : "REC"}
+                  </Text>
+                )}
+                <PillIconButton
+                  icon="folder"
+                  label="Show Captures in Finder"
+                  onPress={() => capture("folder")}
                 />
               </GlassPill>
 
@@ -2112,6 +2154,24 @@ export function App() {
               >
             {tab === "settings" && (
               <Scroll style={{ flex: 1 }}>
+                <GroupedCard style={{ marginBottom: 14 }}>
+                  <InspectorRow icon="activity" label="Preview limit">
+                    <GSegmented<number>
+                      size="small"
+                      value={previewLimit}
+                      options={[15, 30, 60].map(value => ({ value, label: String(value) }))}
+                      onChange={(fps) => {
+                        EmulatorNative.setPreviewFps(fps);
+                        previewLimit.set(fps);
+                      }}
+                    />
+                  </InspectorRow>
+                  <InspectorRow icon="mobile" label="Preview" isLast>
+                    <Text style={{ fontSize: 12, color: colors.muted }}>
+                      {liveBaseUrl() ? `${st.previewWidth} × ${st.previewHeight} · ${previewRate()} fps` : "Offline"}
+                    </Text>
+                  </InspectorRow>
+                </GroupedCard>
                 <GroupedCard style={{ marginBottom: 14 }}>
                   <InspectorRow icon="sun-moon" label="Appearance">
                     <GSelect
