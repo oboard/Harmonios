@@ -38,6 +38,7 @@ serde_json = "1"
 plist = "1.10"
 [target.'cfg(not(windows))'.dependencies]
 libc = "0.2"
+errno = "0.3"
 ash = { version = "0.38", default-features = false, features = ["std", "debug"], optional = true }
 metal2vulkan = { path = "../external_refs/metal2vulkan/crates/metal2vulkan", optional = true }
 metal2vulkan-runtime = { path = "../external_refs/metal2vulkan/crates/metal2vulkan-runtime", optional = true }
