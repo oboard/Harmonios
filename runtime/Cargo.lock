@@ -444,6 +444,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "clap",
+ "errno",
  "harmonios-format",
  "libc",
  "metal2vulkan",

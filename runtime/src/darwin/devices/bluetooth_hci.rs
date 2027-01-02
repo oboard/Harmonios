@@ -873,8 +873,14 @@ fn serve_transport(cmd_fd: i32, evt_fd: i32) {
     let mut read_buf = [0u8; 1024];
 
     let write_ev = |bytes: &[u8]| -> bool {
-        let rc = unsafe { write(evt_fd, bytes.as_ptr(), bytes.len()) };
-        rc == bytes.len() as isize
+        loop {
+            let rc = unsafe { write(evt_fd, bytes.as_ptr(), bytes.len()) };
+            if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                // Nothing was transferred on EINTR. Preserve the single H4 frame.
+                continue;
+            }
+            return rc == bytes.len() as isize;
+        }
     };
 
     loop {
@@ -932,7 +938,14 @@ fn serve_transport(cmd_fd: i32, evt_fd: i32) {
         if need == 0 {
             break;
         }
-        let n = unsafe { read(cmd_fd, read_buf.as_mut_ptr(), need) };
+        let n = loop {
+            let n = unsafe { read(cmd_fd, read_buf.as_mut_ptr(), need) };
+            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                // No bytes consumed; keep the current parser state and budget.
+                continue;
+            }
+            break n;
+        };
         if n <= 0 {
             break;
         }
@@ -1016,9 +1029,22 @@ pub extern "C" fn hm_bt_hci_open_endpoint(commands: bool, _flags: i32) -> i32 {
         let _ = fcntl(fds[0], F_SETFL, O_NONBLOCK);
         let _ = fcntl(fds[1], F_SETFL, O_NONBLOCK);
         let evt_write = fds[1];
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("hm-bt-hci".to_string())
-            .spawn(move || serve_transport(cmd_fd, evt_write));
+            .spawn(move || serve_transport(cmd_fd, evt_write))
+        {
+            // pthread_create returns its error number rather than setting errno.
+            // Preserve the actual failure across all cleanup calls; the caller
+            // translates this thread's errno into its guest Darwin error.
+            let spawn_errno = err.raw_os_error().unwrap_or(libc::EIO);
+            drop(err);
+            // The guest command writer remains caller-owned.
+            let _ = close(cmd_fd);
+            let _ = close(evt_write);
+            let _ = close(fds[0]);
+            errno::set_errno(errno::Errno(spawn_errno));
+            return -1;
+        }
         fds[0]
     }
     #[cfg(not(unix))]
